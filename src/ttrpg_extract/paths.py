@@ -225,6 +225,13 @@ def source_audit_dir(root: Path, book: str) -> Path:
     return source_dir(root, book) / "audit"
 
 
+def stream_dir(root: Path, book: str) -> Path:
+    """Where what the PDF itself holds is stored (D128): its runs of text with
+    font, size and colour, its pictures, shapes, links and bookmarks. It
+    holds the words printed on every page, purchaser's lines included."""
+    return book_dir(root, book) / "stream"
+
+
 def ocr_dir(root: Path, book: str) -> Path:
     """Where a book's OCR reading is stored, one file a page (D113). It holds
     the words printed on every page, purchaser's lines included."""

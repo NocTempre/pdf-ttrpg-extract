@@ -1571,6 +1571,37 @@ def _source_audit(args: argparse.Namespace, root: Path, cal: Calibration, source
     _say(f"audit written: {out / 'index.html'}")
 
 
+def cmd_stream(args: argparse.Namespace, root: Path) -> int:
+    """Store what the PDF itself holds, and the style of the book counted
+    from it (D128). No model, no card."""
+    import time
+
+    from . import stream
+
+    blocks = store.load_blocks(root, args.book)
+    pdf, why = _source_pdf(args, root, args.book)
+    if pdf is None:
+        _say(f"REFUSED: {why or 'no PDF was given (--pdf, --pdf-dir or ' + paths.PDF_DIR_ENV + ')'}")
+        return EXIT_REFUSED
+    began, out = time.monotonic(), paths.stream_dir(root, args.book)
+    try:
+        # Before anything is read: what is stored gives way only to the same book's.
+        if (n := stream.pages(pdf)) < max(blocks.page_sizes, default=0):
+            _say(f"REFUSED: the PDF has {n} page(s) and the extraction goes to page {max(blocks.page_sizes)}; it is not the book's")
+            return EXIT_REFUSED
+        document = stream.read(pdf, out)
+    except ImportError as error:
+        _say(f"REFUSED: {error.name} is not installed (pip install 'ttrpg-extract[ocr]')")
+        return EXIT_REFUSED
+    except stream.StreamError as error:
+        _say(f"REFUSED: {error}")
+        return EXIT_REFUSED
+    made = stream.style(out, blocks)
+    _say(stream.render(document, made))
+    _say(f"            {time.monotonic() - began:.0f} s; written: {out}")
+    return EXIT_OK
+
+
 def cmd_ocr(args: argparse.Namespace, root: Path) -> int:
     """Read the book's pages by OCR, a second witness of what is printed
     (D113). Pages already read are kept, so a stopped run goes on."""
@@ -2067,7 +2098,7 @@ def _parser() -> argparse.ArgumentParser:
     def add(name: str, func, help_text: str) -> argparse.ArgumentParser:
         sp = sub.add_parser(name, help=help_text)
         sp.set_defaults(func=func)
-        sp.add_argument("--book", required=True, help="short alias for the book, e.g. rr")
+        sp.add_argument("--book", required=True, help="the short name you choose for the book, in lower case, e.g. rules")
         return sp
 
     sp = add("extract", cmd_extract, "run Docling once and save the blocks")
@@ -2316,6 +2347,10 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--check-not", type=int, default=marking_check_sizes["not"], help="the same, of the not-a-term answers")
     sp.add_argument("--agree", help="a second reader's answers exported from the check page; report how they compare with the first reader's")
     sp.add_argument("--agree-digits", help="the same answers as one digit per card in the order shown: 1 term, 2 wrong extent, 3 not a term, 4 unsure, 0 none")
+
+    sp = add("stream", cmd_stream, "store what the PDF itself holds: text with font, size and colour, pictures as they are, links, bookmarks, metadata; and the book's style")
+    sp.add_argument("--pdf", help="the book's PDF")
+    sp.add_argument("--pdf-dir", help=f"a folder holding it under the name Docling recorded (or set {paths.PDF_DIR_ENV})")
 
     sp = add("ocr", cmd_ocr, "read the book's pages by OCR, a second reading beside the extraction; pages read before are kept")
     sp.add_argument("--pdf", help="the book's PDF")

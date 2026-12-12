@@ -15,6 +15,11 @@ Not covered by this notice:
   installed from its own source and has its own licence. PyMuPDF, which the
   optional `export` part needs to write a PDF, is under the GNU Affero General
   Public License 3.0 or a commercial licence from Artifex.
+- The icon of the web page, `src/ttrpg_extract/icon.svg`, is "Spell book" by
+  Delapouite, https://game-icons.net/1x1/delapouite/spell-book.html, under
+  Creative Commons Attribution 3.0,
+  https://creativecommons.org/licenses/by/3.0/. Its colours, ground and size
+  were changed.
 - Books are not part of this repository either. Running this program on a book
   gives nobody any right in the book or in what is made from it.
 

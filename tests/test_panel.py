@@ -102,6 +102,7 @@ def test_the_page_answers_and_refuses_what_another_site_could_send(place):  # no
 
     try:
         assert ask("/")[0] == 200 and ask("/aaa/source/aaa.md")[0] == 404
+        assert all(ask(p)[0] == 200 and "Delapouite" in ask(p)[1] for p in ("/icon.svg", "/favicon.ico")), "the tab's icon, with its author's name"
         code, text = ask("/state")
         assert code == 200 and "not-a-key" not in text and len(json.loads(text)["books"]) == 2
         pause = json.dumps({"action": "pause"}).encode()
@@ -325,7 +326,7 @@ def test_a_step_is_done_again_from_nothing_and_the_rest_is_left_alone(place):  #
     c.calls.clear()
     s.again("all", ["bbb"])
     s.once()
-    assert [stage for book, stage in c.calls if book == "bbb"][:3] == ["extract", "profile", "ocr"] and not s.control.redo
+    assert [stage for book, stage in c.calls if book == "bbb"][:4] == ["extract", "profile", "stream", "ocr"] and not s.control.redo
     assert not [stage for book, stage in c.calls if book == "aaa"]
     for step, books in (("nothing", ["aaa"]), ("ocr", ["../aaa"]), ("ocr", []), ("sort", ["aaa"])):
         with pytest.raises(ValueError):

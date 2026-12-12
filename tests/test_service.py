@@ -45,6 +45,12 @@ class Commands:
     def _profile(self, book):
         store.save_profile(self.root, profile_for(store.load_blocks(self.root, book)))
 
+    def _stream(self, book):
+        home = paths.stream_dir(self.root, book)
+        home.mkdir(parents=True)
+        for name in ("document.json", "style.json"):
+            (home / name).write_text("{}")
+
     def _ocr(self, book):
         folder = paths.ocr_dir(self.root, book)
         folder.mkdir(parents=True)
@@ -106,7 +112,7 @@ def test_a_pdf_put_in_the_folder_goes_all_the_way_and_is_left_alone_after(place)
     s, c = make(place)
     (book,) = s.once()
     assert book.alias == "the-book-of-vorls-v2" and book.state == "done" and not book.needs_you
-    assert stages(c) == ["extract", "profile", "ocr", "source", "abbreviations", "readings"]
+    assert stages(c) == ["extract", "profile", "stream", "ocr", "source", "abbreviations", "readings"]
     c.calls.clear()
     assert [b.state for b in s.once()] == ["done"] and c.calls == []
     again, c2 = make(place)  # a service started anew knows what is on disk
@@ -290,7 +296,7 @@ def test_every_stage_is_a_command_the_parser_knows(place):
     s.once()
     c.ended = True
     s.once()
-    assert seen == ["extract", "profile", "ocr", "outline", "outline", "source", "abbreviations", "readings"]
+    assert seen == ["extract", "profile", "stream", "ocr", "outline", "outline", "source", "abbreviations", "readings"]
 
 
 def test_a_book_made_before_the_service_came_is_known_by_its_file_and_not_made_again(place, monkeypatch):
@@ -305,7 +311,7 @@ def test_a_book_made_before_the_service_came_is_known_by_its_file_and_not_made_a
     put(place, "Other.pdf", b"%PDF other")
     books = {b.pdf.name: b.alias for b in s.once()}
     assert books == {"Vorls.pdf": "vv", "Other.pdf": "other"}
-    assert stages(c, "vv") == ["ocr", "source", "abbreviations", "readings"] and "extract" in stages(c, "other")
+    assert stages(c, "vv") == ["stream", "ocr", "source", "abbreviations", "readings"] and "extract" in stages(c, "other")
 
 
 def test_a_file_of_the_same_name_that_is_another_book_gets_a_folder_of_its_own(place, monkeypatch):

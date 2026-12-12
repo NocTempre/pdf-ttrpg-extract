@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote, unquote
 
-from . import connections, folders, ocr, paths, service, store, views
+from . import connections, folders, ocr, paths, service, store, stream, views
 from .views import page_of
 
 if TYPE_CHECKING:
@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 LOCAL = (".local", ".lan", ".home", ".home.arpa", ".internal")
 
 
-OPEN = ("source", "srd", "ocr")
+OPEN = ("source", "srd", "ocr", "stream")
 """The folders of a book whose files the page opens, beside the files named in `folders.OF_A_BOOK`."""
 
 NAMES = {"outline": "outline", "tag": "mechanics", "parts": "rule parts", "ties": "amounts", "sort": "passages"}
@@ -78,6 +78,7 @@ def steps(worker: Service, alias: str, now: dict) -> tuple[dict, list[list[str]]
     drawn = paths.source_audit_dir(root, alias) / "index.html"
     table = {
         "extracted": step(paths.blocks_path(root, alias).exists(), ("extract", "profile")),
+        "stream": step(stream.finished(paths.stream_dir(root, alias), paths.blocks_path(root, alias)), ("stream",)),
         "images": step(drawn.exists(), ("source",)),
         "ocr": step(pages, ("ocr", "readings"), f"{got} pages" if got else "", on=worker.settings.ocr),
         "corrected": ["later", ""],
@@ -88,6 +89,7 @@ def steps(worker: Service, alias: str, now: dict) -> tuple[dict, list[list[str]]
     links = [[name, at + path] for name, path, there in (
         ("Markdown", f"source/{quote(alias)}.md", source / f"{alias}.md"),
         ("Page images", "source/audit/index.html", drawn),
+        ("PDF stream", "stream/", paths.stream_dir(root, alias)),
         ("OCR comparison (JSON)", "readings.json", paths.readings_path(root, alias)),
         ("Abbreviations (JSON)", "abbreviations.json", paths.abbreviations_path(root, alias)),
         ("SRDs", "srd/", home / "srd"),
@@ -341,6 +343,8 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                 return
             elif self.path == "/":
                 self._send(200, "text/html; charset=utf-8", PAGE.encode())
+            elif self.path in ("/icon.svg", "/favicon.ico"):  # a browser asks for the second by itself, for the books' own pages
+                self._send(200, "image/svg+xml", ICON)
             elif self.path == "/state":
                 self._json(200, state(worker))
             elif self.path.startswith("/page/") and worker.settings.panel_password:
@@ -421,3 +425,4 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
 
 
 PAGE = (Path(__file__).parent / "panel.html").read_text(encoding="utf-8")
+ICON = (Path(__file__).parent / "icon.svg").read_bytes()

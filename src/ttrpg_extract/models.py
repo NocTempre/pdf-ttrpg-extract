@@ -118,7 +118,7 @@ class BookBlocks(Model):
     """One book's blocks in reading order: the single source of location truth."""
 
     schema_version: int = SCHEMA_VERSION
-    book: str = Field(description="Short alias chosen by the operator, e.g. 'rr'.")
+    book: str = Field(description="Short alias chosen by the operator, e.g. 'rules'.")
     fingerprint: Fingerprint
     docling_version: str
     page_sizes: dict[int, tuple[float, float]] = Field(description="page -> (width, height) in points.")

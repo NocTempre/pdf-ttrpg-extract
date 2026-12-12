@@ -24,7 +24,7 @@ from .sorting import VERSIONS
 if TYPE_CHECKING:
     from .service import Service
 
-WHOLE = ("tables", "pictures", "abbreviations", "readings")
+WHOLE = ("tables", "pictures", "style", "abbreviations", "readings")
 """The views of a whole book."""
 
 SAYS = {
@@ -219,6 +219,10 @@ def whole(worker: Service, book: str, what: str) -> dict | None:
     if held is None:
         return None
     root, out = worker.root, {"book": book, "what": what}
+    if what == "style":
+        home = paths.stream_dir(root, book)
+        data, held_by = _json(home / "style.json"), _json(home / "document.json")
+        return {**out, "file": "stream/" if data else "", "rows": data.get("styles", []), "style": data, "metadata": held_by.get("metadata", {}), "bookmarks": held_by.get("bookmarks", [])}
     if what == "readings":
         data = _json(paths.readings_path(root, book))
         rows = [{"page": f["page"], "kind": SAYS.get(f["kind"], f["kind"]), "lines": f["lines"], "letters": f["letters"], "snippet": f["snippet"]} for f in data.get("findings", ())]

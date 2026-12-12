@@ -1,0 +1,179 @@
+"""What the PDF itself holds (D128), read from a PDF written here byte by byte."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+
+import pytest
+
+from ttrpg_extract import cli, paths, store, stream
+from ttrpg_extract.models import BBox, Block, BookBlocks, Fingerprint, Span
+
+pytest.importorskip("pypdfium2")
+Image = pytest.importorskip("PIL.Image")
+
+PAGES = 4
+TITLE = "The Book of Vorls"
+
+
+def jpeg() -> bytes:
+    held = io.BytesIO()
+    Image.new("RGB", (24, 32), (200, 180, 150)).save(held, "JPEG")
+    return held.getvalue()
+
+
+def pdf(picture: bytes) -> bytes:
+    """Four pages of 300 by 400 points whose crop box starts at (50, 40). On each a
+    picture over the whole page; on the first a form moved by (60, 100) and
+    scaled by 2 that holds text, a red bar, invisible text, and two links."""
+    form = b"BT /F1 10 Tf 0.5 0 0 rg 1 0 0 1 10 20 Tm (Tumbling) Tj ET"
+    ground = b"q 300 0 0 400 50 40 cm /Im1 Do Q\n"
+    first = ground + b"1 0 0 rg 60 60 100 12 re f\nq 2 0 0 2 60 100 cm /Fm1 Do Q\nBT /F1 9 Tf 0 g 1 0 0 1 70 300 Tm (A vorl tumbles.) Tj ET\nBT 3 Tr /F1 9 Tf 1 0 0 1 70 280 Tm (hidden) Tj ET\n"
+    made: list[bytes] = [
+        b"<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >>",
+        b"<< /Type /Pages /Count %d /Kids [%s] >>" % (PAGES, b" ".join(b"%d 0 R" % (10 + i * 2) for i in range(PAGES))),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Bold >>",
+        b"<< /Type /XObject /Subtype /Image /Width 24 /Height 32 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length %d >>\nstream\n%s\nendstream" % (len(picture), picture),
+        b"<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << /F1 3 0 R >> >> /Length %d >>\nstream\n%s\nendstream" % (len(form), form),
+        b"<< /Type /Outlines /First 7 0 R /Last 7 0 R /Count 1 >>",
+        b"<< /Title (Chapter of Vorls) /Parent 6 0 R /Dest [12 0 R /Fit] >>",
+        b"<< /Title (%s) >>" % TITLE.encode(),
+        b"<< >>",
+    ]
+    for i in range(PAGES):
+        body = first if i == 0 else ground
+        links = b" /Annots [<< /Type /Annot /Subtype /Link /Rect [70 300 150 310] /Dest [12 0 R /Fit] >> << /Type /Annot /Subtype /Link /Rect [70 200 150 210] /A << /S /URI /URI (https://tarrow.example/x) >> >>]" if i == 0 else b""
+        made.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 500] /CropBox [50 40 350 440] /Contents %d 0 R%s /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 4 0 R /Fm1 5 0 R >> >> >>" % (11 + i * 2, links))
+        made.append(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(body), body))
+    out, at = b"%PDF-1.5\n", []
+    for n, body in enumerate(made, 1):
+        at.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (n, body)
+    table = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(made) + 1) + b"".join(b"%010d 00000 n \n" % x for x in at)
+    return out + b"trailer\n<< /Size %d /Root 1 0 R /Info 8 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(made) + 1, table)
+
+
+@pytest.fixture
+def book(tmp_path):
+    """(the PDF, the folder its stream goes to, the picture put in it)."""
+    picture, file = jpeg(), tmp_path / "x.pdf"
+    file.write_bytes(pdf(picture))
+    return file, tmp_path / "book" / "stream", picture
+
+
+def blocks(pages=PAGES) -> BookBlocks:
+    """A heading over the text in the form and a paragraph over the other."""
+    def one(n, label, box):
+        return Block(id=f"#/texts/{n}", order=n, label=label, spans=(Span(page=1, bbox=BBox(x0=box[0], top=box[1], x1=box[2], bottom=box[3])),), text="x")
+
+    return BookBlocks(book="synth", docling_version="0", fingerprint=Fingerprint(page_count=pages, title=""), page_sizes={p: (300.0, 400.0) for p in range(1, pages + 1)}, blocks=(one(0, "section_header", (20, 270, 130, 325)), one(1, "text", (15, 120, 130, 145))))
+
+
+def test_text_is_stored_with_its_font_size_and_colour_where_it_stands(book):
+    file, out, _ = book
+    document = stream.read(file, out)
+    page = json.loads((out / "page-0001.json").read_text(encoding="utf-8"))
+    runs = {r[4]: r for r in page["text"]}
+    say = {text: document["styles"][run[5]] for text, run in runs.items()}
+    assert set(runs) == {"Tumbling", "A vorl tumbles.", "hidden"} and page["size"] == [300, 400] and page["origin"] == [50, 40]
+    assert (say["Tumbling"]["font"], say["Tumbling"]["size"], say["Tumbling"]["colour"]) == ("Times-Bold", 20, "#800000"), "the form's scale counts"
+    assert say["A vorl tumbles."]["size"] == 9 and say["A vorl tumbles."]["colour"] == "#000000" and not say["A vorl tumbles."]["invisible"] and say["hidden"]["invisible"]
+    x0, top, x1, bottom = runs["Tumbling"][:4]  # 60 + 2 * 10 from the left of the sheet; its foot at 100 + 2 * 20 from below
+    assert 29 <= x0 <= 33 and 298 <= bottom <= 310 and 12 <= bottom - top <= 24 and x1 > x0 + 60
+    assert document["fonts"]["Times-Bold"]["letters"] == len("Tumbling" "Avorltumbles" "hidden")
+
+
+def test_a_picture_is_kept_once_byte_for_byte_with_every_place(book):
+    file, out, picture = book
+    document = stream.read(file, out)
+    ((ident, held),) = document["images"].items()
+    assert (out / held["file"]).read_bytes() == picture and held["file"] == f"images/{ident}.jpg" and held["px"] == [24, 32]
+    assert held["at"] == [[p, 0, 0, 300, 400] for p in range(1, PAGES + 1)] and len(list((out / "images").iterdir())) == 1
+
+
+def test_links_bookmarks_metadata_and_shapes(book):
+    file, out, _ = book
+    document = stream.read(file, out)
+    page = json.loads((out / "page-0001.json").read_text(encoding="utf-8"))
+    assert page["links"] == [[20, 130, 100, 140, 2, None], [20, 230, 100, 240, None, "https://tarrow.example/x"]]
+    assert document["bookmarks"] == [{"title": "Chapter of Vorls", "level": 0, "page": 2}] and document["metadata"]["Title"] == TITLE
+    assert [(s[4], s[5]) for s in page["shapes"]] == [("#ff0000", None)] and page["shapes"][0][:4] == pytest.approx([10, 368, 110, 380], abs=1)
+    assert document["pdf"]["pages"] == PAGES and len(document["pdf"]["sha256"]) == 64
+
+
+def test_shapes_beyond_the_most_listed_are_counted(book, monkeypatch):
+    monkeypatch.setattr(stream, "SHAPES_MAX", 0)
+    file, out, _ = book
+    assert stream.read(file, out)["shapes_not_listed"] == 1
+    assert json.loads((out / "page-0001.json").read_text(encoding="utf-8"))["shapes_not_listed"] == 1
+
+
+def test_the_style_says_what_each_kind_is_set_in_and_what_repeats(book):
+    file, out, _ = book
+    stream.read(file, out)
+    made = stream.style(out, blocks())
+    assert made["extraction"] == blocks().extraction_id
+    assert [(k, v["set_in"][0]["size"], v["set_in"][0]["colour"]) for k, v in made["by_kind"].items()] == [("section_header", 20, "#800000"), ("text", 9, "#000000")]
+    (ground,) = made["repeated"]
+    assert (ground["use"], ground["pages"], ground["covers"]) == ("background", PAGES, 1.0) and Image.open(out / ground["small"]).size == (24, 32)
+    assert made["shape_colours"] == {"#ff0000": pytest.approx(0.01, abs=0.002)} and made["letters"] == 26 and made["letters_in_no_block"] == len("hidden")
+
+
+def test_a_stopped_run_leaves_nothing_that_looks_finished(book):
+    file, out, _ = book
+
+    def stop(n, of):
+        if n == 2:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        stream.read(file, out, stop)
+    assert not out.exists()
+    stream.read(file, out)
+    assert (out / "document.json").exists() and not (out / "style.json").exists() and not out.with_name("stream.part").exists()
+
+
+def test_the_command_stores_it_and_refuses_another_books_pdf(book, tmp_path, capsys):
+    file, _, _ = book
+    root = tmp_path / "data"
+    for name, pages in (("synth", PAGES), ("longer", PAGES + 3)):
+        store.save_extraction(root, name, {"origin": {"filename": "x.pdf"}}, blocks(pages).model_copy(update={"book": name}))
+    words = ["--data-dir", str(root), "stream", "--pdf", str(file), "--book"]
+    assert cli.main([*words, "synth"]) == 0 and stream.finished(paths.stream_dir(root, "synth"), paths.blocks_path(root, "synth"))
+    said = capsys.readouterr().out
+    assert "26 letters in 3 text style(s) of 1 font(s)" in said and "vorl" not in said.lower(), "counts only"
+    assert cli.main([*words, "longer"]) == 2 and not paths.stream_dir(root, "longer").exists()
+    (tmp_path / "no.pdf").write_bytes(b"not one")
+    assert cli.main(["--data-dir", str(root), "stream", "--book", "synth", "--pdf", str(tmp_path / "no.pdf")]) == 2 and stream.finished(paths.stream_dir(root, "synth"), paths.blocks_path(root, "synth")), "what was stored stays"
+    held = paths.stream_dir(root, "longer")
+    held.mkdir(parents=True)
+    (held / "document.json").write_text("its own", encoding="utf-8")
+    assert cli.main([*words, "longer"]) == 2 and (held / "document.json").read_text(encoding="utf-8") == "its own", "another book's PDF replaces nothing"
+    newer = paths.blocks_path(root, "synth").stat().st_mtime + 5
+    os.utime(paths.blocks_path(root, "synth"), (newer, newer))
+    assert not stream.finished(paths.stream_dir(root, "synth"), paths.blocks_path(root, "synth")), "a later extraction wants a new count"
+
+
+def test_a_picture_that_cannot_be_read_costs_only_itself(book, monkeypatch):
+    import pypdfium2
+
+    def broken(*_, **__):
+        raise pypdfium2.PdfiumError("no data")
+
+    monkeypatch.setattr(pypdfium2.PdfImage, "get_data", broken)
+    file, out, _ = book
+    document = stream.read(file, out)
+    assert document["images"] == {} and document["images_not_read"] == PAGES
+    assert "4 picture(s) could not be read" in stream.render(document, stream.style(out, blocks()))
+
+
+def test_text_over_a_picture_belongs_to_the_smaller_block(book):
+    file, out, _ = book
+    stream.read(file, out)
+    over = blocks()
+    ground = over.blocks[0].model_copy(update={"id": "#/pictures/0", "label": type(over.blocks[0].label)("picture"), "spans": (Span(page=1, bbox=BBox(x0=0, top=0, x1=300, bottom=400)),)})
+    made = stream.style(out, over.model_copy(update={"blocks": (ground, *(b.model_copy(update={"order": b.order + 1}) for b in over.blocks))}))
+    assert {k: v["letters"] for k, v in made["by_kind"].items()} == {"picture": len("hidden"), "section_header": len("Tumbling"), "text": len("Avorltumbles")}

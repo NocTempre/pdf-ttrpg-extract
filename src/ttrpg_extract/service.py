@@ -45,7 +45,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import connections, folders, ocr, outline, paths, store, tagger
+from . import connections, folders, ocr, outline, paths, store, stream, tagger
 from .calibration import Calibration
 
 HOME = "_service"
@@ -91,6 +91,7 @@ SWEEP, POLL = 600.0, 300.0
 REDO: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "all": (("",), ()),
     "images": (("source/{book}.manifest.json",), ("source",)),
+    "stream": (("stream",), ("stream",)),
     "ocr": (("ocr", "readings.json"), ("ocr", "readings")),
     **{feature: ((folder,), (feature, f"{feature}-collect", *(("requests",) if feature == "tag" else ()))) for feature, folder in KEPT},
 }
@@ -895,6 +896,10 @@ class Service:
         if not profile.exists():
             if not self.do(book, "profile", ["profile", "--book", alias], _mtime(blocks)):
                 return
+        if not stream.finished(paths.stream_dir(root, alias), blocks):
+            # Nothing is made from it yet but what a person reads, so the rest goes on without it.
+            if not self.do(book, "stream", ["stream", "--book", alias, *pdf], _mtime(book.pdf, blocks)):
+                book.waits = False
         read = paths.ocr_dir(root, alias)
         if s.ocr and not ocr.finished(read, store.load_blocks(root, alias).page_sizes):
             threads = ["--threads", str(s.ocr_threads)] if s.ocr_threads else []

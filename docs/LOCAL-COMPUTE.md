@@ -168,13 +168,13 @@ On a machine made another way (it needs Python 3.12 or later), put a checkout at
 
 ### The web page
 
-`http://ADDRESS:8080` shows what runs, every book's state, the money held and the disk left, and has buttons to pause, to stop the step that runs, to try again, and to change the queue: drag a book to another place, move it to the top, cross it out, put it back, or do this to several picked at once. "Add PDFs" sends files from the browser to the inbox. With "New books wait until I add them" a book not seen before is listed crossed out. What is out at the API stands beside what runs on the machine. A pause takes effect after the step that runs. It has one row for each book: whether its PDF is extracted, its pages drawn, read by OCR, tagged, and done, with links to its files. The files open only when the page has a password. The step in which a model corrects the extraction is not built, and its column says so.
+`http://ADDRESS:8080` shows what runs, every book's state, the money held and the disk left, and has buttons to pause, to stop the step that runs, to try again, and to change the queue: drag a book to another place, move it to the top, cross it out, put it back, or do this to several picked at once. "Add PDFs" sends files from the browser to the inbox. With "New books wait until I add them" a book not seen before is listed crossed out. What is out at the API stands beside what runs on the machine. A pause takes effect after the step that runs. It has one row for each book: whether its PDF is extracted, the PDF's own stream stored, its pages drawn, read by OCR, tagged, and done, with links to its files. The files open only when the page has a password. The step in which a model corrects the extraction is not built, and its column says so.
 
 The round arrow beside a step does that step again from nothing; for several books, pick them and use "Do again". What the step had made is moved to `_service/cleared` in the data folder, where the last one of each step stays. The arrow at "PDF extracted" starts the whole book over and sets its answers aside too. A step that asks a model costs again, within the limit. "Try again" is for a step that stopped, and keeps what it had done.
 
 The Build tab makes a version of one book, or of several in one file: an SRD (the rules only), a player version (no spoilers, nothing for the judge only), or a primer (the lore and what the players' choices are like, no rules, no spoilers, nothing for the judge). It needs a model named for `sort`. A book that is not sorted yet goes to the top of the queue and the build waits for it. The files are in `_exports` of the data folder. 
 
-The Inspect tab is for reading what was made of a book. "Pages" puts any two of these side by side: the page as printed, the PDF itself, the highlighted tags, the extracted text as it reads, the same with its tags and what each version made of every passage, the OCR text, and the OCR lines where they stand on the page. What one reading has and the other has not is coloured. "Tables" shows each table as printed beside its cells, "Pictures" is a gallery, "Abbreviations" a table, and "OCR differences" lists every place where the two readings disagree. Each view links the raw file it was read from. The paragraphs of the OCR text are put together from where its lines stand, for the eye only: a table comes out column by column there.
+The Inspect tab is for reading what was made of a book. "Pages" puts any two of these side by side: the page as printed, the PDF itself, the highlighted tags, the extracted text as it reads, the same with its tags and what each version made of every passage, the OCR text, and the OCR lines where they stand on the page. What one reading has and the other has not is coloured. "Tables" shows each table as printed beside its cells, "Pictures" is a gallery, "Book style" lists the fonts, sizes and colours each kind of text is set in, the backgrounds and ornaments that repeat, the metadata and the bookmarks, "Abbreviations" is a table, and "OCR differences" lists every place where the two readings disagree. Each view links the raw file it was read from. The paragraphs of the OCR text are put together from where its lines stand, for the eye only: a table comes out column by column there.
 
 Under "Models and spending" it sets which model is asked for what, and the limit in dollars. It can do so only with a password under `[panel]` in the settings; the installer makes one up and prints it, and any user name will do. What is set there goes before the settings file until that value is changed in the file. The page is plain HTTP, so keep it inside a home network. `port = 0` under `[panel]` in the settings turns it off.
 
@@ -362,7 +362,7 @@ curl http://192.0.2.10:8080/v1/models
 ## Running `tag-local`
 
 ```bash
-ttrpg-extract tag-local --book rr --canon canon/rr.yaml --model m4 --endpoint http://192.0.2.10:8081/v1 --endpoint http://192.0.2.20:8080/v1 --context 16384 --yes-send
+ttrpg-extract tag-local --book BOOK --canon canon/BOOK.yaml --model m4 --endpoint http://192.0.2.10:8081/v1 --endpoint http://192.0.2.20:8080/v1 --context 16384 --yes-send
 ```
 
 - It asks the requests already stored by `requests`; `--canon`, `--pages`, and `--draw` ask only those pages, and without them it asks every stored request. Running `requests --canon` instead would replace the whole-book requests file and orphan the batch that answers it.
@@ -371,7 +371,7 @@ ttrpg-extract tag-local --book rr --canon canon/rr.yaml --model m4 --endpoint ht
 - Responses are appended to `<data>/<book>/tags/<version>/local/<run>/raw.jsonl` as they arrive. Running the same command again asks only for pages without a usable response.
 - An endpoint that refuses connections is dropped for the rest of the run and its pages go to the others. A page that takes longer than `--timeout` is an error row and its endpoint stays in use.
 - At the end it prints the run's verified counts beside those of the collected batch for the same requests, when there is one.
-- `build --book rr --local-run m4` verifies, stitches and gates from that run and prints the report. It writes no index and no ledger: those stay the batch's.
+- `build --book BOOK --local-run m4` verifies, stitches and gates from that run and prints the report. It writes no index and no ledger: those stay the batch's.
 
 ## Judging a local model
 
@@ -388,7 +388,7 @@ The question is whether a small model trained on this task tags as well as the b
 ### Data
 
 ```bash
-ttrpg-extract train-export --book rr --exclude-canon canon/rr.yaml
+ttrpg-extract train-export --book BOOK --exclude-canon canon/BOOK.yaml
 ```
 
 - It writes `<data>/<book>/train/<version>/batch.jsonl`, one example per page in the chat shape `{"messages": [system, user, assistant]}`, and a manifest beside it naming the extraction, the prompt version, the request digest, and what was left out by reason.

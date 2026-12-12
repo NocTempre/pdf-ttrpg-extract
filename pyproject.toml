@@ -15,9 +15,9 @@ dependencies = ["pydantic>=2.6"]
 extract = ["docling"]
 tag = ["anthropic"]
 # Reads the page image a second time; the engine's models come with its package.
-ocr = ["rapidocr", "onnxruntime", "pypdfium2", "pillow", "numpy"]
+ocr = ["rapidocr", "onnxruntime", "pypdfium2>=5.15", "pillow", "numpy"]
 # The same on an NVIDIA card. Never both: the two builds of ONNX Runtime install into one folder.
-ocr-cuda = ["rapidocr", "onnxruntime-gpu[cuda,cudnn]", "pypdfium2", "pillow", "numpy"]
+ocr-cuda = ["rapidocr", "onnxruntime-gpu[cuda,cudnn]", "pypdfium2>=5.15", "pillow", "numpy"]
 dev = ["pytest>=8", "playwright"]
 # Runs real Docling on a generated PDF: pytest -m docling
 # Not together with ocr-cuda: PyMuPDF brings the other ONNX Runtime. deploy/install.sh takes it without what it asks for.
@@ -31,7 +31,7 @@ ttrpg-extract = "ttrpg_extract.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-ttrpg_extract = ["vocabulary.json", "panel.html"]
+ttrpg_extract = ["vocabulary.json", "panel.html", "icon.svg"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
