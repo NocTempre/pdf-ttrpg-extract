@@ -491,6 +491,12 @@ error row. A cut of under about a quarter of the prompt still passes."""
 
 RATIO_WARMUP = 5
 
+FORMS = ("strict", "loose", "object", "none")
+"""Ways to ask for an answer in the tool's form, the surest first: held to the schema, shown it, held to JSON, asked in words."""
+
+WAITS = (2.0, 8.0, 30.0)
+"""Seconds before each further try when a server is busy and names no time itself."""
+
 JSON_SUFFIX = "+json"
 """Appended to the spec's version on locally tagged rows: the request and the
 schema are the spec's, the system text is the spec's plus `_json_instruction`."""
@@ -499,10 +505,11 @@ schema are the spec's, the system text is the spec's plus `_json_instruction`.""
 class LocalHTTPError(RuntimeError):
     """The server answered with an HTTP error status."""
 
-    def __init__(self, status: int, detail: str) -> None:
+    def __init__(self, status: int, detail: str, wait: float | None = None) -> None:
         super().__init__(f"http {status}: {detail}")
         self.status = status
         self.detail = detail
+        self.wait = wait  # seconds the server asked for before the next try
 
 
 class EndpointDown(RuntimeError):
@@ -520,26 +527,39 @@ Raises `LocalHTTPError` on an error status, `RequestTimedOut` when the
 server does not answer in time, and `EndpointDown` when it cannot be reached."""
 
 
-def urllib_http(api_key: str | None = None) -> HttpCall:
-    """The default transport: stdlib only, so no SDK is needed to tag locally."""
+def urllib_http(api_key: str | None = None, headers: dict[str, str] | None = None) -> HttpCall:
+    """The default transport: stdlib only, so no SDK is needed to tag locally.
+    A redirect is not followed, since it would take the key and the page's
+    text to another address; and no error repeats the key."""
     import urllib.error
     import urllib.request
 
+    extra, keys = dict(headers or {}), [k for k in (api_key, *(headers or {}).values()) if k and len(k) > 11]
+
+    class Stay(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    opener = urllib.request.build_opener(Stay)
+
     def call(method: str, url: str, body: dict | None, timeout: float) -> dict:
         data = None if body is None else json.dumps(body).encode("utf-8")
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", **extra}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             try:
                 detail = exc.read().decode("utf-8", "replace")
             except Exception:
                 detail = ""
-            raise LocalHTTPError(exc.code, _short(detail)) from None
+            for key in keys:
+                detail = detail.replace(key, "(key)")
+            after = exc.headers.get("Retry-After", "") if exc.headers else ""
+            raise LocalHTTPError(exc.code, _short(detail), float(after) if after.isdigit() else None) from None
         except TimeoutError:
             raise RequestTimedOut(f"no answer in {timeout:g}s") from None
         except urllib.error.URLError as exc:
@@ -575,6 +595,11 @@ class OpenAICompatTagger:
     response cut at the cap, unparseable, not an object, without token counts,
     or with fewer prompt tokens than the truncation gate allows is an error
     row, and a rerun asks for it again.
+
+    `patient` is for a connection of the service (D127), which may be a hosted
+    API. Then a refused key or an unknown model stops the endpoint, a full
+    quota is waited for and then stops it, and a server that will not take
+    one of the request's settings is asked again without it.
     """
 
     def __init__(
@@ -588,6 +613,8 @@ class OpenAICompatTagger:
         timeout: float = 900.0,
         http: HttpCall | None = None,
         api_key: str | None = None,
+        patient: bool = False,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if not isinstance(model, str) or not model.strip():
             raise ValueError("model is required: name the model the servers serve")
@@ -605,6 +632,8 @@ class OpenAICompatTagger:
         self.workers_per_endpoint = workers_per_endpoint
         self.timeout = timeout
         self._http = http or urllib_http(api_key)
+        self.patient, self._sleep = patient, sleep
+        self._form, self._unfit = FORMS[0], frozenset()  # how the answer's form is asked for, and the settings the server will not take
         self.last_usage: dict[str, int] = {}
         self.answered_by: dict[str, int] = {}
         self.down: dict[str, str] = {}
@@ -612,23 +641,64 @@ class OpenAICompatTagger:
     # -- request shape --------------------------------------------------
 
     def system_text(self) -> str:
-        return self.spec.system + _json_instruction(self.spec)
+        text = self.spec.system + _json_instruction(self.spec)
+        if self._form in ("object", "none"):
+            text += "\nThe object's schema: " + json.dumps(self.spec.tool_definition()["input_schema"])
+        return text
 
     def params(self, request: PageRequest) -> dict:
         schema = self.spec.tool_definition()["input_schema"]
+        form: dict = {"type": "json_object"}
+        if self._form in ("strict", "loose"):
+            form = {"type": "json_schema", "json_schema": {"name": self.spec.tool_name, "strict": self._form == "strict", "schema": schema}}
         return {
             "model": self.model,
-            "max_tokens": self.max_tokens,
-            "temperature": 0,
+            "max_completion_tokens" if "max_tokens" in self._unfit else "max_tokens": self.max_tokens,
+            **({} if "temperature" in self._unfit else {"temperature": 0}),
             "messages": [
                 {"role": "system", "content": self.system_text()},
                 {"role": "user", "content": self.spec.render(request)},
             ],
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {"name": self.spec.tool_name, "strict": True, "schema": schema},
-            },
+            **({} if self._form == "none" else {"response_format": form}),
         }
+
+    def _without(self, detail: str, sent: tuple[str, frozenset[str]]) -> bool:
+        """Leave out what the server says it will not take. False when its answer names nothing that can be."""
+        if (self._form, self._unfit) != sent:
+            return True  # another request found it out meanwhile
+        said = detail.lower()
+        name = next((n for n in ("max_tokens", "temperature") if n in said and n not in self._unfit), None)
+        if name:
+            self._unfit = self._unfit | {name}
+        elif any(w in said for w in ("response_format", "schema", "strict", "grammar", "json_object")) and self._form != FORMS[-1]:
+            self._form = FORMS[FORMS.index(self._form) + 1]
+        else:
+            return False
+        return True
+
+    def _post(self, endpoint: str, request: PageRequest) -> tuple[dict, dict]:
+        """(the request sent, the server's answer)."""
+        waits = list(WAITS)
+        while True:
+            sent = self._form, self._unfit
+            body = self.params(request)
+            try:
+                return body, self._http("POST", f"{endpoint}/chat/completions", body, self.timeout)
+            except LocalHTTPError as exc:
+                if not self.patient:
+                    raise
+                if exc.status in (401, 402, 403, 404):
+                    raise EndpointDown({401: "the key was refused", 403: "the key was refused", 402: "the account has no credit left"}.get(exc.status, "the address or the model is not known there") + f" ({exc})") from None
+                if exc.status == 429 or exc.status >= 500:
+                    if waits:
+                        wait = waits.pop(0)
+                        self._sleep(min(exc.wait if exc.wait is not None else wait, 60.0))
+                        continue
+                    if exc.status in (429, 503, 529):
+                        raise EndpointDown(f"the server takes no more for now ({exc})") from None
+                elif exc.status in (400, 422) and self._without(exc.detail, sent):
+                    continue
+                raise
 
     # -- before sending -------------------------------------------------
 
@@ -652,10 +722,12 @@ class OpenAICompatTagger:
         self,
         requests: Iterable[PageRequest],
         on_result: Callable[[RawTagResult], None] | None = None,
+        stop: Callable[[], bool] | None = None,
     ) -> tuple[RawTagResult, ...]:
         """One result per request, in request order. `on_result` is called
         once per result as it arrives (from worker threads, one at a time), so
-        a long run can be stored as it goes."""
+        a long run can be stored as it goes. Once `stop` says so no further
+        request is sent, and those not sent have no result."""
         import threading
         from collections import deque
 
@@ -670,7 +742,7 @@ class OpenAICompatTagger:
         lock = threading.Lock()
         used: dict[str, int] = {}
         ratios: list[float] = []
-        self.answered_by, self.down, self.last_usage = {}, {}, {}
+        self.answered_by, self.down, self.last_usage = {}, {}, used  # filled as the answers come, before `on_result` is called
 
         def keep(raw: RawTagResult, endpoint: str | None, usage: dict[str, int], ratio: float | None = None) -> None:
             with lock:
@@ -696,7 +768,7 @@ class OpenAICompatTagger:
         def work(endpoint: str) -> None:
             while True:
                 with lock:
-                    if endpoint in self.down or not queue:
+                    if endpoint in self.down or not queue or (stop is not None and stop()):
                         return
                     request = queue.popleft()
                 try:
@@ -717,17 +789,15 @@ class OpenAICompatTagger:
             t.start()
         for t in threads:
             t.join()
-        for request in list(queue):  # every endpoint went down
+        for request in list(queue) if len(self.down) == len(self.endpoints) else ():  # every endpoint went down
             keep(_missing(request.request_id, self.model, "no endpoint reachable", self.version), None, {})
-        self.last_usage = used
-        return tuple(found[i] for i in ids)
+        return tuple(found[i] for i in ids if i in found)
 
     def _one(self, endpoint: str, request: PageRequest) -> tuple[RawTagResult, dict[str, int], float | None]:
         """One page on one endpoint: the row, its token counts, and its
         characters per prompt token (None when the row is an error)."""
-        body = self.params(request)
         try:
-            response = self._http("POST", f"{endpoint}/chat/completions", body, self.timeout)
+            body, response = self._post(endpoint, request)
         except (LocalHTTPError, RequestTimedOut) as exc:
             return _missing(request.request_id, self.model, _short(str(exc)), self.version), {}, None
         sent_chars = sum(len(m["content"]) for m in body["messages"])
@@ -767,6 +837,8 @@ class OpenAICompatTagger:
         content = _get(_get(choices[0], "message"), "content")
         if not isinstance(content, str):
             return fail("no message content")
+        if self._form in ("object", "none"):  # nothing held the server to bare JSON, and many set it in a code fence
+            content = re.sub(r"\A\s*```(?:json)?\s*\n(.*)\n\s*```\s*\Z", r"\1", content, flags=re.S)
         try:
             payload = json.loads(content)
         except ValueError:

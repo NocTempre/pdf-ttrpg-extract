@@ -66,6 +66,25 @@ class Engine(Protocol):
 CUDA = "CUDAExecutionProvider"
 
 
+def _own_cores() -> int | None:
+    """How many threads to ask for where the system says which cores are ours.
+
+    Left to itself, ONNX Runtime asks for every core of the machine, and in a
+    container that was given some of them it prints an error for each of the
+    others. The count of cores cannot tell such a container from a machine:
+    it is already the container's own. RapidOCR drops a number above it."""
+    if not hasattr(os, "sched_getaffinity"):
+        return None
+    return min(len(os.sched_getaffinity(0)), os.cpu_count() or 1)
+
+
+def _on_card(rapidocr, params: Mapping[str, object]) -> tuple:
+    """The engine with its three models open, and what they run on."""
+    engine = rapidocr.RapidOCR(params=params)
+    parts = (engine._load_det_model, engine._load_cls_model, engine._load_rec_model)
+    return engine, {part().session.session.get_providers()[0] for part in parts}
+
+
 class Rapid:
     """RapidOCR with the models its package carries. The device is no part of
     the engine's name: the models are the same files on either.
@@ -81,9 +100,7 @@ class Rapid:
         import rapidocr
 
         params = {"Global.log_level": "error"}
-        if not threads and hasattr(os, "sched_getaffinity") and len(os.sched_getaffinity(0)) < (os.cpu_count() or 1):
-            # A container given some of the machine's cores: ONNX Runtime would ask for the others too, and print an error for each.
-            threads = len(os.sched_getaffinity(0))
+        threads = threads or _own_cores()
         if threads:
             params["EngineConfig.onnxruntime.intra_op_num_threads"] = threads
             params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
@@ -98,10 +115,17 @@ class Rapid:
             params["EngineConfig.onnxruntime.cuda_ep_cfg.cudnn_conv_algo_search"] = "HEURISTIC"
             params["EngineConfig.onnxruntime.cuda_ep_cfg.arena_extend_strategy"] = "kSameAsRequested"
         logging.getLogger("RapidOCR").setLevel(logging.ERROR)
-        self._engine = rapidocr.RapidOCR(params=params)
-        if cuda:
-            used = {part().session.session.get_providers()[0] for part in (self._engine._load_det_model, self._engine._load_cls_model, self._engine._load_rec_model)}
+        if not cuda:
+            self._engine = rapidocr.RapidOCR(params=params)
+        else:
+            # ONNX Runtime looks for CUDA as a plug-in before it takes the one it was built with, and warns that there is none.
+            onnxruntime.set_default_logger_severity(3)
+            try:
+                self._engine, used = _on_card(rapidocr, params)
+            finally:
+                onnxruntime.set_default_logger_severity(2)
             if used != {CUDA}:
+                _on_card(rapidocr, params)  # once more with its warnings, since what is missing is said in one
                 raise OcrError(f"the card was asked for and ONNX Runtime would run on {', '.join(sorted(used - {CUDA}))}; deploy/check_card.py says what is missing")
         self.name = f"rapidocr {version('rapidocr')}"
         folder = Path(rapidocr.__file__).parent / "models"

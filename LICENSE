@@ -1,0 +1,23 @@
+Copyright (c) 2026 NocTempre. All rights reserved.
+
+The source code in this repository is published so that it can be read. No
+open-source licence, and no other licence, is granted with it. What GitHub's
+Terms of Service let its users do with a public repository, to view it and to
+fork it on GitHub, they may do. Any other copying, use, change, or
+distribution needs the copyright holder's written permission; ask by opening
+an issue.
+
+A licence may be chosen later. It will apply from the version that carries it.
+
+Not covered by this notice:
+
+- Programs and models this one uses are not part of this repository. Each is
+  installed from its own source and has its own licence. PyMuPDF, which the
+  optional `export` part needs to write a PDF, is under the GNU Affero General
+  Public License 3.0 or a commercial licence from Artifex.
+- Books are not part of this repository either. Running this program on a book
+  gives nobody any right in the book or in what is made from it.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED. IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM,
+DAMAGES, OR OTHER LIABILITY ARISING FROM THE SOFTWARE OR ITS USE.

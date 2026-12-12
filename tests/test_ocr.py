@@ -84,3 +84,31 @@ def test_the_card_is_used_or_refused_never_quietly_replaced():
         pytest.skip("this machine has the CUDA build")
     with pytest.raises(ocr.OcrError, match="the card was asked for"):
         ocr.Rapid(cuda=True)
+
+
+@pytest.mark.parametrize("own, counted, asked", [(3, 3, 3), (3, 8, 3), (4, 2, 2)])
+def test_a_container_asks_for_its_own_cores_whatever_it_counts(monkeypatch, own, counted, asked):
+    """In a container the count of cores is already the container's, so a comparison with it says nothing (D126)."""
+    pytest.importorskip("rapidocr")
+    monkeypatch.setattr(ocr.os, "sched_getaffinity", lambda _: set(range(own)), raising=False)
+    monkeypatch.setattr(ocr.os, "cpu_count", lambda: counted)
+    engine = ocr.Rapid()._engine
+    options = engine._load_det_model().session.session.get_session_options()
+    assert (options.intra_op_num_threads, options.inter_op_num_threads) == (asked, 1)
+
+
+def test_the_card_is_opened_quietly_and_its_failure_is_not(monkeypatch):
+    ort = pytest.importorskip("onnxruntime")
+    rapidocr = pytest.importorskip("rapidocr")
+    level, opened = [2], []
+    monkeypatch.setattr(ort, "set_default_logger_severity", lambda n: level.append(n))
+    monkeypatch.setattr(ort, "preload_dlls", lambda: None)
+    runs_on = [ocr.CUDA]
+    monkeypatch.setattr(ocr, "_on_card", lambda *_: (opened.append(level[-1]), (None, set(runs_on)))[1])
+    ocr.Rapid(cuda=True)
+    assert opened == [3] and level[-1] == 2
+    opened.clear()
+    runs_on[:] = ["CPUExecutionProvider"]
+    with pytest.raises(ocr.OcrError, match="the card was asked for"):
+        ocr.Rapid(cuda=True)
+    assert opened == [3, 2], "what is missing is said in a warning, so it is opened again with them"

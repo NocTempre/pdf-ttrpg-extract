@@ -14,6 +14,7 @@ from pathlib import Path
 
 ENV_VAR = "TTRPG_EXTRACT_DATA"
 KEY_FILE_ENV = "TTRPG_EXTRACT_KEY_FILE"
+CONNECTIONS_ENV = "TTRPG_EXTRACT_CONNECTIONS"
 PDF_DIR_ENV = "TTRPG_EXTRACT_PDFS"
 """A folder holding the source PDFs, for a command given no `--pdf` and no `--pdf-dir`."""
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -60,6 +61,17 @@ def data_dir(explicit: str | os.PathLike[str] | None = None, *, repo_root: Path 
     path = Path(raw).expanduser().resolve()
     if _in_repo(path, repo_root):
         raise DataDirError(f"data directory must be outside the repository ({repo_root})")
+    return path
+
+
+def connections_file() -> Path:
+    """Where the service keeps the API accounts and servers entered on its web
+    page, keys included: `TTRPG_EXTRACT_CONNECTIONS`, else
+    `~/.ttrpg-extract/connections.json`. Never in the repository."""
+    raw = os.environ.get(CONNECTIONS_ENV)
+    path = Path(raw).expanduser() if raw else Path.home() / ".ttrpg-extract" / "connections.json"
+    if _in_repo(path.resolve(), REPO_ROOT):
+        raise KeyFileError(f"the file of connections must be outside the repository ({REPO_ROOT})")
     return path
 
 

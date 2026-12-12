@@ -113,7 +113,7 @@ def test_a_pdf_put_in_the_folder_goes_all_the_way_and_is_left_alone_after(place)
     again.once()
     assert c2.calls == []
     page = (place / "data" / "index.html").read_text(encoding="utf-8")
-    assert "the-book-of-vorls-v2/source/audit/index.html" in page and "nothing is sent to a model" in page
+    assert "the-book-of-vorls-v2/source/audit/index.html" in page and "nothing that costs money is sent" in page
 
 
 def test_a_changed_input_runs_what_is_made_from_it_again_and_nothing_else(place):

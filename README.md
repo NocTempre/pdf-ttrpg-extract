@@ -40,7 +40,7 @@ ttrpg-extract --data-dir /srv/ttrpg/data serve --inbox /srv/ttrpg/inbox --settin
 
 `serve` watches the folder and moves every PDF in it through the pipeline by itself: extraction, calibration, OCR, the outline, the source document with its tables, pictures, tags and highlighted pages, and the OCR comparison. `<data>/index.html` lists every book, where it stands, what it waits for, and links to its output. It can be stopped and started anywhere, and goes on from what is on disk; `--once` makes one pass and stops.
 
-- It sends nothing to a model unless the settings name one, give its price, and set a limit in dollars. The limit is the go-ahead on spend. [settings.example.toml](deploy/settings.example.toml) explains each setting and spends nothing as it stands.
+- It sends nothing to a model unless the settings or the web page name one, give its price, and set a limit in dollars. The limit is the go-ahead on spend. A model you price at nothing, on a machine of your own or a Claude plan, needs no limit: picking it is the go-ahead. [settings.example.toml](deploy/settings.example.toml) explains each setting and spends nothing as it stands.
 - A book a stage refuses waits for you, with the reason on the status page, and the other books go on.
 - To keep it running in a container of its own: [Local compute](docs/LOCAL-COMPUTE.md#the-service-a-folder-in-finished-books-out).
 - The entry tagger, the audience and rule-part runs, and the repair steps are not in it yet; `source` picks up any that were run by hand.
@@ -188,6 +188,8 @@ A book holds more than its game: credits, a contents page, backers, a licence, a
 
 A key file inside this repository is refused without being read. The key is passed to the SDK client and is never printed or stored.
 
+The service's web page can hold more than one account, and servers of your own; `--connection ID` on `outline`, `tag`, `parts`, `ties` and `sort` asks there instead. See [Connections](docs/LOCAL-COMPUTE.md#connections-other-accounts-apis-and-servers-of-your-own).
+
 ## Re-extracting a book
 
 `extract --replace` reads the book again. Block ids then name other text, so everything stored for the old extraction is refused rather than reused: learn the profile again (`profile --relearn`, which drops the rulings that name old blocks and keeps the rest), build the requests again, tag again, and start the ledger again with `build --accept-ledger`. A page-range pilot is its own extraction and belongs under its own alias.
@@ -251,3 +253,7 @@ Actions are `heading`, `body`, `furniture`, `skip`, and `name_table`. `profile -
 ```
 
 Tests use synthetic pages only. The one test that runs real Docling builds its own two-page PDF and skips when Docling is absent.
+
+## Licence
+
+The source is published to be read; all rights are reserved, and no open-source licence is granted for now. See [LICENSE](LICENSE). What this program installs has licences of its own: PyMuPDF, which only the PDF output needs, is AGPL-3.0 or commercial.

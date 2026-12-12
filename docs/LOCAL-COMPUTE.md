@@ -172,7 +172,9 @@ On a machine made another way (it needs Python 3.12 or later), put a checkout at
 
 The round arrow beside a step does that step again from nothing; for several books, pick them and use "Do again". What the step had made is moved to `_service/cleared` in the data folder, where the last one of each step stays. The arrow at "PDF extracted" starts the whole book over and sets its answers aside too. A step that asks a model costs again, within the limit. "Try again" is for a step that stopped, and keeps what it had done.
 
-The Build tab makes a version of one book, or of several in one file: an SRD (the rules only), a player version (no spoilers, nothing for the judge only), or a primer (the lore and what the players' choices are like, no rules, no spoilers, nothing for the judge). It needs a model named for `sort`. A book that is not sorted yet goes to the top of the queue and the build waits for it. The files are in `_exports` of the data folder. The Inspect tab shows a page as printed, or the PDF itself, beside the highlighted tags or beside the document with what each version made of every passage.
+The Build tab makes a version of one book, or of several in one file: an SRD (the rules only), a player version (no spoilers, nothing for the judge only), or a primer (the lore and what the players' choices are like, no rules, no spoilers, nothing for the judge). It needs a model named for `sort`. A book that is not sorted yet goes to the top of the queue and the build waits for it. The files are in `_exports` of the data folder. 
+
+The Inspect tab is for reading what was made of a book. "Pages" puts any two of these side by side: the page as printed, the PDF itself, the highlighted tags, the extracted text as it reads, the same with its tags and what each version made of every passage, the OCR text, and the OCR lines where they stand on the page. What one reading has and the other has not is coloured. "Tables" shows each table as printed beside its cells, "Pictures" is a gallery, "Abbreviations" a table, and "OCR differences" lists every place where the two readings disagree. Each view links the raw file it was read from. The paragraphs of the OCR text are put together from where its lines stand, for the eye only: a table comes out column by column there.
 
 Under "Models and spending" it sets which model is asked for what, and the limit in dollars. It can do so only with a password under `[panel]` in the settings; the installer makes one up and prints it, and any user name will do. What is set there goes before the settings file until that value is changed in the file. The page is plain HTTP, so keep it inside a home network. `port = 0` under `[panel]` in the settings turns it off.
 
@@ -223,12 +225,36 @@ The service copies between those folders and its own disk, so it goes on when th
 
 ### Let it spend
 
-Nothing is sent to a model until both are done, and the limit is the go-ahead on spend:
+Nothing is sent to a model that has a price until both are done, and the limit is the go-ahead on spend. (A model on a machine of your own or on a plan needs neither: see [Connections](#connections-other-accounts-apis-and-servers-of-your-own).)
 
 1. Put the API key in `/etc/ttrpg-extract/settings.toml`, as `key` under `[api]`. Only root and the service can read that file. A key in `/etc/ttrpg-extract/anthropic-api-key.txt` is used when the settings hold none.
 2. On the web page, under "Models and spending", choose a model for each thing to be asked and set the limit. Or name them in the settings file under `[models]` and `[budget]`, then `systemctl restart ttrpg-extract`.
 
 A batch goes out only if the most it could cost fits under what is left of the limit, counting every batch still out at its most. What was spent is in `/srv/ttrpg/data/_service/spend.jsonl`. Books done without the model get their outline, and their document again, once there is room.
+
+### Connections: other accounts, APIs, and servers of your own
+
+Under "Models and spending" on the web page, "Connections" lists the places where models are asked. Anthropic's batch API is always there. Add others with "Add a connection", give the address and the key, and press "Test, and find its models", which costs nothing. Every step then offers the models of every connection, so the outline can go to one and the tags to another.
+
+| Kind | What it is | Cost |
+|------|------------|------|
+| Anthropic | The batch API, also with a second account's key | Half price; most answers within the hour |
+| OpenAI-compatible | Any server with `/v1/models` and `/v1/chat/completions`: OpenAI, OpenRouter, Gemini, or Ollama, llama.cpp, LM Studio and vLLM on a machine of your own | The prices you enter for each model |
+| Claude Code | The `claude` program on the service's machine, on the Claude plan you signed it in to | Uses up the plan's limits |
+
+- The limit in dollars is held to the prices you enter. A model with 0 and 0 is taken to cost nothing and needs no limit: picking it is the go-ahead. A model of a hosted API without a price cannot be picked.
+- Only Anthropic's API takes batches here. The others answer one request at a time, so their work is done in turns of up to ten minutes between the other books' steps. Every answer is stored as it comes, and the next turn goes on from there.
+- A server of your own must take a prompt of about 16,000 tokens. Ollama's default context is less: set `OLLAMA_CONTEXT_LENGTH`. A prompt that was cut short is found by its token count and not used, unless the cut is small.
+- Keys stand in `/var/lib/ttrpg-extract/connections.json`, which only the service can read, and not in the data folder, which is shared. A key is never shown again. It goes only to the address it was entered for: with another address it has to be entered again. It is not sent over plain `http` outside the home network. The page itself is plain HTTP, so a key typed into it crosses your own network unencrypted.
+
+For Claude Code, install the program as the service's user and sign it in there once:
+
+```bash
+runuser -u ttrpg -- env HOME=/home/ttrpg bash -c 'curl -fsSL https://claude.ai/install.sh | bash'
+runuser -u ttrpg -- env HOME=/home/ttrpg /home/ttrpg/.local/bin/claude
+```
+
+This program never asks for that sign-in and never reads it; it runs `claude -p` with no tools. Anthropic's documentation points services to an API key, forbids other programs to collect a plan's sign-in, and does not say whether a service you run for yourself alone may use your plan. Whether it suits your plan's terms is yours to judge. Nothing uses it until you add it and pick it.
 
 ### Bring books already made
 

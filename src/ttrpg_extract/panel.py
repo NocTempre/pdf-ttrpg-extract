@@ -1,7 +1,8 @@
 """The service's web page: what runs, what waits, and a few buttons (D121).
 
 Served by the service itself from the standard library. It shows structure
-only: names, states, counts, and the line a stage ended on. No key is served.
+only: names, states, counts, and the line a stage ended on. A key can be
+entered and replaced, and is never sent back.
 With a password in the settings the page asks for it, and can then open a
 book's files and change the models and the limit on spend; without one it can
 do neither. It is plain HTTP, for a home network and not for the internet.
@@ -28,7 +29,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote, unquote
 
-from . import folders, ocr, paths, service, store
+from . import connections, folders, ocr, paths, service, store, views
+from .views import page_of
 
 if TYPE_CHECKING:
     from .service import Service
@@ -84,49 +86,14 @@ def steps(worker: Service, alias: str, now: dict) -> tuple[dict, list[list[str]]
     ready = (source / f"{alias}.md").exists() and all(x[0] in ("done", "off") for x in (table["extracted"], table["images"], table["ocr"], *(t[1] for t in tagged)))
     table["done"] = ["done", ""] if ready else ["waiting", ""]
     links = [[name, at + path] for name, path, there in (
-        ("Document", f"source/{quote(alias)}.md", source / f"{alias}.md"),
+        ("Markdown", f"source/{quote(alias)}.md", source / f"{alias}.md"),
         ("Page images", "source/audit/index.html", drawn),
-        ("OCR comparison", "readings.json", paths.readings_path(root, alias)),
-        ("Abbreviations", "abbreviations.json", paths.abbreviations_path(root, alias)),
+        ("OCR comparison (JSON)", "readings.json", paths.readings_path(root, alias)),
+        ("Abbreviations (JSON)", "abbreviations.json", paths.abbreviations_path(root, alias)),
         ("SRDs", "srd/", home / "srd"),
         ("All files", "source/", source),
     ) if there.exists()] if worker.settings.panel_password else []
     return table, links
-
-
-_ENTRY = re.compile(r"<!-- (\{.*?\}) -->\n(.*?)(?=\n<!-- |\Z)", re.S)
-_read: dict = {}  # the document last inspected, its entries by page, and what each version left out
-
-
-def page_of(worker: Service, book: str, page: int) -> dict | None:
-    """One page of a book for the Inspect tab: each entry of its document,
-    with its tags, and what each version made of it."""
-    from .sorting import VERSIONS
-
-    source = paths.source_dir(worker.root, book) / f"{book}.md"
-    if book not in {b.alias for b in list(worker.books)} or not source.exists():
-        return None
-    reports = {v: paths.srd_dir(worker.root, book) / f"{book}-{v}.report.json" for v in VERSIONS}
-    key = (str(source), *(p.stat().st_mtime_ns if p.exists() else 0 for p in (source, *reports.values())))
-    if _read.get("key") != key:
-        pages: dict[int, list] = {}
-        for held, text in _ENTRY.findall(source.read_text(encoding="utf-8")):
-            entry = json.loads(held)
-            blocks = [b for b in entry.get("blocks", ()) if isinstance(b, dict)]
-            for at in sorted({b.get("page") for b in blocks if b.get("page")}):
-                pages.setdefault(at, []).append({"text": text.strip()[:6000], "kind": entry.get("kind", ""), "tags": entry.get("tags", []), "ids": [b.get("id") for b in blocks]})
-        _read.clear()
-        _read.update(key=key, pages=pages, reports={v: store.read_json(p) for v, p in reports.items() if p.exists()},
-                     count=sum(1 for _ in paths.source_audit_dir(worker.root, book).glob("page-*.html")))
-    entries = []
-    for entry in _read["pages"].get(page, ()):
-        fate = {}
-        for v, report in _read["reports"].items():
-            out = [report["left_out"][i] for i in entry["ids"] if i in report["left_out"]]
-            cut = [why for i in entry["ids"] for why in report["cut"].get(i, ())]
-            fate[v] = ["out", out[0]] if out and len(out) == len(entry["ids"]) else ["part", (out + cut)[0]] if out or cut else ["kept", ""]
-        entries.append({**entry, "versions": fate})
-    return {"book": book, "page": page, "pages": _read["count"], "entries": entries}
 
 
 def _all_steps(worker: Service) -> dict[str, tuple[dict, list[list[str]]]]:
@@ -243,6 +210,14 @@ def _pages(worker: Service, now: dict) -> tuple[int, int] | None:
     return sum(1 for _ in paths.ocr_dir(worker.root, now["book"]).glob("page-*.json")), now["pages"]
 
 
+def _keyed() -> bool:
+    """Whether the machine itself holds an Anthropic key."""
+    try:
+        return bool(os.environ.get("ANTHROPIC_API_KEY") or paths.read_api_key())
+    except (OSError, ValueError):
+        return False
+
+
 def state(worker: Service) -> dict:
     now, control, disk = worker.now, worker.control, shutil.disk_usage(worker.root)
     books, place = [], {a: i for i, a in enumerate(worker.queue())}
@@ -265,10 +240,14 @@ def state(worker: Service) -> dict:
         b["steps"], b["links"] = looked.get(b["book"], (None, []))
         page = next((h for n, h in b["links"] if n == "Page images"), "")
         b["cover"] = page.replace("index.html", "page-0001.jpg")
-    models = {**service.PRICES, **chosen.prices}
+    held, own = chosen.connections, chosen.connections.get(connections.ANTHROPIC) or connections.Connection(connections.ANTHROPIC, "anthropic", "Anthropic")
+    models = [(m, m, own.name, p) for m, p in {**service.PRICES, **chosen.prices, **own.models}.items()]
+    models += [(connections.join(c.id, m), m, c.name, p) for c in held.values() if c.id != own.id for m, p in ({**service.PRICES, **c.models} if c.kind == "anthropic" else c.models).items()]
     return {
+        "connections": [{**connections.shown(own), "has_key": bool(own.key or chosen.api_key or _keyed()), "fixed": own.id not in held}, *(connections.shown(c) for c in held.values() if c.id != own.id)] if chosen.panel_password else [],
+        "presets": connections.PRESETS,
         "card": card(), "can_set": bool(chosen.panel_password), "book_limit_usd": chosen.book_limit_usd,
-        "models": [{"model": m, "in": i, "out": o} for m, (i, o) in models.items()],
+        "models": [{"model": ref, "name": name, "at": at, "in": p[0], "out": p[1], "plan": (c := held.get(connections.split(ref)[0])) is not None and c.kind == "claude-code"} for ref, name, at, p in models],
         "features": [{"name": f, "label": label, "model": chosen.model(f), "answered": worker.answers[f][0], "out": worker.answers[f][1]} for f, label in service.FEATURES.items()],
         "versions": VERSIONS, "builds": [{k: b[k] for k in ("id", "kind", "books", "state", "why", "files")} for b in reversed(worker.builds)],
         "api": batches(worker), "hold": control.hold, "twins": [{"pdf": n, "book": a, "first": f} for n, a, f in worker.twins],
@@ -368,6 +347,10 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                 _, _, book, page, *_rest = [*self.path.split("/"), "", ""]
                 found = page_of(worker, unquote(book), int(page) if page.isdigit() else 0)
                 self._json(200 if found else 404, found or {"error": "no such page, or the book has no document yet"})
+            elif self.path.startswith("/view/") and worker.settings.panel_password:
+                _, _, book, what, *_rest = [*self.path.split("/"), "", ""]
+                found = views.whole(worker, unquote(book), what)
+                self._json(200 if found else 404, found or {"error": "no such view, or the book has no document yet"})
             elif self.path.startswith("/files/"):
                 self._open()
             else:
@@ -394,6 +377,19 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                         self._json(403, {"error": "the page can change this only when the settings give it a password"})
                         return
                     worker.choose(asked["changes"])
+                    self._json(200, state(worker))
+                    return
+                if asked["action"] in ("connect", "disconnect", "try"):
+                    if not worker.settings.panel_password:
+                        self._json(403, {"error": "connections are changed here only when the settings give the page a password"})
+                        return
+                    if asked["action"] == "try":
+                        self._json(200, {"models": worker.try_connection(asked["connection"])})
+                        return
+                    if asked["action"] == "connect":
+                        worker.connect(asked["connection"])
+                    else:
+                        worker.disconnect(str(asked.get("id", "")))
                     self._json(200, state(worker))
                     return
                 books = asked.get("books", [])

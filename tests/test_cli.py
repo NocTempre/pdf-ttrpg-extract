@@ -265,7 +265,7 @@ def test_a_build_of_some_pages_never_removes_what_the_ledger_knows(data, capsys)
 class _FakeTagger:
     made: list = []
 
-    def __init__(self, model, *, effort=None):
+    def __init__(self, model, *, effort=None, spec=None, max_tokens=None):
         self.model, self.effort = model, effort
         _FakeTagger.made.append(self)
 

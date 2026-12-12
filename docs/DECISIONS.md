@@ -2058,3 +2058,23 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - The owner's word for the corrections step, which is not built: the machine's steps may be done again freely, and what they can find (a keyword index, guessed abbreviations) should go to the model as more to go by.
 - Tested: 10 new tests, four of them the page in a browser by Playwright, which the owner suggested. They are skipped where Playwright is missing. They do not catch the picture that one browser refused to load in the Inspect tab (D124): Chromium loads it either way.
 - Cost: $0.43 for one sorting run.
+
+## 2026-12-12 — D126: ONNX Runtime's harmless messages are stopped where they start
+
+- After the update of D125 OCR ran on the card again, and the installer still printed 15 errors about threads and 3 warnings about a plug-in before it said so. The owner asked for both to go.
+- The errors: D125 named the number of threads only where the container's cores were fewer than `os.cpu_count()`. In the owner's container that condition was never true: the count is most likely the container's own there, which was not read on the machine. The number is now always named where the system says which cores a program may use, and is never above the count, because RapidOCR drops a larger one.
+- The warnings: ONNX Runtime looks for CUDA as a plug-in first. The models are now opened without warnings. When they do not run on the card they are opened once more with warnings, because the reason is a warning too.
+- Rejected: hiding the output of the check in the installer. The same lines stand in the log of every book's OCR, and a real reason would go with them.
+- On a machine that is no container, OCR on the processor now asks for every logical core, where ONNX Runtime would have taken the physical ones. What that does to its speed was not measured.
+
+## 2026-12-12 — D127: Connections, readable views, and a licence notice
+
+- The owner asked for the web page to handle several models, to enter and edit APIs with local ones and if possible a plan among them, and to ship it soon; then for a saner way than raw JSON to look at what extraction and OCR made; then for a licence, with rights kept and no open one for now.
+- Connections: a place that answers is a connection, and a step is given a model by `connection::model`. A bare name still means Anthropic's batch API, so stored choices and settings stand. Everything else is asked one request at a time, in turns that store each answer, behind the same submit and collect the batches have; the steps, gates and stored files are unchanged.
+- Keys are in one file outside the data directory, since that is shared on the network, readable by the service alone. A key stays with the address it was entered for, is not sent over http outside the home network, is not carried along by a redirect, and is taken out of any error a server sends back.
+- Spend: the limit is held to the prices the owner enters. A model priced 0 and 0 needs no limit. This keeps the rule that no whole-book run starts without the owner's go-ahead, because picking the model is one; a hosted model without a price cannot be picked.
+- The plan: Claude Code is run as its owner installed it and signed it in. Anthropic's documentation forbids other programs to collect or pass on a plan's sign-in, and points services to API keys; it does not settle a service with one user. So it is off until added, and the page and the guide say this.
+- Rejected: an SDK for each provider, since all of them speak the OpenAI format; reading or asking for a plan's token; working out prices by asking the provider, since most do not say.
+- Views: the Inspect tab shows the extracted text and the OCR as they read, tables beside their print, pictures as a gallery, abbreviations as a table, and the differences between the two readings. Nothing new is made or stored. OCR paragraphs are put together from where the lines stand and are for reading only; nothing compares them.
+- The licence: all rights reserved, with the source to be read. Of what the program uses, only PyMuPDF (AGPL-3.0 or commercial) bears on a later choice; it writes the PDF output and is not shipped here.
+- Tested: the commands against a server on this machine, the page in a browser from adding a connection to removing it, and the views on one finished book. Not tested: any hosted API other than Anthropic's, a real Ollama, and the `claude` program, whose answers in the tests are made up after its documentation.

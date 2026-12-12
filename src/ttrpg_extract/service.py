@@ -19,9 +19,11 @@ A book waits, and the others go on, when:
 
 Spending. Book text is sent to a model only when the settings name a model for
 the stage and a limit in dollars, and the limit holds the most the batch could
-cost beside everything already spent or out. With no limit nothing is ever
-sent. The limit is the owner's go-ahead on spend: it is given in the settings
-file or on the web page behind its password, and has no default.
+cost beside everything already spent or out. With no limit nothing that has a
+price is ever sent. The limit is the owner's go-ahead on spend: it is given in
+the settings file or on the web page behind its password, and has no default.
+A model the owner priced at nothing, on a connection they added (their own
+machine, or a plan), needs no limit: picking it is the go-ahead (D127).
 """
 
 from __future__ import annotations
@@ -43,7 +45,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import folders, ocr, outline, paths, store, tagger
+from . import connections, folders, ocr, outline, paths, store, tagger
 from .calibration import Calibration
 
 HOME = "_service"
@@ -78,6 +80,9 @@ PRICES = {"claude-haiku-5-5": (0.05, 0.25), "claude-sonnet-5-5": (1.0, 5.0), "cl
 
 TAG_TOKENS = 10_000
 """Output cap of one tag request. The money put aside is sized on it; a page took about 650 in the runs so far."""
+
+TURN = 600.0
+"""Seconds a sweep gives to models that answer at once. The machine's own steps of the other books wait that long."""
 
 SWEEP, POLL = 600.0, 300.0
 """Seconds between looks at what to send and collect while books are worked on, and between two questions about one batch."""
@@ -123,6 +128,7 @@ class Settings:
     panel_port: int = 0  # the web page; 0: none
     panel_password: str = field(default="", repr=False)  # without one the page cannot change models or money
     api_key: str = field(default="", repr=False)  # given to the stages that ask a model, and never printed
+    connections: Mapping[str, connections.Connection] = field(default_factory=dict, repr=False)  # the accounts and servers entered on the web page
 
     def __post_init__(self) -> None:
         if self.device not in ("auto", "cpu", "cuda", "mps"):
@@ -151,7 +157,18 @@ class Settings:
         return getattr(self, f"{feature}_model")
 
     def price(self, model: str) -> tuple[float, float] | None:
-        return self.prices.get(model) or PRICES.get(model)
+        """Dollars a million tokens in and out, of a model or of a `connection::model`."""
+        at, name = connections.split(model)
+        c = self.connections.get(at)
+        if c is not None and name in c.models:
+            return c.models[name]
+        if at != connections.ANTHROPIC and (c is None or c.kind != connections.ANTHROPIC):
+            return None
+        return self.prices.get(name) or PRICES.get(name)
+
+    def free(self, model: str) -> bool:
+        """Whether the owner says an answer of it costs nothing: their own machine, or a plan."""
+        return bool(model) and self.price(model) == (0.0, 0.0)
 
 
 CHOICES = ("limit_usd", "book_limit_usd", *(f"{feature}_model" for feature in FEATURES))
@@ -250,7 +267,10 @@ class Purse:
         return (size["total_chars"] / CHARS_PER_TOKEN * into + size["requests"] * max_tokens * out) / 1e6
 
     def why_not(self, book: str, model: str, usd: float) -> str:
-        """Why a batch of at most `usd` may not be sent, or ''."""
+        """Why a batch of at most `usd` may not be sent, or ''. What costs
+        nothing needs no limit: naming the model for the step is the go-ahead."""
+        if self.settings.free(model):
+            return ""
         if not self.settings.limit_usd:
             return f"no limit is set, so nothing is sent (this batch: at most ${usd:.2f} with {model})"
         left = self.settings.limit_usd - self.held()
@@ -272,7 +292,7 @@ class Purse:
         into, out = self.settings.price(str(row["model"])) or (0.0, 0.0)
         # Writing a cache costs at most twice the plain price; reading one is counted at the plain price.
         read = usage.get("input_tokens", 0) + usage.get("cache_read_input_tokens", 0) + 2 * usage.get("cache_creation_input_tokens", 0)
-        if into or out:
+        if into or out or self.settings.free(str(row["model"])):
             self._add({"id": ident, "usd": round((read * into + usage.get("output_tokens", 0) * out) / 1e6, 6)})
 
     def release(self, ident: str) -> None:
@@ -392,6 +412,11 @@ class Register:
 
 def _mtime(*files: Path) -> int:
     return max((p.stat().st_mtime_ns for p in files if p.exists()), default=0)
+
+
+def _turns(batch: Path) -> bool:
+    """Whether the record is of a model that answers at once, and not of a batch that is out (D127)."""
+    return str(store.read_json(batch).get("batch_id", "")).startswith("turns-")  # type: ignore[union-attr]
 
 
 class CutShort(Exception):
@@ -519,6 +544,14 @@ class Service:
         self.choices: dict[str, object] = {}
         self.register = Register(root)
         self.purse = Purse(root / HOME / "spend.jsonl", settings)
+        self.connections_path = paths.connections_file()
+        if self.connections_path.resolve().is_relative_to(root.resolve()):
+            raise ServiceError("the file of connections holds keys and may not lie in the data directory, which others may read")
+        try:
+            self.settings = self.purse.settings = replace(settings, connections=connections.load(self.connections_path))
+        except connections.ConnectionsError as error:
+            self.say(str(error))
+        self.turn_until, self.more = 0.0, False  # models that answer at once are asked until then on this sweep; whether one has more to answer
         self._kept_choices()
         self.retry = False
         for name, folder in (("in", settings.folder_in), ("out", settings.folder_out)):
@@ -542,6 +575,9 @@ class Service:
         path = self.root / HOME / "choices.json"
         kept: dict = store.read_json(path) if path.exists() else {}  # type: ignore[assignment]
         stands = {k: v["value"] for k, v in kept.items() if k in CHOICES and v["file"] == self.from_file[k]}
+        for k in [k for k, v in stands.items() if k.endswith("_model") and (at := connections.split(str(v))[0]) != connections.ANTHROPIC and at not in self.settings.connections]:
+            self.say(f"the model picked for {k.removesuffix('_model')} is left aside: its connection is gone")
+            del stands[k]
         try:
             self.settings = self.purse.settings = replace(self.settings, **stands)
             self.choices = stands
@@ -561,6 +597,8 @@ class Service:
             else:
                 if not isinstance(value, str) or (value and self.settings.price(value) is None):
                     raise ServiceError("no price is known for that model")
+                if value and (at := connections.split(value)[0]) != connections.ANTHROPIC and at not in self.settings.connections:
+                    raise ServiceError("there is no such connection")
                 clean[key] = value
         merged = {**self.choices, **clean}
         self.settings = self.purse.settings = replace(self.settings, **merged)  # type: ignore[arg-type]
@@ -571,6 +609,49 @@ class Service:
         self.say("set on the web page: " + ", ".join(f"{k} {v if v != '' else 'off'}" for k, v in clean.items()))
         self.swept = 0.0
         self.control.wake.set()
+
+    # -- connections -----------------------------------------------------
+
+    def _connect(self, found: Mapping[str, connections.Connection]) -> None:
+        kept = replace(self.settings, connections=dict(found))  # refuses a model in use that has no price any more
+        connections.save(found, self.connections_path)
+        self.settings = self.purse.settings = kept
+        self.swept = 0.0
+        self.control.wake.set()
+
+    def connect(self, asked: Mapping[str, object]) -> str:
+        """Store a connection as the page gives it. Returns its id."""
+        held = self.settings.connections
+        c = connections.made_from(asked, held)
+        for feature, label in FEATURES.items():
+            at, model = connections.split(self.settings.model(feature))
+            if self.settings.model(feature) and at == c.id and c.kind != connections.ANTHROPIC and model not in c.models:
+                raise ServiceError(f"{model} is picked for {label.split(':')[0]!r}: pick another model there first")
+        self._connect({**held, c.id: c})
+        self.say(f"connection {c.id} was {'changed' if c.id in held else 'added'} on the web page")
+        return c.id
+
+    def disconnect(self, ident: str) -> None:
+        held = self.settings.connections
+        if ident not in held:
+            raise ServiceError("there is no such connection")
+        used = [label for feature, label in FEATURES.items() if self.settings.model(feature) and connections.split(self.settings.model(feature))[0] == ident]
+        if used and ident != connections.ANTHROPIC:
+            raise ServiceError(f"it is picked for {used[0].split(':')[0]!r}: pick another model there first")
+        self._connect({i: c for i, c in held.items() if i != ident})
+        self.say(f"connection {ident} was removed on the web page")
+
+    def try_connection(self, asked: Mapping[str, object]) -> list[str]:
+        """The models a connection says it has, before or after it is stored."""
+        c = connections.made_from({**asked, "name": asked.get("name") or "new", "models": {}}, self.settings.connections)
+        if c.id == connections.ANTHROPIC and not c.key:
+            c = replace(c, key=self.settings.api_key)
+        return connections.serves(c)
+
+    def _to(self, model: str, named: bool = True) -> list[str]:
+        """The command's words for a model: where it is asked, and under which name the run is kept."""
+        at, name = connections.split(model)
+        return ["--model", name] + ([] if at == connections.ANTHROPIC else ["--connection", at, *(["--run", model] if named else [])])
 
     # -- the inbox -------------------------------------------------------
 
@@ -600,8 +681,9 @@ class Service:
         log = self._log(book, stage)
         log.parent.mkdir(parents=True, exist_ok=True)
         env = dict(os.environ)
-        if self.settings.api_key and stage in ASKS_A_MODEL:
-            env["ANTHROPIC_API_KEY"] = self.settings.api_key
+        own = self.settings.connections.get(connections.ANTHROPIC)
+        if stage in ASKS_A_MODEL and (key := own.key if own and own.key else self.settings.api_key):
+            env["ANTHROPIC_API_KEY"] = key
         with open(log, "w", encoding="utf-8") as fh:
             self.process = subprocess.Popen(
                 [sys.executable, "-X", "utf8", "-m", "ttrpg_extract.cli", "--data-dir", str(self.root), *arguments],
@@ -618,7 +700,7 @@ class Service:
     def cut(self) -> bool:
         """End the stage that runs. One that sends or collects a batch is let finish: its money is counted by its end."""
         process, now = self.process, self.now
-        if process is None or not now or now["stage"] in ASKS_A_MODEL:
+        if process is None or not now or now["stage"] in ASKS_A_MODEL and not now.get("turns"):
             return False
         self.cutting = True
         process.terminate()
@@ -634,7 +716,7 @@ class Service:
         for book in books if all(isinstance(b, str) and b for b in books) else ():
             for feature, folder in KEPT:
                 home, deep = paths.book_dir(self.root, book) / folder, "*/" if feature == "tag" else "*/*/"
-                if step in ("all", feature) and any(home.glob(f"{deep}batch.json")) and not any(home.glob(f"{deep}raw.jsonl")):
+                if step in ("all", feature) and any(not _turns(b) for b in home.glob(f"{deep}batch.json")) and not any(home.glob(f"{deep}raw.jsonl")):
                     raise ValueError(f"{book}: an answer is still out at the API; try again when it is back")
         self.control.ask("redo", books, {b.alias for b in self.books if b.alias}, step)
         now = self.now
@@ -649,6 +731,12 @@ class Service:
             home, failed = paths.book_dir(self.root, book), self._failed(book)
             for step in ["all"] if "all" in asked else asked:
                 names, forgotten = REDO[step]
+                for batch in (b for name in names for b in (home / name.format(book=book)).rglob("batch.json") if _turns(b) and not b.with_name("raw.jsonl").exists()):
+                    ident = str(store.read_json(batch).get("spend_id", ""))  # type: ignore[union-attr]
+                    if used := connections.used(batch.parent):
+                        self.purse.settle(ident, used)
+                    elif ident:
+                        self.purse.release(ident)
                 aside = self.root / HOME / "cleared" / book / step
                 shutil.rmtree(aside, ignore_errors=True)
                 for name in names:
@@ -833,7 +921,7 @@ class Service:
     def _stored_tags(self, alias: str) -> list[Path]:
         """Collected answers of runs made by hand or by a later stage: `source` reads them all."""
         home = paths.book_dir(self.root, alias)
-        return [p for folder in ("tags", "audience", "parts", "ties", "sort", "srd") for p in (home / folder).rglob("*.json*") if p.name not in ("requests.jsonl", "batch.json")] if home.is_dir() else []
+        return [p for folder in ("tags", "audience", "parts", "ties", "sort", "srd") for p in (home / folder).rglob("*.json*") if p.name not in ("requests.jsonl", "batch.json", "answers.jsonl")] if home.is_dir() else []
 
     # -- what a model is asked beyond the outline ------------------------
 
@@ -880,7 +968,7 @@ class Service:
             model = self.settings.model(feature)
             if not model or self.halt():
                 continue
-            if not self.settings.limit_usd:
+            if not self.settings.limit_usd and not self.settings.free(model):
                 self._note(book, f"no {feature}", "no limit is set, so nothing is sent")
                 continue
             if feature != "tag" and not any((home / "outline").glob("*/*/raw.jsonl")):
@@ -902,13 +990,14 @@ class Service:
             ident = f"{feature}/{alias}/{model}"
             ident = f"{ident}/{1 + sum(i.startswith(ident + '/') for i in self.purse.rows())}"
             self.purse.reserve(ident, alias, feature, model, usd)
-            command = [feature, "--book", alias, "--model", model, "--max-tokens", str(cap), "--yes-spend", *([] if feature == "tag" else ["--all"])]
+            command = [feature, "--book", alias, *self._to(model, feature != "tag"), "--max-tokens", str(cap), "--yes-spend", *([] if feature == "tag" else ["--all"])]
             went = self.do(book, feature, command, reads, halts=False)
             sent = next(iter(sorted((home / folder).glob(f"{deep}batch.json"))), None)
             if went and sent is not None:
                 store.write_json(sent, {**store.read_json(sent), "spend_id": ident})  # type: ignore[dict-item]
                 self.polled[sent] = time.time()
-                out.append(feature)
+                if not (_turns(sent) and self._collect(book, feature, sent)):
+                    out.append(feature)
                 continue
             # As for the outline: a refusal sends nothing, and after a crash the money stays counted.
             if sent is None and self._failed(alias).get(feature, {}).get("refused"):
@@ -918,24 +1007,52 @@ class Service:
 
     def _collect(self, book: Book, feature: str, sent: Path) -> bool:
         """Ask about one batch, at most every few minutes; True when its answers are stored."""
-        if time.time() - self.polled.get(sent, 0.0) < self.poll_every:
+        batch, turns = store.read_json(sent), _turns(sent)
+        if time.time() - self.polled.get(sent, 0.0) < (0.0 if turns else self.poll_every) or self.halt() and turns:
             return False
+        minutes = (self.turn_until - time.time()) / 60
+        if turns and minutes <= 0:
+            self.more = self.turn_until > 0
+            return False  # the other books have had this sweep's time; this one goes on with the next
         self.polled[sent] = time.time()
-        batch: dict = store.read_json(sent)  # type: ignore[assignment]
         run = [] if feature == "tag" else ["--run", sent.parent.name]
+        if batch.get("connection"):
+            run += ["--connection", str(batch["connection"])]
         stage = f"{feature}-collect"
-        if self.run(book.alias, stage, [feature, "--book", book.alias, "--model", str(batch.get("model", "")), *run, "--collect"]) == EXIT_OK:
+        command = [feature, "--book", book.alias, "--model", str(batch.get("model", "")), *run, "--collect", *(["--minutes", f"{minutes:.2f}"] if turns else [])]
+        cut = False
+        if turns:
+            self.now = {"book": book.alias, "stage": stage, "since": time.time(), "turns": True}
+        try:
+            code = self.run(book.alias, stage, command)
+        finally:
+            if turns:
+                cut, self.now, self.cutting = self.cutting, {}, False
+        if code == EXIT_OK:
             self.purse.settle(str(batch.get("spend_id", "")), store.read_json(sent).get("usage"))  # type: ignore[union-attr]
             self.say(f"{book.alias}: {feature} answered")
             return True
         why = self._why(book.alias, stage, EXIT_REFUSED)
         if why.startswith("REFUSED"):
             book.needs_you = why
+        elif turns and "; it waits: " in why:
+            self._note(book, "waiting for the model", why.split("; it waits: ", 1)[1])
+            self.turn_until = 0.0  # the place that answers is away or has had enough: the other books would hear the same
+        elif cut:
+            self.say(f"{book.alias}: {stage} stopped by you; it goes on with the next round")
+            self.turn_until = 0.0
+        elif turns and ": in_progress" in why:
+            self.more = True
+        elif turns:  # it broke down: not again before the next round
+            self._note(book, f"{feature} broke down", why)
+            self.turn_until = 0.0
         return False
 
     def sweep(self) -> None:
-        """Send and collect for every book, so that no batch waits for a long stage of another book."""
-        self.swept = time.time()
+        """Send and collect for every book, so that no batch waits for a long
+        stage of another book. Models that answer at once get `TURN` seconds
+        in all, in the order of the queue, and go on at the next sweep."""
+        self.swept, self.turn_until, self.more = time.time(), time.time() + TURN, False
         first = self.control.first
         for book in sorted(self.books, key=lambda b: first.index(b.alias) if b.alias in first else len(first)):
             if not book.alias or book.alias in self.control.skip or self.control.paused:
@@ -947,6 +1064,8 @@ class Service:
             except Exception as error:  # one book's trouble is not the others'
                 book.needs_you = f"{type(error).__name__}: {str(error)[:200]}"
         self._count()
+        if self.more:
+            self.swept = time.time()  # the machine's own steps get their time too
 
     def _count(self) -> None:
         for feature, folder in KEPT:
@@ -969,9 +1088,9 @@ class Service:
             if not model and not answers:
                 book.notes.append("no outline: the settings name no model for it")
             return answers
-        folder = paths.outline_dir(self.root, book.alias, spec.version, model)
+        folder = paths.outline_dir(self.root, book.alias, spec.version, model)  # a reference to a connection names the run, as `_to` does
         batch, ident = folder / "batch.json", f"outline/{book.alias}/{spec.version}/{model}"
-        command = ["outline", "--book", book.alias, "--model", model]
+        command = ["outline", "--book", book.alias, *self._to(model)]
         if not batch.exists():
             if self.halt():  # asked before any money is put aside
                 return []
@@ -993,14 +1112,18 @@ class Service:
                 book.waits = False  # the source document does not need it
                 return []
             store.write_json(batch, {**store.read_json(batch), "spend_id": ident})  # type: ignore[dict-item]
-            book.waits, book.state = True, "a batch is out: outline"
-            return []
+            if not _turns(batch):
+                book.waits, book.state = True, "a batch is out: outline"
+                return []
         code = self.run(book.alias, "outline-collect", [*command, "--collect"])
         sent: dict = store.read_json(batch)  # type: ignore[assignment]
         if code == EXIT_OK:
             self.purse.settle(str(sent.get("spend_id", "")), sent.get("usage"))
             return sorted(home.glob("*/raw.jsonl"))
         why = self._why(book.alias, "outline-collect", code)
+        if _turns(batch):  # its server is away or gives nothing of use: the source document does not wait for it
+            book.notes.append(f"no outline: {why.split('; it waits: ', 1)[-1]}")
+            return []
         book.waits, book.state = True, "a batch is out: outline"
         if why.startswith("REFUSED"):
             book.needs_you = why
@@ -1063,6 +1186,8 @@ class Service:
         self._count()
         self.write_status(list(books.values()))
         self._send(None)
+        if self.more:  # a model that answers at once has more to answer: the next pass begins now
+            self.control.wake.set()
         return list(books.values())
 
     def _moved(self, name: str, copied: int, why: str) -> None:
@@ -1111,7 +1236,7 @@ class Service:
             "td,th{border:1px solid #ccc;padding:4px 10px;text-align:left;vertical-align:top}.look{background:#fff1e6}"
             f"</style></head><body><h1>Books</h1><p>{len(books)} in the inbox, {sum(self.shown(b) == 'done' for b in books)} done, "
             f"{sum(bool(b.needs_you) for b in books)} waiting for you. Spent or out: ${spent:.2f} of "
-            f"{f'${limit:.2f}' if limit else 'no limit set, so nothing is sent to a model'}. "
+            f"{f'${limit:.2f}' if limit else 'no limit set, so nothing that costs money is sent'}. "
             f"Written {time.strftime('%Y-%m-%d %H:%M')}.</p>"
             + "".join(f'<p class="look">{html.escape(why)}</p>' for why in self.away.values() if why)
             + "".join(f'<p class="look">Refused: {html.escape(name)} is the same file as {html.escape(first)} ({html.escape(alias)}).</p>' for name, alias, first in self.twins)

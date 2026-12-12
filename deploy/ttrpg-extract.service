@@ -10,6 +10,10 @@ Environment=TTRPG_EXTRACT_KEY_FILE=/etc/ttrpg-extract/anthropic-api-key.txt
 # Docling fetches its layout models here on first use.
 Environment=HF_HOME=/var/cache/ttrpg-extract/huggingface
 CacheDirectory=ttrpg-extract
+# The API accounts and servers entered on the web page, keys included: /var/lib/ttrpg-extract, for this service alone.
+StateDirectory=ttrpg-extract
+StateDirectoryMode=0700
+Environment=TTRPG_EXTRACT_CONNECTIONS=/var/lib/ttrpg-extract/connections.json
 WorkingDirectory=/srv/ttrpg
 ExecStart=/opt/ttrpg-extract/.venv/bin/ttrpg-extract serve --inbox /srv/ttrpg/inbox --settings /etc/ttrpg-extract/settings.toml
 # A refused setting exits 2 and is not retried in a loop; a crash is.

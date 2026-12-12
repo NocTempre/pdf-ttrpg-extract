@@ -172,7 +172,7 @@ def test_each_book_has_its_steps_and_links_to_its_files(place):  # noqa: F811
     assert [a[k][0] for k in ("extracted", "images", "ocr", "corrected")] == ["done", "done", "done", "later"]
     assert dict((n, v[0]) for n, v in a["tagged"]) == {"outline": "off", "mechanics": "waiting", "rule parts": "off", "amounts": "off", "passages": "off"} and a["done"][0] == "waiting"
     assert b["extracted"][0] == "waiting" and rows["bbb"]["links"] == []
-    assert ["Document", "/files/aaa/source/aaa.md"] in rows["aaa"]["links"] and ["Page images", "/files/aaa/source/audit/index.html"] in rows["aaa"]["links"]
+    assert ["Markdown", "/files/aaa/source/aaa.md"] in rows["aaa"]["links"] and ["Page images", "/files/aaa/source/audit/index.html"] in rows["aaa"]["links"]
     s.choose({"tag_model": ""})
     panel._steps[0] = 0.0
     assert {b["book"]: b for b in panel.state(s)["books"]}["aaa"]["steps"]["done"][0] == "done"

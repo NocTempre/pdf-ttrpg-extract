@@ -25,6 +25,9 @@ ocr = true           # read every page by OCR as a second witness; about 7 s a p
 port = 8080
 # password = ""
 
+# More accounts, other APIs and servers of your own (Ollama, llama.cpp and the like) are entered on the web page,
+# under "Models and spending", and kept in /var/lib/ttrpg-extract/connections.json. Their models are picked there.
+
 [models]
 # The model asked where a book's parts begin (one request a book: its headings and no text under them).
 # outline = "claude-haiku-5-5"
@@ -38,7 +41,8 @@ port = 8080
 
 [budget]
 # Dollars this service may spend in all, over every book, ever. THIS NUMBER IS THE GO-AHEAD ON SPEND:
-# with 0 nothing is sent. A batch goes out only if the most it could cost still fits under it.
+# with 0 nothing that has a price is sent. A batch goes out only if the most it could cost still fits under it.
+# A model you priced at 0 on the web page, on a machine of your own or a plan, needs no limit.
 limit_usd = 0
 # The same for any one book; 0 means only the limit above.
 book_limit_usd = 0

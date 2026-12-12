@@ -418,13 +418,25 @@ def cmd_requests(args: argparse.Namespace, root: Path) -> int:
     return EXIT_OK
 
 
+def _how_far(worker, batch_id: str, requests, args: argparse.Namespace):
+    """How far a batch is. A model that answers at once is asked for a while first (D127)."""
+    away = ""
+    if hasattr(worker, "work"):
+        away = worker.work(requests, args.minutes * 60)
+        status = worker.progress(requests)
+    else:
+        status = worker.status(batch_id)
+    _say(f"batch {batch_id}: {status}" + (f"; it waits: {away}" if away and not status.ended else ""))
+    return status
+
+
 def cmd_tag(args: argparse.Namespace, root: Path) -> int:
-    from . import prompt, tagger
+    from . import connections, prompt, tagger
 
     version = prompt.PROMPT_VERSION
     requests = store.read_jsonl(_requests_path(root, args.book, version), PageRequest)
     batch_file = _batch_path(root, args.book, version)
-    worker = tagger.AnthropicBatchTagger(args.model, effort=args.effort, **({"max_tokens": args.max_tokens} if args.max_tokens else {}))
+    worker = connections.worker(args.connection, args.model, home=batch_file.parent, spec=tagger.TAG_SPEC, max_tokens=args.max_tokens or tagger.DEFAULT_MAX_TOKENS, effort=args.effort)
 
     if args.collect:
         if not batch_file.exists():
@@ -435,8 +447,7 @@ def cmd_tag(args: argparse.Namespace, root: Path) -> int:
             _say(f"REFUSED: {why}; nothing was stored. Submit these requests with tag --force.")
             return EXIT_REFUSED
         batch_id = store.read_json(batch_file)["batch_id"]
-        status = worker.status(batch_id)
-        _say(f"batch {batch_id}: {status}")
+        status = _how_far(worker, batch_id, requests, args)
         if not status.ended:
             return EXIT_REFUSED
         # Passing the requests gives request order and an error row for any
@@ -469,6 +480,7 @@ def cmd_tag(args: argparse.Namespace, root: Path) -> int:
         {
             "batch_id": batch_id,
             "model": args.model,
+            **({"connection": args.connection} if args.connection else {}),
             "effort": args.effort,
             "requests": len(requests),
             "requests_sha": store.jsonl_digest(requests),
@@ -860,14 +872,14 @@ def _locate(args: argparse.Namespace, root: Path, kind, home_dir, command: str, 
     owns the request; each kind keeps its runs in its own directory. A kind
     that has its own way of leaving blocks out (`leave_out`) or of saying
     what its requests hold (`render_local`) is asked for it."""
-    from . import modelparts, tagger
+    from . import connections, modelparts, tagger
 
     if args.max_tokens is None:
         args.max_tokens = kind.DEFAULT_MAX_TOKENS
     spec = kind.spec()
     home = home_dir(root, args.book, spec.version, args.run or args.model)
     requests_file, batch_file, raw_file = home / "requests.jsonl", home / "batch.json", home / "raw.jsonl"
-    worker = tagger.AnthropicBatchTagger(args.model, effort=args.effort, spec=spec, max_tokens=args.max_tokens)
+    worker = connections.worker(args.connection, args.model, home=home, spec=spec, max_tokens=args.max_tokens, effort=args.effort)
 
     if args.collect:
         if not batch_file.exists():
@@ -878,8 +890,7 @@ def _locate(args: argparse.Namespace, root: Path, kind, home_dir, command: str, 
         if batch.get("requests_sha") != store.jsonl_digest(requests):
             _say("REFUSED: the requests file changed after the batch was submitted; nothing was stored")
             return EXIT_REFUSED
-        status = worker.status(batch["batch_id"])
-        _say(f"batch {batch['batch_id']}: {status}")
+        status = _how_far(worker, batch["batch_id"], requests, args)
         if not status.ended:
             return EXIT_REFUSED
         raws = worker.collect(batch["batch_id"], requests)
@@ -955,6 +966,7 @@ def _locate(args: argparse.Namespace, root: Path, kind, home_dir, command: str, 
         {
             "batch_id": batch_id,
             "model": args.model,
+            **({"connection": args.connection} if args.connection else {}),
             "effort": args.effort,
             "max_tokens": args.max_tokens,
             "requests": len(requests),
@@ -969,7 +981,7 @@ def _locate(args: argparse.Namespace, root: Path, kind, home_dir, command: str, 
 
 
 def cmd_outline(args: argparse.Namespace, root: Path) -> int:
-    from . import outline, tagger
+    from . import connections, outline, tagger
 
     spec = outline.spec()
     cal = _calibration(root, args.book)
@@ -988,9 +1000,8 @@ def cmd_outline(args: argparse.Namespace, root: Path) -> int:
         if batch.get("extraction") != cal.book.extraction_id:
             _say("REFUSED: the outline batch was made from another extraction of this book; nothing was stored")
             return EXIT_REFUSED
-        worker = tagger.AnthropicBatchTagger(args.model, effort=args.effort, spec=spec, max_tokens=batch.get("max_tokens", args.max_tokens))
-        status = worker.status(batch["batch_id"])
-        _say(f"batch {batch['batch_id']}: {status}")
+        worker = connections.worker(args.connection, args.model, home=home, spec=spec, max_tokens=batch.get("max_tokens", args.max_tokens), effort=args.effort)
+        status = _how_far(worker, batch["batch_id"], requests, args)
         if not status.ended:
             return EXIT_REFUSED
         raws = worker.collect(batch["batch_id"], requests)
@@ -1026,7 +1037,7 @@ def cmd_outline(args: argparse.Namespace, root: Path) -> int:
     if batch_file.exists() and not args.force:
         _say("an outline batch is already submitted for this model and prompt version; collect it, or pass --force")
         return EXIT_REFUSED
-    worker = tagger.AnthropicBatchTagger(args.model, effort=args.effort, spec=spec, max_tokens=args.max_tokens)
+    worker = connections.worker(args.connection, args.model, home=home, spec=spec, max_tokens=args.max_tokens, effort=args.effort)
     store.write_jsonl(requests_file, [request])
     batch_id = worker.submit([request])
     store.write_json(
@@ -1034,6 +1045,7 @@ def cmd_outline(args: argparse.Namespace, root: Path) -> int:
         {
             "batch_id": batch_id,
             "model": args.model,
+            **({"connection": args.connection} if args.connection else {}),
             "effort": args.effort,
             "max_tokens": args.max_tokens,
             "requests": 1,
@@ -2117,6 +2129,8 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-tokens", type=int, default=None, help="output cap of one request; a response cut at the cap is discarded and still billed")
     sp.add_argument("--yes-spend", action="store_true", help="confirm that book text is sent and tokens are spent")
     sp.add_argument("--collect", action="store_true", help="fetch the results of the submitted batch")
+    sp.add_argument("--connection", default="", help="ask the model at this connection of the service's web page, instead of Anthropic's batch API")
+    sp.add_argument("--minutes", type=float, default=10.0, help="with --collect, how long a model that answers at once is asked before the command ends; the next call goes on")
     sp.add_argument("--force", action="store_true")
 
     sp = add("tag-local", cmd_tag_local, "send the requests to OpenAI-compatible servers you run (llama.cpp, Ollama, vLLM)")
@@ -2174,6 +2188,8 @@ def _parser() -> argparse.ArgumentParser:
         )
         sp.add_argument("--yes-spend", action="store_true", help="confirm that book text is sent and tokens are spent")
         sp.add_argument("--collect", action="store_true", help="fetch the results of the submitted batch")
+        sp.add_argument("--connection", default="", help="ask the model at this connection of the service's web page, instead of Anthropic's batch API")
+        sp.add_argument("--minutes", type=float, default=10.0, help="with --collect, how long a model that answers at once is asked before the command ends; the next call goes on")
         sp.add_argument("--force", action="store_true")
         if name == "audience":
             sp.add_argument(
@@ -2261,6 +2277,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     sp.add_argument("--yes-spend", action="store_true", help="confirm that the headings are sent and tokens are spent")
     sp.add_argument("--collect", action="store_true", help="fetch the results of the submitted batch")
+    sp.add_argument("--connection", default="", help="ask the model at this connection of the service's web page, instead of Anthropic's batch API")
+    sp.add_argument("--minutes", type=float, default=10.0, help="with --collect, how long a model that answers at once is asked before the command ends; the next call goes on")
     sp.add_argument("--force", action="store_true")
 
     sp = add("build", cmd_build, "verify, stitch, gate, and write the index from stored responses")
@@ -2333,6 +2351,7 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     from .audit import AuditError
     from .calibration import CoherenceError
+    from .connections import ConnectionsError
     from .extract import ExtractionError
     from .index import IndexRefusedError
     from .marking import MarkingError
@@ -2342,7 +2361,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         root = paths.data_dir(args.data_dir)
         return args.func(args, root)
-    except (paths.DataDirError, store.StoreError, IndexRefusedError, CoherenceError, ExtractionError, AuditError, MarkingError, KeyRefusedError) as exc:
+    except (paths.DataDirError, store.StoreError, IndexRefusedError, CoherenceError, ExtractionError, AuditError, MarkingError, KeyRefusedError, ConnectionsError) as exc:
         _say(f"REFUSED: {exc}")
         return EXIT_REFUSED
     except ValidationError as exc:
