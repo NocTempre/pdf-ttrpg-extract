@@ -1,0 +1,23 @@
+[Unit]
+Description=ttrpg-extract: move every PDF in a folder through the pipeline
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ttrpg
+Environment=TTRPG_EXTRACT_DATA=/srv/ttrpg/data
+Environment=TTRPG_EXTRACT_KEY_FILE=/etc/ttrpg-extract/anthropic-api-key.txt
+# Docling fetches its layout models here on first use.
+Environment=HF_HOME=/var/cache/ttrpg-extract/huggingface
+CacheDirectory=ttrpg-extract
+WorkingDirectory=/srv/ttrpg
+ExecStart=/opt/ttrpg-extract/.venv/bin/ttrpg-extract serve --inbox /srv/ttrpg/inbox --settings /etc/ttrpg-extract/settings.toml
+# A refused setting exits 2 and is not retried in a loop; a crash is.
+Restart=on-failure
+RestartPreventExitStatus=2
+RestartSec=30
+NoNewPrivileges=yes
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

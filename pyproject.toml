@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ttrpg-extract"
+version = "0.1.0"
+description = "Mechanics index for tabletop RPG rulebook PDFs: Docling blocks, model-located tags, deterministic verification."
+requires-python = ">=3.11"
+dependencies = ["pydantic>=2.6"]
+
+[project.optional-dependencies]
+extract = ["docling"]
+tag = ["anthropic"]
+# Reads the page image a second time; the engine's models come with its package.
+ocr = ["rapidocr", "onnxruntime", "pypdfium2", "pillow", "numpy"]
+# The same on an NVIDIA card. Never both: the two builds of ONNX Runtime install into one folder.
+ocr-cuda = ["rapidocr", "onnxruntime-gpu[cuda,cudnn]", "pypdfium2", "pillow", "numpy"]
+dev = ["pytest>=8"]
+# Runs real Docling on a generated PDF: pytest -m docling
+integration = ["docling", "pymupdf"]
+
+[project.scripts]
+ttrpg-extract = "ttrpg_extract.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+ttrpg_extract = ["vocabulary.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q -m 'not docling'"
+markers = ["docling: runs a real Docling conversion (slow; loads models)"]

@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+# Book-derived data never enters git (see CLAUDE.md)
+/data/
+/out/
+*.pdf
+*.docling.json

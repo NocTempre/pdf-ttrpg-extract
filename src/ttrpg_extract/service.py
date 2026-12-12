@@ -1,0 +1,575 @@
+"""The pipeline run over a folder: PDFs in, each book moved along as far as it
+can go without a person (D112).
+
+The service adds no stage. It looks at what a book has on disk, names the
+first stage whose output is missing or older than what it is made from, and
+runs that command in a process of its own, as a person would. So it can be
+stopped anywhere and started again, and a book half done by hand is gone on
+with. What it keeps of its own is which PDF a book came from, what failed, and
+what was spent.
+
+A book waits, and the others go on, when:
+
+- a stage refuses (exit 2) or fails: the reason is on the status page, and the
+  stage is tried again when something it reads has changed, or with `--retry`;
+- a model batch is out: it is asked about on each pass and collected when it
+  has ended;
+- a model stage has no room in the budget: the book goes on without it, and the
+  stage runs, and everything after it again, once there is room.
+
+Spending. Book text is sent to a model only when the settings name a model for
+the stage and a limit in dollars, and the limit holds the most the batch could
+cost beside everything already spent or out. With no limit nothing is ever
+sent. The limit in the settings file is the owner's go-ahead on spend; there
+is no other switch, and no default.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import tomllib
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import ocr, outline, paths, store, tagger
+from .calibration import Calibration
+
+HOME = "_service"
+"""The service's own folder in the data directory. No book alias starts with '_'."""
+
+TRIES = 3
+"""Times a stage that crashed is run before the book waits for a person. A refusal is never retried as it is."""
+
+CHARS_PER_TOKEN = 2.0
+"""Characters a token is taken to hold when a batch is sized. Low on purpose: the size is a limit and not a guess."""
+
+EXIT_OK, EXIT_REFUSED, EXIT_GATE = 0, 2, 3
+
+
+class ServiceError(ValueError):
+    """The settings cannot be used, or another service holds the data directory."""
+
+
+# --------------------------------------------------------------------------
+# Settings
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Settings:
+    """What the owner decides. Everything has a value that spends nothing."""
+
+    device: str = "auto"  # where Docling runs
+    ocr: bool = True
+    ocr_threads: int = 0  # 0: the engine's own choice
+    ocr_device: str = "cpu"
+    outline_model: str = ""  # no model: the stage is left out
+    limit_usd: float = 0.0  # all spending, ever, of this data directory
+    book_limit_usd: float = 0.0  # of one book; 0: only the limit above
+    prices: Mapping[str, tuple[float, float]] = field(default_factory=dict)  # model -> dollars a million tokens, in and out
+    aliases: Mapping[str, str] = field(default_factory=dict)  # file name -> the book's short name
+
+    def __post_init__(self) -> None:
+        if self.device not in ("auto", "cpu", "cuda", "mps"):
+            raise ServiceError(f"device is {self.device!r}; it is one of auto, cpu, cuda, mps")
+        if self.ocr_device not in ("cpu", "cuda"):
+            raise ServiceError(f"ocr_device is {self.ocr_device!r}; it is cpu or cuda")
+        if self.limit_usd < 0 or self.book_limit_usd < 0:
+            raise ServiceError("a limit in dollars is below zero")
+        if self.outline_model and self.limit_usd and self.outline_model not in self.prices:
+            raise ServiceError(f"no price is given for {self.outline_model}: a batch of it cannot be held to the limit")
+        for name, alias in self.aliases.items():
+            try:
+                paths.check_alias(alias)
+            except ValueError as error:
+                raise ServiceError(f"the short name given for {name!r} cannot be used: {error}") from error
+
+
+_KEYS = {
+    "": {"device", "ocr", "ocr_threads", "ocr_device"},
+    "models": {"outline"},
+    "budget": {"limit_usd", "book_limit_usd"},
+    "prices": None,
+    "aliases": None,
+}
+
+
+def read_settings(path: Path | None) -> Settings:
+    """The settings file (TOML), or the settings that spend nothing when None.
+    A key it does not know is refused: a misspelt limit must not read as none."""
+    if path is None:
+        return Settings()
+    try:
+        data = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise ServiceError(f"the settings file cannot be read: {error}") from error
+    top = {k: v for k, v in data.items() if not isinstance(v, dict)}
+    for section, given in {"": top, **{k: v for k, v in data.items() if isinstance(v, dict)}}.items():
+        if section not in _KEYS:
+            raise ServiceError(f"the settings hold a section [{section}] that means nothing here")
+        known = _KEYS[section]
+        strange = sorted(set(given) - known) if known is not None else []
+        if strange:
+            raise ServiceError(f"the settings hold {strange[0]!r}" + (f" in [{section}]" if section else "") + ", which means nothing here")
+    prices = {}
+    for model, price in data.get("prices", {}).items():
+        if not isinstance(price, dict) or set(price) != {"input", "output"} or min(price.values()) < 0:
+            raise ServiceError(f"the price of {model!r} is written {{ input = dollars, output = dollars }}, a million tokens")
+        prices[model] = (float(price["input"]), float(price["output"]))
+    budget = data.get("budget", {})
+    return Settings(
+        device=str(top.get("device", "auto")),
+        ocr=bool(top.get("ocr", True)),
+        ocr_threads=int(top.get("ocr_threads", 0)),
+        ocr_device=str(top.get("ocr_device", "cpu")),
+        outline_model=str(data.get("models", {}).get("outline", "")),
+        limit_usd=float(budget.get("limit_usd", 0.0)),
+        book_limit_usd=float(budget.get("book_limit_usd", 0.0)),
+        prices=prices,
+        aliases={str(k): str(v) for k, v in data.get("aliases", {}).items()},
+    )
+
+
+# --------------------------------------------------------------------------
+# Money
+# --------------------------------------------------------------------------
+
+
+class Purse:
+    """Every batch the service sent, at the most it could cost until it is
+    collected and at what it did cost after. One line is appended per event,
+    and the line of a batch is written before the batch is sent: a service
+    stopped between the two counts money it did not spend, never the reverse."""
+
+    def __init__(self, path: Path, settings: Settings) -> None:
+        self.path, self.settings = path, settings
+
+    def rows(self) -> dict[str, dict]:
+        out: dict[str, dict] = {}
+        if self.path.exists():
+            for line in self.path.read_text(encoding="utf-8").splitlines():
+                row = json.loads(line)
+                out.setdefault(row["id"], {}).update(row)
+        return out
+
+    def _add(self, row: Mapping[str, object]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with open(self.path, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(row) + "\n")
+
+    @staticmethod
+    def _cost(row: Mapping[str, object]) -> float:
+        return float(row["usd"] if "usd" in row else row["at_most_usd"])  # type: ignore[arg-type]
+
+    def held(self, book: str | None = None) -> float:
+        """Dollars spent and out, of one book or of all."""
+        return sum(self._cost(r) for r in self.rows().values() if book in (None, r["book"]))
+
+    def at_most(self, model: str, size: Mapping[str, int], max_tokens: int) -> float:
+        into, out = self.settings.prices[model]
+        return (size["total_chars"] / CHARS_PER_TOKEN * into + size["requests"] * max_tokens * out) / 1e6
+
+    def why_not(self, book: str, model: str, usd: float) -> str:
+        """Why a batch of at most `usd` may not be sent, or ''."""
+        if not self.settings.limit_usd:
+            return f"no limit is set, so nothing is sent (this batch: at most ${usd:.2f} with {model})"
+        left = self.settings.limit_usd - self.held()
+        if usd > left:
+            return f"the batch could cost ${usd:.2f} and ${max(left, 0):.2f} of the ${self.settings.limit_usd:.2f} limit is left"
+        if self.settings.book_limit_usd and usd > self.settings.book_limit_usd - self.held(book):
+            return f"the batch could cost ${usd:.2f} and the limit for one book is ${self.settings.book_limit_usd:.2f}"
+        return ""
+
+    def reserve(self, ident: str, book: str, stage: str, model: str, usd: float) -> None:
+        self._add({"id": ident, "book": book, "stage": stage, "model": model, "at_most_usd": round(usd, 6)})
+
+    def settle(self, ident: str, usage: Mapping[str, int] | None) -> None:
+        """Put what a collected batch cost in place of the most it could.
+        Without its token counts the most it could cost stands."""
+        row = self.rows().get(ident)
+        if row is None or "usd" in row or not usage:
+            return
+        into, out = self.settings.prices.get(str(row["model"]), (0.0, 0.0))
+        # Writing a cache costs at most twice the plain price; reading one is counted at the plain price.
+        read = usage.get("input_tokens", 0) + usage.get("cache_read_input_tokens", 0) + 2 * usage.get("cache_creation_input_tokens", 0)
+        if into or out:
+            self._add({"id": ident, "usd": round((read * into + usage.get("output_tokens", 0) * out) / 1e6, 6)})
+
+    def release(self, ident: str) -> None:
+        """The batch was not sent."""
+        self._add({"id": ident, "usd": 0.0})
+
+
+# --------------------------------------------------------------------------
+# Books
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Book:
+    alias: str
+    pdf: Path
+    state: str = ""  # what it is doing or waiting for, for the status page
+    waits: bool = False  # nothing can be done for it on this pass
+    needs_you: str = ""  # why a person has to look
+    notes: list[str] = field(default_factory=list)
+
+
+def short_name(file_name: str) -> str:
+    """A book alias made from a file's name."""
+    plain = re.sub(r"[^a-z0-9]+", "-", Path(file_name).stem.lower()).strip("-")
+    return plain[:32].strip("-") or "book"
+
+
+def _sha(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class Register:
+    """Which PDF each book came from: file digest -> book. A book is its PDF's
+    bytes, so a file copied, renamed or put in twice is one book."""
+
+    def __init__(self, root: Path) -> None:
+        self.root, self.path = root, root / HOME / "books.json"
+        self.books: dict[str, dict] = store.read_json(self.path) if self.path.exists() else {}  # type: ignore[assignment]
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        store.write_json(self.path, self.books)
+
+    def _adopted(self, pdf: Path, taken: set[str]) -> str | None:
+        """A book extracted before the service came, from a file of this name
+        with this many pages and this title."""
+        from . import extract, pictures
+
+        found = []
+        for folder in sorted(p for p in self.root.iterdir() if p.is_dir() and not p.name.startswith("_")) if self.root.is_dir() else ():
+            if folder.name in taken or not paths.docling_json_path(self.root, folder.name).exists():
+                continue
+            if pictures.origin_name(paths.docling_json_path(self.root, folder.name)) == pdf.name:
+                found.append(folder.name)
+        if not found:
+            return None
+        mark = extract.fingerprint(pdf)
+        same = [a for a in found if store.load_blocks(self.root, a).fingerprint == mark]
+        return same[0] if len(same) == 1 else None
+
+    def alias(self, pdf: Path, aliases: Mapping[str, str]) -> str:
+        stat = pdf.stat()
+        seen = next((b for b in self.books.values() if b["path"] == str(pdf) and b["size"] == stat.st_size and b["mtime"] == stat.st_mtime_ns), None)
+        if seen is not None:
+            return seen["alias"]  # not hashed again on every pass
+        digest = _sha(pdf)
+        taken = {b["alias"] for d, b in self.books.items() if d != digest}
+        if digest in self.books:
+            alias = self.books[digest]["alias"]
+        else:
+            named = aliases.get(pdf.name)
+            known = None if named else self._adopted(pdf, taken)
+            alias = named or known or short_name(pdf.name)
+            # A folder of this name that was not recognised as this file's book is another book, whatever the file is called.
+            if named is None and alias != known and (alias in taken or paths.blocks_path(self.root, alias).exists()):
+                alias = f"{alias[:25].strip('-')}-{digest[:6]}"
+            if alias in taken:
+                raise ServiceError(f"the short name {alias!r} is given to two different files")
+        self.books[digest] = {"alias": alias, "path": str(pdf), "size": stat.st_size, "mtime": stat.st_mtime_ns}
+        self._save()
+        return alias
+
+
+# --------------------------------------------------------------------------
+# Stages
+# --------------------------------------------------------------------------
+
+
+def _mtime(*files: Path) -> int:
+    return max((p.stat().st_mtime_ns for p in files if p.exists()), default=0)
+
+
+Runner = Callable[[str, str, Sequence[str]], int]
+"""(book, stage, the command's arguments) -> its exit code."""
+
+
+class Service:
+    """One pass over the inbox, and what is needed to make the next."""
+
+    def __init__(
+        self,
+        root: Path,
+        inbox: Path,
+        settings: Settings,
+        *,
+        run: Runner | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        settle_seconds: float = 5.0,
+        say: Callable[[str], None] = lambda line: print(line, flush=True),
+    ) -> None:
+        self.root, self.inbox, self.settings = root, inbox, settings
+        self.run = run or self._command
+        self.sleep, self.settle_seconds, self.say = sleep, settle_seconds, say
+        self.register = Register(root)
+        self.purse = Purse(root / HOME / "spend.jsonl", settings)
+        self.retry = False
+
+    # -- the inbox -------------------------------------------------------
+
+    def pdfs(self) -> list[Path]:
+        """Every PDF under the inbox that is not still being copied there: its
+        size and time are the same after a pause. Files already known by size
+        and time are not waited for."""
+        if not self.inbox.is_dir():
+            raise ServiceError(f"the inbox is not a folder: {self.inbox}")
+        found = sorted(p for p in self.inbox.rglob("*") if p.suffix.lower() == ".pdf" and p.is_file())
+        known = {(b["path"], b["size"], b["mtime"]) for b in self.register.books.values()}
+        mark = lambda p: (str(p), p.stat().st_size, p.stat().st_mtime_ns)  # noqa: E731
+        before = {p: mark(p) for p in found}
+        if any(m not in known for m in before.values()):
+            self.sleep(self.settle_seconds)
+        return [p for p in found if p.exists() and mark(p) == before[p] and before[p][1] > 0]
+
+    # -- one stage -------------------------------------------------------
+
+    def _log(self, book: str, stage: str) -> Path:
+        return self.root / HOME / "logs" / book / f"{stage}.txt"
+
+    def _command(self, book: str, stage: str, arguments: Sequence[str]) -> int:
+        log = self._log(book, stage)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "w", encoding="utf-8") as fh:
+            return subprocess.run(
+                [sys.executable, "-X", "utf8", "-m", "ttrpg_extract.cli", "--data-dir", str(self.root), *arguments],
+                stdout=fh, stderr=subprocess.STDOUT, check=False,
+            ).returncode
+
+    def _why(self, book: str, stage: str, code: int) -> str:
+        """The line a stage ended on: its refusal, or the last it printed."""
+        log = self._log(book, stage)
+        lines = [x.strip() for x in log.read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()] if log.exists() else []
+        refused = [x for x in lines if x.startswith("REFUSED")]
+        return (refused or lines or [f"exit {code}"])[-1][:300]
+
+    def _failures(self, book: str) -> Path:
+        return self.root / HOME / "failed" / f"{book}.json"
+
+    def _failed(self, book: str) -> dict:
+        path = self._failures(book)
+        return store.read_json(path) if path.exists() else {}  # type: ignore[return-value]
+
+    def stopped(self, book: Book, stage: str, reads: int) -> bool:
+        """Whether the stage failed before on the same inputs and is not to be tried again."""
+        before = self._failed(book.alias).get(stage)
+        if not before or self.retry or before["reads"] != reads or not (before["refused"] or before["tries"] >= TRIES):
+            return False
+        book.waits, book.state, book.needs_you = True, f"{stage} stopped", before["why"]
+        return True
+
+    def do(self, book: Book, stage: str, arguments: Sequence[str], reads: int, fine: tuple[int, ...] = (EXIT_OK,)) -> bool:
+        """Run one stage, unless it failed before on the same inputs. `reads`
+        is the time of the newest thing the stage reads."""
+        if self.stopped(book, stage, reads):
+            return False
+        path = self._failures(book.alias)
+        failed = self._failed(book.alias)
+        before = failed.get(stage)
+        self.say(f"{book.alias}: {stage}")
+        code = self.run(book.alias, stage, arguments)
+        if code in fine:
+            if failed.pop(stage, None) is not None:
+                store.write_json(path, failed)
+            return True
+        why, refused = self._why(book.alias, stage, code), code == EXIT_REFUSED
+        tries = 1 + (before["tries"] if before and before["reads"] == reads and not self.retry else 0)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        store.write_json(path, {**failed, stage: {"reads": reads, "refused": refused, "tries": tries, "why": why}})
+        book.waits, book.state, book.needs_you = True, f"{stage} stopped", why if refused or tries >= TRIES else ""
+        self.say(f"{book.alias}: {stage} stopped: {why}")
+        return False
+
+    # -- the way through -------------------------------------------------
+
+    def advance(self, book: Book) -> None:
+        """Take one book as far as it goes on this pass."""
+        root, alias, s = self.root, book.alias, self.settings
+        blocks, profile = paths.blocks_path(root, alias), paths.profile_path(root, alias)
+        pdf = ["--pdf", str(book.pdf)]
+        if not blocks.exists():
+            if not self.do(book, "extract", ["extract", "--book", alias, str(book.pdf), "--device", s.device], _mtime(book.pdf)):
+                return
+        if not profile.exists():
+            if not self.do(book, "profile", ["profile", "--book", alias], _mtime(blocks)):
+                return
+        read = paths.ocr_dir(root, alias)
+        if s.ocr and not ocr.finished(read, store.load_blocks(root, alias).page_sizes):
+            threads = ["--threads", str(s.ocr_threads)] if s.ocr_threads else []
+            # Without its OCR a book still has a source document, so the rest goes on.
+            if not self.do(book, "ocr", ["ocr", "--book", alias, *pdf, "--device", s.ocr_device, *threads], _mtime(book.pdf, blocks)):
+                book.waits = False
+        answered = self._outline(book, _mtime(blocks, profile))
+        if book.waits:
+            return
+        manifest = paths.source_dir(root, alias) / f"{alias}.manifest.json"
+        made_from = _mtime(blocks, profile, *answered, *self._stored_tags(alias))
+        if _mtime(manifest) < made_from:
+            if not self.do(book, "source", ["source", "--book", alias, *pdf], made_from, fine=(EXIT_OK, EXIT_GATE)):
+                return
+        if _mtime(paths.abbreviations_path(root, alias)) < (newest := _mtime(blocks, profile)):
+            self.do(book, "abbreviations", ["abbreviations", "--book", alias], newest)
+        compared = paths.readings_path(root, alias)
+        if ocr.finished(read, {}) and _mtime(compared) < (newest := _mtime(blocks, profile, read / ocr.META)):
+            self.do(book, "readings", ["readings", "--book", alias], newest)
+        if not book.state:
+            book.state = "done"
+
+    def _stored_tags(self, alias: str) -> list[Path]:
+        """Collected answers of runs made by hand or by a later stage: `source` reads them all."""
+        home = paths.book_dir(self.root, alias)
+        return [p for folder in ("tags", "audience", "parts", "ties", "srd") for p in (home / folder).rglob("*.json*")] if home.is_dir() else []
+
+    def _outline(self, book: Book, reads: int) -> list[Path]:
+        """Ask a model where the book's parts begin, or collect its answer.
+        Returns the answers stored, of any run. Sets `waits` while a batch is
+        out."""
+        model, spec = self.settings.outline_model, outline.spec()
+        home = paths.book_dir(self.root, book.alias) / "outline" / spec.version
+        answers = sorted(home.glob("*/raw.jsonl")) if home.is_dir() else []
+        if answers or not model:
+            if not model and not answers:
+                book.notes.append("no outline: the settings name no model for it")
+            return answers
+        folder = paths.outline_dir(self.root, book.alias, spec.version, model)
+        batch, ident = folder / "batch.json", f"outline/{book.alias}/{spec.version}/{model}"
+        command = ["outline", "--book", book.alias, "--model", model]
+        if not batch.exists():
+            if self.stopped(book, "outline", reads):  # asked before any money is put aside
+                book.waits = False
+                return []
+            cal = Calibration(store.load_blocks(self.root, book.alias), store.load_profile(self.root, book.alias))
+            usd = self.purse.at_most(model, tagger.estimate([outline.build_request(cal, (), ())], spec), OUTLINE_TOKENS) if model in self.settings.prices else 0.0
+            why = self.purse.why_not(book.alias, model, usd)
+            if why:
+                book.notes.append(f"no outline: {why}")
+                return []
+            ident = f"{ident}/{1 + sum(i.startswith(ident + '/') for i in self.purse.rows())}"
+            self.purse.reserve(ident, book.alias, "outline", model, usd)
+            if not self.do(book, "outline", [*command, "--max-tokens", str(OUTLINE_TOKENS), "--yes-spend"], reads):
+                # A refusal sends nothing. A crash may have come after the batch went out, so its money stays counted.
+                if not batch.exists() and self._failed(book.alias).get("outline", {}).get("refused"):
+                    self.purse.release(ident)
+                book.waits = False  # the source document does not need it
+                return []
+            store.write_json(batch, {**store.read_json(batch), "spend_id": ident})  # type: ignore[dict-item]
+            book.waits, book.state = True, "a batch is out: outline"
+            return []
+        code = self.run(book.alias, "outline-collect", [*command, "--collect"])
+        sent: dict = store.read_json(batch)  # type: ignore[assignment]
+        if code == EXIT_OK:
+            self.purse.settle(str(sent.get("spend_id", "")), sent.get("usage"))
+            return sorted(home.glob("*/raw.jsonl"))
+        why = self._why(book.alias, "outline-collect", code)
+        book.waits, book.state = True, "a batch is out: outline"
+        if why.startswith("REFUSED"):
+            book.needs_you = why
+        return []
+
+    # -- passes ----------------------------------------------------------
+
+    def once(self) -> list[Book]:
+        """One pass: every PDF in the inbox, as far as each goes."""
+        books: dict[str, Book] = {}
+        for pdf in self.pdfs():
+            try:
+                alias = self.register.alias(pdf, self.settings.aliases)
+            except (ServiceError, OSError) as error:
+                books[str(pdf)] = Book("", pdf, "not taken in", True, str(error)[:300])
+                continue
+            if alias not in books:
+                books[alias] = Book(alias, pdf)
+        for book in books.values():
+            if not book.waits:
+                try:
+                    self.advance(book)
+                except Exception as error:  # one book's trouble is not the others'
+                    book.waits, book.state, book.needs_you = True, "stopped", f"{type(error).__name__}: {str(error)[:200]}"
+                self.write_status(list(books.values()))
+        self.retry = False
+        self.write_status(list(books.values()))
+        return list(books.values())
+
+    def write_status(self, books: Sequence[Book]) -> None:
+        """`index.html` in the data directory: every book, where it stands,
+        and links to what it has. Structure only, no word of a book."""
+        rows, data = [], []
+        for b in sorted(books, key=lambda b: (not b.needs_you, b.alias)):
+            links = []
+            if b.alias:
+                home = paths.source_dir(self.root, b.alias)
+                for name, path in (
+                    ("document", home / f"{b.alias}.md"),
+                    ("highlighted pages", paths.source_audit_dir(self.root, b.alias) / "index.html"),
+                    ("OCR comparison", paths.readings_path(self.root, b.alias)),
+                    ("abbreviations", paths.abbreviations_path(self.root, b.alias)),
+                ):
+                    if path.exists():
+                        links.append(f'<a href="{html.escape(path.relative_to(self.root).as_posix())}">{name}</a>')
+            said = b.needs_you or "; ".join(b.notes)
+            rows.append(
+                f'<tr class="{"look" if b.needs_you else ""}"><td>{html.escape(b.alias or "-")}</td><td>{html.escape(b.pdf.name)}</td>'
+                f"<td>{html.escape(b.state or 'waiting its turn')}</td><td>{html.escape(said)}</td><td>{' | '.join(links)}</td></tr>"
+            )
+            data.append({"book": b.alias, "pdf": b.pdf.name, "state": b.state, "needs_you": b.needs_you, "notes": b.notes})
+        spent, limit = self.purse.held(), self.settings.limit_usd
+        page = (
+            '<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><title>Books</title><style>'
+            "body{font:15px/1.5 system-ui,sans-serif;margin:24px}table{border-collapse:collapse}"
+            "td,th{border:1px solid #ccc;padding:4px 10px;text-align:left;vertical-align:top}.look{background:#fff1e6}"
+            f"</style></head><body><h1>Books</h1><p>{len(books)} in the inbox, {sum(b.state == 'done' for b in books)} done, "
+            f"{sum(bool(b.needs_you) for b in books)} waiting for you. Spent or out: ${spent:.2f} of "
+            f"{f'${limit:.2f}' if limit else 'no limit set, so nothing is sent to a model'}. "
+            f"Written {time.strftime('%Y-%m-%d %H:%M')}.</p>"
+            + ('<p><a href="abbreviations.csv">Every book\'s abbreviations</a></p>' if (self.root / "abbreviations.csv").exists() else "")
+            + "<table><tr><th>book</th><th>file</th><th>state</th><th>why</th><th>output</th></tr>" + "".join(rows) + "</table></body></html>\n"
+        )
+        (self.root / HOME).mkdir(parents=True, exist_ok=True)
+        store.write_json(self.root / HOME / "status.json", {"books": data, "held_usd": round(spent, 4), "limit_usd": limit})
+        tmp = self.root / "index.html.tmp"
+        tmp.write_text(page, encoding="utf-8", newline="\n")
+        os.replace(tmp, self.root / "index.html")
+
+
+OUTLINE_TOKENS = 8000
+"""Output cap of the outline request, as the command's own."""
+
+
+@contextmanager
+def only_one(root: Path) -> Iterator[None]:
+    """Hold the data directory: two services would run one stage twice and
+    each think the other's money unspent. The hold ends with the process."""
+    path = root / HOME / "lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as fh:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise ServiceError("another service is running on this data directory") from error
+        yield

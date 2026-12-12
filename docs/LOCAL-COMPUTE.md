@@ -1,0 +1,354 @@
+---
+type: guide
+title: Local compute
+description: Running extraction and the tag stage on your own machines: what each kind of device can do for this pipeline, the container that runs it as a service, and model endpoints.
+---
+
+# Local compute
+
+**Audience**: anyone setting up a machine of their own to run this tool or to serve a model to it.
+
+Three stages need real compute. Every other stage is pure Python over saved files and runs in seconds on any CPU.
+
+| Stage | What it runs | Where local hardware helps |
+|-------|--------------|----------------------------|
+| `extract` | Docling's layout and table models (PyTorch) | `extract --device cuda` runs them on an NVIDIA card; a strong CPU works too |
+| `ocr` | RapidOCR's three small models (ONNX Runtime) | `ocr --device cuda` runs them on an NVIDIA card; 8 processor cores read a page in 5 to 7 seconds |
+| `tag-local` | A language model, one request a page | Sends the tag requests to OpenAI-compatible servers on the owner's machines instead of the batch API (D63) |
+
+Statements in the body describe this tool's code and tests. What depends on the hardware and on third-party software is under [Open Questions](#open-questions) until a probe or a run settles it.
+
+## Two rules that shape the setup
+
+- One extraction per book, from one device. `extraction_id` is a digest of the Docling version and every block (`models.py`, `BookBlocks.extraction_id`); a device that moves a box or reorders a block makes another extraction, and every tag, override and ledger of the old one is refused. A book that already has tags is not re-extracted to move it to a GPU.
+- One model per run. `tag-local` asks each endpoint for `/v1/models` and leaves out any endpoint that does not list the `--model` name; a run that holds one model's answers refuses another model. Several machines speed up one run only when they serve the same model under the same alias at the same quantisation. Machines serving different models make separate runs, compared as alternatives.
+
+## What each kind of device can do
+
+| Device | Extraction and OCR | Model endpoint |
+|--------|--------------------|----------------|
+| Processor | `--device cpu` | Slow |
+| NVIDIA card, Turing (GTX 16, RTX 20) or later | `--device cuda` (Q3) | What its memory holds: at 4 GB, about 3 to 4B at 4-bit with 16k context (Q4) |
+| Integrated Radeon GPU | No (Q1) | llama.cpp Vulkan, with models as large as the system's memory allows (Q2) |
+| NVIDIA Jetson | Not planned (Q5) | llama.cpp CUDA; at 8 GB, about 7 to 8B at 4-bit (Q4) |
+| NPU | No (Q6) | No (Q6) |
+
+## Probe each machine first
+
+Run these and keep the output; it answers several open questions.
+
+```bash
+lscpu | head -20; free -g; lspci | grep -Ei 'vga|3d|display'
+```
+
+```bash
+nvidia-smi
+```
+
+```bash
+vulkaninfo --summary
+```
+
+On a Jetson:
+
+```bash
+cat /etc/nv_tegra_release; free -g; nvcc --version
+```
+
+A Jetson that has been off for a while is brought up to date before building anything: note the L4T release above, then read NVIDIA's JetPack release notes for it before upgrading, since the llama.cpp build steps differ between JetPack 6 and 7 (Q5).
+
+On Proxmox, run the probes on the host, then set up containers as in [Proxmox containers](#proxmox-containers); the remaining steps run inside them.
+
+## Proxmox containers
+
+Each part runs in its own LXC container on the Proxmox host, so a part can be rebuilt, snapshotted, or moved to new hardware without touching the others. The tool knows endpoints only by URL and Docling devices only by name, so replacing a card changes container configuration, not code. What a hardware change does to stored data is set by the two rules above: a book extracted on a new device is a new extraction, and a new model is a new run.
+
+| Container | Runs | Devices passed in |
+|-----------|------|-------------------|
+| `ttrpg` | this tool: `extract` and every later stage | the NVIDIA nodes, for `extract --device cuda` |
+| `llm-vulkan` | `llama-server` on the iGPU | the iGPU's render node |
+| `llm-cuda` | `llama-server` on the NVIDIA card | the NVIDIA nodes |
+| `train` (optional) | fine-tuning, see below | the NVIDIA nodes |
+
+- A Jetson runs JetPack on its own hardware, outside Proxmox, and is set up as in [Model endpoints](#model-endpoints-with-llamacpp).
+- Containers that share a card share its memory: on a small one, run one of `ttrpg`, `llm-cuda`, and `train` at a time.
+- An LXC container uses the host's kernel driver, so several containers can use one GPU; a VM with PCIe passthrough takes the card away from the host and every other guest.
+
+### On the host
+
+1. Find the device nodes and their groups (Q10):
+
+    ```bash
+    ls -l /dev/dri /dev/dri/by-path /dev/nvidia* /dev/kfd; getent group video render
+    ```
+
+2. Tell the two render nodes apart; vendor `0x1002` is AMD, `0x10de` is NVIDIA:
+
+    ```bash
+    for n in /sys/class/drm/renderD*; do echo "$n $(cat $n/device/vendor)"; done
+    ```
+
+3. Install the NVIDIA driver on the host with the kernel headers for the running Proxmox kernel (`proxmox-headers-$(uname -r)`), and check it before any container:
+
+    ```bash
+    nvidia-smi
+    ```
+
+4. Make sure `/dev/nvidia-uvm` exists after every boot, since CUDA needs it and it is created only on first use (Q10):
+
+    ```bash
+    nvidia-modprobe -u -c=0
+    ```
+
+### Container configuration
+
+Proxmox VE 8.2 and later pass devices with `devN` entries in `/etc/pve/lxc/<id>.conf`, or with Resources > Add > Device Passthrough in the web UI. `gid` is the group inside the container that may use the node (`video`, 44 on Debian; `render` varies, Q10).
+
+NVIDIA, for `ttrpg`, `llm-cuda`, and `train`:
+
+```
+dev0: /dev/nvidia0,gid=44
+dev1: /dev/nvidiactl,gid=44
+dev2: /dev/nvidia-uvm,gid=44
+dev3: /dev/nvidia-uvm-tools,gid=44
+```
+
+The iGPU, for `llm-vulkan`, with the AMD render node found in step 2 and the container's `render` group id:
+
+```
+dev0: /dev/dri/renderD128,gid=RENDER_GID
+```
+
+Inside each NVIDIA container, install the userspace driver of exactly the host's version without kernel modules (for NVIDIA's installer, `--no-kernel-modules`), then check `nvidia-smi` there. A host driver upgrade breaks these containers until each is given the same version.
+
+Inside `llm-vulkan`, install the Mesa Vulkan driver and check that the device is the Radeon, not `llvmpipe` (the CPU fallback):
+
+```bash
+apt install mesa-vulkan-drivers vulkan-tools && vulkaninfo --summary
+```
+
+### Data, network, snapshots
+
+- Put the data directory on host storage and bind-mount it into `ttrpg` (and `train`), for example `mp0: /srv/ttrpg,mp=/srv/ttrpg`. In an unprivileged container, user 1000 inside is user 101000 on the host, so the host directory is owned by 101000.
+- The model containers need no data directory: they receive pages over HTTP and keep nothing, provided prompt logging is off.
+- Give the model containers fixed LAN addresses, and allow their ports in the Proxmox firewall only from the machine that runs `tag-local`.
+- Snapshot each container once its GPU check passes (`pct snapshot <id> gpu-ok`), and again before a driver or hardware change; a rollback is then one command.
+
+## The service: a folder in, finished books out
+
+`ttrpg-extract serve` watches a folder and moves every PDF in it through the pipeline (D112): extraction, calibration, OCR, the outline (only within a spending limit), the source document with its pictures, tables, tags and highlighted pages, and the OCR comparison. It runs in the `ttrpg` container above. The same command runs on any machine; the container only keeps it running.
+
+### Set up the container
+
+1. In the Proxmox host's shell, as root:
+
+    ```bash
+    bash -c "$(curl -fsSL https://raw.githubusercontent.com/NocTempre/pdf-ttrpg-extract/main/deploy/create-container.sh)"
+    ```
+
+    It takes the next free container id and a storage that holds containers, shows what it will make, and asks once. The result is one unprivileged Debian 13 container with 8 cores, 16 GB of memory, 40 GB of disk, and the host folder `/srv/ttrpg` in it. To choose, set the variables named at the top of [create-container.sh](../deploy/create-container.sh) before the line, or give an id and a folder after it: `bash -c "$(curl ...)" -- 120 /srv/books`. The installer downloads PyTorch, Docling, and the OCR engine, several GB; Docling fetches its layout models when the first book is extracted.
+
+2. With an NVIDIA card in the host (Turing or later, driver 580 or later), the container gets it:
+    - A host without a driver is offered one, after a second question. If the `nouveau` driver holds the card, the host has to be restarted once, and the same line run again.
+    - The container gets the libraries of the host's driver version, and the host a unit that makes the card's device nodes at every start, since a container does not start without a node it was given.
+    - The card is used only if [check_card.py](../deploy/check_card.py) passes, which makes PyTorch and the OCR engine each compute something on it. Otherwise everything runs on the processor, and the installer says so.
+    - When the host's driver changes, the container needs the same version again: run NVIDIA's installer in it with `--no-kernel-modules`.
+    - `NVIDIA=no` before the line leaves the card out.
+
+3. While the repository is private, the line above finds nothing. Copy the script to the host and run it there; it stops once and shows a key to add under the repository's Settings > Deploy keys, without write access. `ARCHIVE` installs from a `git archive` file instead. A container made while the repository was public cannot update itself once it is private.
+
+4. Put PDFs in `/srv/ttrpg/inbox` on the host, in folders or not. Open `/srv/ttrpg/data/index.html`: each book, where it stands, what it waits for, and links to its document and highlighted pages. The log is `pct exec ID -- journalctl -u ttrpg-extract -f`.
+
+On a machine made another way (it needs Python 3.12 or later), put a checkout at `/opt/ttrpg-extract` and run `/opt/ttrpg-extract/deploy/install.sh` as root.
+
+### Let it spend
+
+Nothing is sent to a model until both are done, and the limit is the go-ahead on spend:
+
+1. Put the API key in `/etc/ttrpg-extract/anthropic-api-key.txt` and run the installer again, which sets who may read it.
+2. In `/etc/ttrpg-extract/settings.toml` name the outline's model, give its batch price, and set `limit_usd`. Then `systemctl restart ttrpg-extract`.
+
+A batch goes out only if the most it could cost fits under what is left of the limit, counting every batch still out at its most. What was spent is in `/srv/ttrpg/data/_service/spend.jsonl`. Books done without the model get their outline, and their document again, once there is room.
+
+### Bring books already made
+
+Copy the book folders of an existing data directory into `/srv/ttrpg/data` before the first start, and their PDFs into the inbox under the file names they were extracted from. A book is recognised by that name, its page count, and its title, and is not extracted again: its tags and rulings stand. Send the folders first and the PDFs after, or the service extracts a book whose folder is not there yet. Files copied as root need their owner set: `chown -R 101000:101000 /srv/ttrpg/data` on the host. A PDF stored under two names is recognised as neither; name the one meant under `[aliases]` in the settings.
+
+### When a book waits
+
+| The page says | What to do |
+|---------------|------------|
+| `REFUSED: ... hold text that repeats on half the pages` | Rule on each line in the book's profile (README, "Per-page overrides"). The stage runs again when the profile changes. |
+| a stage stopped after 3 tries | Read `/srv/ttrpg/data/_service/logs/<book>/<stage>.txt`, then run `serve --once --retry` by hand with the service stopped. |
+| a batch is out | Nothing: it is asked about on every pass. |
+
+## Extraction without the container
+
+1. Install the tool there:
+
+    ```bash
+    python3 -m venv .venv && .venv/bin/pip install -e ".[extract,dev]"
+    ```
+
+2. Check that PyTorch sees the card. On `False`, install the CUDA build of PyTorch that matches the driver (pytorch.org install selector) and check again:
+
+    ```bash
+    .venv/bin/python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+    ```
+
+3. Set a data directory on that machine, outside the repository, and extract:
+
+    ```bash
+    export TTRPG_EXTRACT_DATA=/srv/ttrpg-data
+    ```
+
+    ```bash
+    .venv/bin/ttrpg-extract extract --book newbook /srv/books/newbook.pdf --device cuda
+    ```
+
+4. Work on that machine, or copy `<data>/newbook/` to the one you work on; every later stage reads only the data directory.
+
+- `extract --device cuda` refuses when PyTorch has no CUDA, instead of letting Docling fall back to the CPU, and writes the device and host to `<book>/extraction-run.json`.
+- Use `--device cpu` while the card is serving a model.
+
+## Model endpoints with llama.cpp
+
+`tag-local` calls two routes, `GET /v1/models` and `POST /v1/chat/completions`, and sends the tool's input schema as `response_format` json_schema. llama.cpp's `llama-server` is the server this guide sets up (Q7 covers others).
+
+### Context size
+
+- Size each slot's context from the largest page, not the mean. `requests` prints `largest_user_chars`; D61 measured 9,594,456 input tokens over 1,735 requests, about 5,500 a request on average.
+- With the default output cap of 8,000 tokens, 16k per slot is the starting point. `llama-server` divides `--ctx-size` across `--parallel` slots (Q8), so `--parallel 2` needs `--ctx-size 32768`.
+- Pass the per-slot context to `tag-local --context N`; it refuses before sending when the largest page may not fit.
+- A response whose prompt token count is too low for the characters sent is an error row (`prompt truncated` or `prompt likely truncated`); the fix is more context. The gates catch a cut of about a quarter of the prompt or more, not a smaller one (Gotchas).
+
+### Build
+
+On a machine with both, one build serves an integrated GPU through Vulkan and an NVIDIA card through CUDA (Q9):
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp && cd llama.cpp
+```
+
+```bash
+cmake -B build -DGGML_VULKAN=ON -DGGML_CUDA=ON && cmake --build build --config Release -j
+```
+
+```bash
+build/bin/llama-server --list-devices
+```
+
+On a Jetson (Q5):
+
+```bash
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=87 && cmake --build build --config Release -j 4
+```
+
+### Serve
+
+- The same `--alias` on every server of one model; it is the `--model` name given to `tag-local`.
+- Bind to the LAN address only, and run without verbose or prompt logging: every request carries book text.
+- Device names come from `--list-devices` on that machine; the names below are placeholders.
+- Pick an instruction-tuned model that follows JSON schemas.
+
+An integrated GPU, with a model a small card cannot hold (the addresses are examples):
+
+```bash
+build/bin/llama-server -m models/MODEL-14B-Q4_K_M.gguf --alias m14 --device Vulkan0 -ngl 99 --ctx-size 32768 --parallel 2 --host 192.0.2.10 --port 8080
+```
+
+A small card and a Jetson, with one model small enough for both:
+
+```bash
+build/bin/llama-server -m models/MODEL-4B-Q4_K_M.gguf --alias m4 --device CUDA0 -ngl 99 --ctx-size 16384 --parallel 1 --host 192.0.2.10 --port 8081
+```
+
+```bash
+build/bin/llama-server -m models/MODEL-4B-Q4_K_M.gguf --alias m4 -ngl 99 --ctx-size 16384 --parallel 1 --host 192.0.2.20 --port 8080
+```
+
+Check each endpoint:
+
+```bash
+curl http://192.0.2.10:8080/v1/models
+```
+
+## Running `tag-local`
+
+```bash
+ttrpg-extract tag-local --book rr --canon canon/rr.yaml --model m4 --endpoint http://192.0.2.10:8081/v1 --endpoint http://192.0.2.20:8080/v1 --context 16384 --yes-send
+```
+
+- It asks the requests already stored by `requests`; `--canon`, `--pages`, and `--draw` ask only those pages, and without them it asks every stored request. Running `requests --canon` instead would replace the whole-book requests file and orphan the batch that answers it.
+- Without `--yes-send` it prints the size of the run and sends nothing.
+- `--workers` is the number of requests in flight per endpoint; match it to that server's `--parallel`.
+- Responses are appended to `<data>/<book>/tags/<version>/local/<run>/raw.jsonl` as they arrive. Running the same command again asks only for pages without a usable response.
+- An endpoint that refuses connections is dropped for the rest of the run and its pages go to the others. A page that takes longer than `--timeout` is an error row and its endpoint stays in use.
+- At the end it prints the run's verified counts beside those of the collected batch for the same requests, when there is one.
+- `build --book rr --local-run m4` verifies, stitches and gates from that run and prints the report. It writes no index and no ledger: those stay the batch's.
+
+## Judging a local model
+
+A model locates block ids and quotes, and `verify.py` drops every claim that does not check out, so a weak model costs coverage, not correctness. D61 tagged four whole books on the cheapest batch tier for under a dollar; the gain from local runs is control and runs without spend approval, not money.
+
+1. For a book with a collected whole-book batch, run `tag-local --canon` with each candidate model.
+2. Compare the two lines `tag-local` prints: pages failed, claims kept of claims made, drops by reason.
+3. Read a sample of entries against the page before a local run informs any decision.
+
+## Fine-tuning experiment
+
+The question is whether a small model trained on this task tags as well as the batch tier it would replace. The tool supplies the data and the measurement; training happens in an external tool (Unsloth, axolotl, LLaMA-Factory, Q12).
+
+### Data
+
+```bash
+ttrpg-extract train-export --book rr --exclude-canon canon/rr.yaml
+```
+
+- It writes `<data>/<book>/train/<version>/batch.jsonl`, one example per page in the chat shape `{"messages": [system, user, assistant]}`, and a manifest beside it naming the extraction, the prompt version, the request digest, and what was left out by reason.
+- An example is made only from a response that verified with no claim dropped; the system text and page are exactly what `tag-local` sends, so the trained model is tested on the prompt it learned.
+- `--exclude-canon` and `--exclude-pages` hold pages out for evaluation; `--local-run NAME` takes a local run's responses instead of the batch's.
+- A change of prompt version or extraction makes the examples stale; the manifest says which they were made from.
+
+### Limits of the data
+
+- The batch answers are D61's first pass on the cheapest tier, which leaves 18% to 65% of capturable body blocks in no entry. A model trained on them learns their omissions and at best matches them. Answers from a stronger tier on the training pages would make a better teacher; that run is a spend decision.
+- Pages held out of one book still share its layout and vocabulary with its training pages, and the passage window puts a held-out page's text into its neighbours' requests as context. A book that contributed no examples is the stronger test.
+- Leaving out every page that lost a claim to verification leaves out the hardest pages, so the examples are easier than the task.
+- The answers are written in the schema's property order, the order a server decoding under the schema emits them in; stored responses are kept with sorted keys.
+
+### Measurement
+
+1. Train an adapter, merge it, convert it to GGUF, and serve it with `llama-server --alias` under a new name.
+2. Run `tag-local --canon` on the held-out canon pages with that alias.
+3. Compare its line with the batch line `tag-local` prints, and read a sample of its entries against the page.
+
+### Where it can train
+
+- Sequences are long: about 5,500 input tokens a page on average plus the answer. 4 GB is near the published floor for 4-bit LoRA on a 3B model at short sequence lengths, so a run on such a card at these lengths may not fit (Q11).
+- An integrated Radeon GPU cannot train while PyTorch lacks ROCm support for it (Q1); a Jetson's shared memory is slower still (Q11).
+- A larger card in the `train` container, or a rented GPU, is the likely path. A rented GPU sends book text to a third party, which is for whoever holds the books' licence to decide.
+
+### Keeping it private
+
+- Examples, adapters, merged weights, and GGUF files all hold book text: keep them under the data directory, never in this repository, and never publish them.
+
+## Open Questions
+
+Each item is unconfirmed until the probe or a run named in it settles it.
+
+- Q1: PyTorch on ROCm has not supported recent integrated Radeon GPUs by AMD's earlier statement, so Docling cannot use them; later ROCm 7.x releases may change this. Settle with the ROCm compatibility matrix for the installed release.
+- Q2: llama.cpp's Vulkan backend runs on an integrated Radeon GPU and can address most of the system's memory; speed on a 14B or larger model is bounded by memory bandwidth to a few tokens a second. Settle with `vulkaninfo --summary` and a timed `llama-bench`.
+- Q3: Docling's layout and table models fit in 4 GB. Settle with one `extract --pages` pilot. Settled by reading the sources: PyTorch 2.15's CUDA 13.2 builds include Turing (sm_75), and ONNX Runtime 1.32's GPU build is for CUDA 13 too, so one set of libraries serves both. How fast OCR is on a small card is not measured.
+- Q4: The model sizes per device assume 4-bit weights plus a 16k KV cache. Settle by loading the model with `llama-server` and reading its memory report.
+- Q5: Docling on a Jetson would need NVIDIA's JetPack PyTorch wheels and ARM builds of its dependencies, which is why extraction is not planned there. Community reports tie some llama.cpp allocation failures to particular L4T point releases and say JetPack 7.x needs a source build against its own CUDA. Settle with `/etc/nv_tegra_release` and the NVIDIA developer forums for that release.
+- Q6: Neither llama.cpp nor Docling has an XDNA 2 backend.
+- Q7: Ollama and vLLM serve the same two routes, but whether each enforces `response_format` json_schema, and whether Ollama truncates an over-long prompt instead of refusing it, is not checked. Recent llama.cpp refuses an over-long prompt with HTTP 400.
+- Q8: `llama-server` splits `--ctx-size` evenly across `--parallel` slots.
+- Q9: One llama.cpp build with both `GGML_VULKAN` and `GGML_CUDA` serves either device through `--device`. Settle with `--list-devices`; if the combined build fails, build twice into separate directories.
+- Q10: The `devN` syntax, the device list (`nvidia-caps` nodes may also be needed), the group ids, and the need to create `/dev/nvidia-uvm` at boot come from community guides, not from Proxmox documentation. Settle with the `pct` manual for the installed Proxmox version and the host's `ls -l` output.
+- Q11: Unsloth publishes about 3.5 GB as the floor for 4-bit LoRA on a 3B model, before long sequences; nothing found tests a 4 GB card at 6k to 10k tokens. Settle with a one-step training run at the real sequence length.
+- Q12: The chat `messages` shape is read directly by the training tools named. Settle with the chosen tool's dataset documentation.
+- Q13: A privileged container is reported as the reliable path for an integrated Radeon GPU under Vulkan; an unprivileged one with the right `render` group id may also work.
+- Q14: llama.cpp's json_schema grammar emits object properties in the order the schema lists them, which is why examples are written in that order. Settle by reading one `tag-local` raw row's key order.
+- Q15: A card in an external dock has to have power before the host boots, and a dock that loses power takes the card from every container until a restart. Settle with `lspci -vv` (link width and speed) and one restart with the dock off.

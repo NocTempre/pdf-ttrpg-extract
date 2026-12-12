@@ -1,0 +1,89 @@
+{
+ "about": "Generic tag families and their values, the ones any book may hold (owner's ruling D102, R7-B). A value that is one book's own word is written in that book's vocabulary under the data directory, never here. A run of the audience request carries its own list of words (audience.LISTS), so the family audience.<list> is not listed here.",
+ "families": {
+  "entry": {
+   "made_by": "the entry tagger: a passage a model run cited, its quote found again",
+   "values": {
+    "mechanic": "a passage that defines a game mechanic",
+    "table": "a table that is an entry of its own",
+    "stat_block": "a block of game statistics",
+    "sidebar": "a boxed aside that is an entry of its own"
+   }
+  },
+  "role": {
+   "made_by": "the entry tagger: what a block is, structurally, as a model run named it",
+   "values": {
+    "definition": "part of a definition",
+    "example": "an example of play",
+    "note": "a note beside the rules",
+    "sidebar": "a boxed aside",
+    "caption": "a caption",
+    "table": "a table",
+    "stat_block": "a block of game statistics"
+   }
+  },
+  "part": {
+   "made_by": "the outline request: where a part of the book begins, its heading found again",
+   "values": {
+    "body": "everything the book is for",
+    "front": "front matter before the body",
+    "contents": "a table of contents",
+    "names": "credits and names",
+    "licence": "a licence",
+    "index": "an index",
+    "advert": "an advertisement"
+   }
+  },
+  "srd": {
+   "made_by": "an SRD reading: a reader called a block or a sentence one of these",
+   "values": {
+    "example": "an example of play",
+    "lore": "lore of a setting",
+    "note": "a designer's note or an explanation of why a rule is as it is",
+    "content": "a content table (random rolls, templates, names) or what belongs to one",
+    "novel": "an entry for a thing that is the game's own invention, taken out whole"
+   }
+  },
+  "rule": {
+   "made_by": "the local reader (ruleparts.find, no model), on a span of a block; its check says what it needed",
+   "values": {
+    "value": "a quantity: a signed number, dice, a target, an ordinal with its noun, a number with its unit, a range, a fraction, a multiple, a frequency",
+    "effect": "a value with what it is of or applies to",
+    "condition": "a clause that says when the rule holds (when, if, unless, while)",
+    "limit": "a clause that bounds it (cannot, only, at most, at least)",
+    "aside": "words in parentheses",
+    "term": "a name: a capitalised run inside a sentence, an abbreviation, a label, or a printing of a keyword the book registers",
+    "reference": "a pointer to a page or a chapter",
+    "qualification": "words that narrow a rule to some cases, read by a model alone"
+   }
+  },
+  "rule-model": {
+   "made_by": "a rule-part run: a part a model located, its quote found again in the block",
+   "values": {
+    "effect": "a value with what it is of or applies to",
+    "value": "a quantity: a signed number, dice, a target, an ordinal with its noun, a number with its unit, a range, a fraction, a multiple, a frequency",
+    "condition": "a clause that says when the rule holds (when, if, unless, while)",
+    "limit": "a clause that bounds it (cannot, only, at most, at least)",
+    "qualification": "words that narrow a rule to some cases, read by a model alone",
+    "term": "a name: a capitalised run inside a sentence, an abbreviation, a label, or a printing of a keyword the book registers"
+   }
+  },
+  "tie-model": {
+   "made_by": "a tie run: an amount a model located and its ends, each quote found again in the block",
+   "values": {
+    "amount": "an amount with its unit, on its span",
+    "of": "a printing of the words that say what the amount is an amount of; the item names the amount's span after >",
+    "under": "words that say when the amount holds or which cases it covers; the item names the amount's span after >"
+   }
+  }
+ },
+ "checks": {
+  "run": "one model run; the places it cited were found again in the extraction",
+  "runs2": "every run of one list that was shown the section gave it this value, and at least two of them were packed differently",
+  "reader": "one reader; the block ids and sentence numbers were ones the ask showed",
+  "readers2": "every reading that was asked about the block named this class for the sentence, and there were at least two; a reading counts for novel only if it names novel (the brief asks it only of whole entries), and for another class not if it names novel or exactly one other class (the session's rule, untested)",
+  "code": "read by the code from the print alone: notation, a capitalised run, a label (for a term, marking's printed frame)",
+  "count": "read by the code only with the keywords and units the book registers by count (for a term, marking's registered frame, whose share at its extent D50 and D53 measured on samples per book)",
+  "located": "read by the code only once the terms a rule-part run located are registered (for a term, marking's added frame, measured likewise)"
+ }
+}

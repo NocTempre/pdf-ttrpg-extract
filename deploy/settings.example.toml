@@ -1,0 +1,28 @@
+# Settings of `ttrpg-extract serve`. Copied to /etc/ttrpg-extract/settings.toml by install.sh.
+# As it stands nothing is sent to a model: each book gets its source document, pictures,
+# tables, highlighted pages and OCR comparison, all made on this machine.
+
+device = "auto"      # where Docling runs: auto, cpu, cuda
+ocr = true           # read every page by OCR as a second witness; about 7 s a page on 8 cores
+# ocr_device = "cuda"  # the installer turns this on when the card passes its check (deploy/check_card.py)
+# ocr_threads = 4
+
+[models]
+# The model asked where a book's parts begin (one request a book: its headings and no text under them).
+# outline = "claude-haiku-5-5"
+
+[budget]
+# Dollars this service may spend in all, over every book, ever. THIS NUMBER IS THE GO-AHEAD ON SPEND:
+# with 0 nothing is sent. A batch goes out only if the most it could cost still fits under it.
+limit_usd = 0
+# The same for any one book; 0 means only the limit above.
+book_limit_usd = 0
+
+# Dollars a million tokens at BATCH prices. A model with no price here cannot be used with a limit.
+# [prices."claude-haiku-5-5"]
+# input = 0.05
+# output = 0.25
+
+[aliases]
+# The short name a book's folder gets. Without one it is made from the file's name.
+# "Some Rulebook.pdf" = "rules"

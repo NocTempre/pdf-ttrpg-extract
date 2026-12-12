@@ -1,0 +1,318 @@
+from __future__ import annotations
+
+import json
+import os
+
+import pytest
+from synth import PAGE_H, PAGE_W, BookBuilder, profile_for
+
+from ttrpg_extract import extract, ocr, outline, paths, service, store
+
+MODEL = "some-model"
+PRICED = dict(outline_model=MODEL, prices={MODEL: (1.0, 5.0)})
+
+
+class Commands:
+    """Stands in for the command line: each stage writes what the real one
+    writes, and fails when told to."""
+
+    def __init__(self, root):
+        self.root, self.calls, self.fail, self.ended = root, [], {}, False
+        self.usage = {"input_tokens": 1000, "output_tokens": 200}
+
+    def __call__(self, book, stage, arguments):
+        self.calls.append((book, stage))
+        assert all(isinstance(a, str) for a in arguments)
+        log = self.root / service.HOME / "logs" / book / f"{stage}.txt"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        if stage in self.fail:
+            code, line = self.fail[stage]
+            log.write_text(line, encoding="utf-8")
+            return code
+        log.write_text("fine", encoding="utf-8")
+        getattr(self, "_" + stage.replace("-", "_"))(book)
+        if stage == "outline-collect" and not self.ended:
+            log.write_text("batch b1: in_progress", encoding="utf-8")
+            return service.EXIT_REFUSED
+        return service.EXIT_OK
+
+    def _extract(self, book):
+        b = BookBuilder(book)
+        b.heading("Tumbling")
+        b.text("A vorl may tumble past a tarrow.")
+        store.save_extraction(self.root, book, {"origin": {"filename": "x.pdf"}}, b.build())
+
+    def _profile(self, book):
+        store.save_profile(self.root, profile_for(store.load_blocks(self.root, book)))
+
+    def _ocr(self, book):
+        folder = paths.ocr_dir(self.root, book)
+        folder.mkdir(parents=True)
+        (folder / "page-0001.json").write_text(json.dumps({"page": 1, "size": [PAGE_W, PAGE_H], "lines": []}))
+        (folder / ocr.META).write_text(json.dumps({"made_from": {}, "unusable": {}}))
+
+    def _source(self, book):
+        home = paths.source_dir(self.root, book)
+        (home / "audit").mkdir(parents=True, exist_ok=True)
+        for name in (f"{book}.md", f"{book}.manifest.json", "audit/index.html"):
+            (home / name).write_text("{}")
+
+    def _abbreviations(self, book):
+        paths.abbreviations_path(self.root, book).write_text("{}")
+
+    def _readings(self, book):
+        paths.readings_path(self.root, book).write_text("{}")
+
+    def _folder(self, book):
+        return paths.outline_dir(self.root, book, outline.spec().version, MODEL)
+
+    def _outline(self, book):
+        store.write_json(self._folder(book) / "batch.json", {"batch_id": "b1"})
+
+    def _outline_collect(self, book):
+        if self.ended:
+            (self._folder(book) / "raw.jsonl").write_text("")
+            batch = self._folder(book) / "batch.json"
+            store.write_json(batch, {**store.read_json(batch), "usage": self.usage})
+
+
+@pytest.fixture
+def place(tmp_path, monkeypatch):
+    (tmp_path / "in").mkdir()
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(extract, "fingerprint", lambda pdf: None)
+    return tmp_path
+
+
+def put(place, name="The Book of Vorls (v2).pdf", data=b"%PDF one"):
+    path = place / "in" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def make(place, commands=None, **settings):
+    root = place / "data"
+    commands = commands or Commands(root)
+    return service.Service(root, place / "in", service.Settings(**settings), run=commands, sleep=lambda s: None, say=lambda line: None), commands
+
+
+def stages(commands, book=None):
+    return [s for b, s in commands.calls if book in (None, b)]
+
+
+def test_a_pdf_put_in_the_folder_goes_all_the_way_and_is_left_alone_after(place):
+    put(place)
+    s, c = make(place)
+    (book,) = s.once()
+    assert book.alias == "the-book-of-vorls-v2" and book.state == "done" and not book.needs_you
+    assert stages(c) == ["extract", "profile", "ocr", "source", "abbreviations", "readings"]
+    c.calls.clear()
+    assert [b.state for b in s.once()] == ["done"] and c.calls == []
+    again, c2 = make(place)  # a service started anew knows what is on disk
+    again.once()
+    assert c2.calls == []
+    page = (place / "data" / "index.html").read_text(encoding="utf-8")
+    assert "the-book-of-vorls-v2/source/audit/index.html" in page and "nothing is sent to a model" in page
+
+
+def test_a_changed_input_runs_what_is_made_from_it_again_and_nothing_else(place):
+    put(place)
+    s, c = make(place)
+    s.once()
+    c.calls.clear()
+    later = os.stat(paths.source_dir(s.root, "the-book-of-vorls-v2") / "the-book-of-vorls-v2.manifest.json").st_mtime_ns + 10**9
+    os.utime(paths.profile_path(s.root, "the-book-of-vorls-v2"), ns=(later, later))
+    s.once()
+    assert stages(c)[0] == "source" and "extract" not in stages(c) and "ocr" not in stages(c)
+
+
+def test_one_file_under_two_names_is_one_book_and_two_files_of_one_name_are_two(place):
+    put(place, "a/Vorls.pdf", b"%PDF one")
+    put(place, "b/Vorls copy.pdf", b"%PDF one")
+    put(place, "c/Vorls.pdf", b"%PDF two")
+    s, c = make(place)
+    books = s.once()
+    assert len(books) == 2 and len({b.alias for b in books}) == 2
+    assert all(b.alias.startswith("vorls") for b in books)
+    assert sorted(x["alias"] for x in json.loads((s.root / "_service" / "books.json").read_text()).values()) == sorted(b.alias for b in books)
+
+
+def test_a_file_still_being_copied_waits_for_the_next_pass(place):
+    path = put(place)
+    s, c = make(place)
+    s.sleep = lambda seconds: path.write_bytes(path.read_bytes() + b" more")
+    assert s.once() == [] and c.calls == []
+    s.sleep = lambda seconds: None
+    assert len(s.once()) == 1
+
+
+def test_a_refusal_waits_for_a_person_and_the_other_books_go_on(place):
+    put(place, "one.pdf", b"%PDF 1")
+    put(place, "two.pdf", b"%PDF 2")
+    s, c = make(place)
+    real = c.__call__
+    s.run = lambda book, stage, a: (c.fail.update(profile=(2, "REFUSED: no body text")) if book == "one" else c.fail.clear()) or real(book, stage, a)
+    one, two = s.once()
+    assert one.needs_you == "REFUSED: no body text" and one.state == "profile stopped" and two.state == "done"
+    c.calls.clear()
+    s.once()
+    assert c.calls == [], "a refusal is not tried again as it is"
+    c.fail.clear()
+    s.run, s.retry = c, True
+    assert [b.state for b in s.once()] == ["done", "done"]
+
+
+def test_a_crash_is_tried_three_times(place):
+    put(place)
+    s, c = make(place)
+    c.fail["extract"] = (1, "Killed")
+    asked = [s.once()[0].needs_you for _ in range(5)]
+    assert stages(c) == ["extract"] * 3 and asked == ["", "", "Killed", "Killed", "Killed"]
+
+
+def test_a_book_goes_on_without_ocr(place):
+    put(place)
+    s, c = make(place)
+    c.fail["ocr"] = (1, "no engine")
+    (book,) = s.once()
+    assert "source" in stages(c) and "readings" not in stages(c) and book.state == "ocr stopped"
+
+
+def test_nothing_is_sent_without_a_limit_though_a_model_is_named(place):
+    put(place)
+    s, c = make(place, **PRICED)
+    (book,) = s.once()
+    assert "outline" not in stages(c) and book.state == "done" and "no limit is set" in book.notes[0]
+
+
+def test_a_batch_is_reserved_at_its_most_waited_for_and_settled_at_its_cost(place):
+    put(place)
+    s, c = make(place, limit_usd=1.0, **PRICED)
+    (book,) = s.once()
+    assert book.state == "a batch is out: outline" and "source" not in stages(c)
+    reserved = s.purse.held()
+    assert reserved > service.OUTLINE_TOKENS * 5.0 / 1e6
+    assert s.once()[0].state == "a batch is out: outline"
+    c.ended = True
+    assert s.once()[0].state == "done" and stages(c).count("outline") == 1
+    assert s.purse.held() == pytest.approx((1000 * 1.0 + 200 * 5.0) / 1e6)
+
+
+def test_the_limit_holds_over_every_book_and_a_raised_one_is_used(place):
+    put(place, "one.pdf", b"%PDF 1")
+    put(place, "two.pdf", b"%PDF 2")
+    s, c = make(place, limit_usd=0.06, **PRICED)  # room for one request at its most, about $0.04
+    s.once()
+    assert stages(c).count("outline") == 1 and s.purse.held() <= 0.06
+    assert stages(c, "two")[-1] == "readings" and "outline" not in stages(c, "two")
+    more, c2 = make(place, commands=c, limit_usd=1.0, **PRICED)
+    c.calls.clear()
+    more.once()
+    assert "outline" in stages(c, "two")
+
+
+def test_the_limit_for_one_book(place):
+    put(place)
+    s, c = make(place, limit_usd=5.0, book_limit_usd=0.01, **PRICED)
+    (book,) = s.once()
+    assert "outline" not in stages(c) and "for one book" in book.notes[0]
+
+
+def test_money_of_a_refused_batch_comes_back_and_of_a_crashed_one_does_not(place):
+    put(place)
+    s, c = make(place, limit_usd=1.0, **PRICED)
+    c.fail["outline"] = (2, "REFUSED: held back")
+    s.once()
+    assert s.purse.held() == 0.0
+    c.fail["outline"] = (1, "Traceback")
+    s.retry = True
+    s.once()
+    one = s.purse.held()
+    assert one > 0.0
+    for _ in range(5):
+        s.once()
+    assert s.purse.held() == pytest.approx(3 * one), "each of the three tries may have sent it; a stage that is stopped puts nothing aside"
+    assert len(s.purse.rows()) == 4
+
+
+def test_settings_are_read_and_a_word_they_do_not_know_is_refused(tmp_path):
+    path = tmp_path / "s.toml"
+    path.write_text(
+        'device = "cuda"\nocr = false\n[models]\noutline = "some-model"\n[budget]\nlimit_usd = 5\n'
+        '[prices."some-model"]\ninput = 0.05\noutput = 0.25\n[aliases]\n"Vorls.pdf" = "vv"\n', encoding="utf-8"
+    )
+    s = service.read_settings(path)
+    assert (s.device, s.ocr, s.limit_usd, s.prices["some-model"], s.aliases["Vorls.pdf"]) == ("cuda", False, 5.0, (0.05, 0.25), "vv")
+    assert service.read_settings(None) == service.Settings() and service.Settings().limit_usd == 0
+    for bad in ("[budget]\nlimit = 5", "[bugdet]\nlimit_usd = 5", "devise = 'cpu'", "device = 'gpu'", "[budget]\nlimit_usd = -1",
+                "[models]\noutline = 'x'\n[budget]\nlimit_usd = 1", "[aliases]\n'a.pdf' = '../up'", "not toml"):
+        path.write_text(bad, encoding="utf-8")
+        with pytest.raises(service.ServiceError):
+            service.read_settings(path)
+
+
+def test_two_services_do_not_share_a_data_directory(tmp_path):
+    with service.only_one(tmp_path):
+        with pytest.raises(service.ServiceError, match="another service"):
+            with service.only_one(tmp_path):
+                pass
+    with service.only_one(tmp_path):
+        pass
+
+
+def test_the_status_page_says_who_waits_and_holds_no_word_of_a_book(place):
+    put(place)
+    s, c = make(place)
+    c.fail["profile"] = (2, "REFUSED: <b> no body text")
+    s.once()
+    page = (s.root / "index.html").read_text(encoding="utf-8")
+    assert "1 waiting for you" in page and "&lt;b&gt; no body text" in page and "tarrow" not in page
+    assert json.loads((s.root / "_service" / "status.json").read_text())["books"][0]["needs_you"].startswith("REFUSED")
+
+
+def test_the_example_settings_are_read_and_spend_nothing():
+    """The file the installer copies, as it stands."""
+    from pathlib import Path
+
+    s = service.read_settings(Path(__file__).resolve().parents[1] / "deploy" / "settings.example.toml")
+    assert s.limit_usd == 0 and s.outline_model == "" and s.ocr
+
+
+def test_every_stage_is_a_command_the_parser_knows(place):
+    """The service builds command lines as text; each must still parse."""
+    from ttrpg_extract import cli
+
+    seen = []
+    put(place)
+    s, c = make(place, limit_usd=1.0, ocr_threads=2, **PRICED)
+    s.run = lambda book, stage, a: (seen.append(cli._parser().parse_args(list(a)).command), c(book, stage, a))[1]
+    s.once()
+    c.ended = True
+    s.once()
+    assert seen == ["extract", "profile", "ocr", "outline", "outline", "source", "abbreviations", "readings"]
+
+
+def test_a_book_made_before_the_service_came_is_known_by_its_file_and_not_made_again(place, monkeypatch):
+    b = BookBuilder("vv")
+    b.text("A vorl may tumble.")
+    book = b.build()
+    monkeypatch.setattr(extract, "fingerprint", lambda pdf: book.fingerprint)
+    s, c = make(place)
+    store.save_extraction(s.root, "vv", {"origin": {"filename": "Vorls.pdf"}}, book)
+    store.save_profile(s.root, profile_for(book))
+    put(place, "Vorls.pdf")
+    put(place, "Other.pdf", b"%PDF other")
+    books = {b.pdf.name: b.alias for b in s.once()}
+    assert books == {"Vorls.pdf": "vv", "Other.pdf": "other"}
+    assert stages(c, "vv") == ["ocr", "source", "abbreviations", "readings"] and "extract" in stages(c, "other")
+
+
+def test_a_file_of_the_same_name_that_is_another_book_gets_a_folder_of_its_own(place, monkeypatch):
+    b = BookBuilder("vorls")
+    b.text("A vorl may tumble.")
+    s, c = make(place)
+    store.save_extraction(s.root, "vorls", {"origin": {"filename": "Vorls.pdf"}}, b.build())
+    put(place, "Vorls.pdf")  # `place` gives it no fingerprint, so it is not the stored book
+    (book,) = s.once()
+    assert book.alias != "vorls" and book.alias.startswith("vorls-") and "extract" in stages(c)

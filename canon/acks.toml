@@ -1,0 +1,51 @@
+# Canon of hard pages: run on every prompt or mechanism change.
+#
+# Each page is named by book alias and printed folio, with the reason it has
+# teeth. The reasons are the failure cases recorded in the source extraction
+# cookbook (see docs/ARCHITECTURE.md, Provenance). No book text belongs here.
+#
+# A folio is the number printed on the page, not the PDF's page number. The
+# cookbook counts PDF pages: its rr pages are 2 higher than these, its bta
+# pages 1 higher (D117).
+#
+# Aliases: rr = Revised Rulebook, bta = By This Axe.
+
+[[page]]
+book = "bta"
+folio = 94
+why = "Price list beside prose on a sparse page: table edges outvote the real columns."
+
+[[page]]
+book = "bta"
+folio = 97
+why = "Two adjacent, identically styled entries set in two different fonts."
+
+[[page]]
+book = "rr"
+folio = 25
+why = "Table cells, indents and tabs read as many columns when thresholds are lowered."
+
+[[page]]
+book = "rr"
+folio = 69
+why = "Wide table of stat lines set across the gutter."
+
+[[page]]
+book = "rr"
+folio = 149
+why = "Inset callout and inset sibling entry stand on the same x; only the label word tells them apart."
+
+[[page]]
+book = "rr"
+folio = 151
+why = "Second case of an inset callout sharing its indent with a sibling entry."
+
+[[page]]
+book = "rr"
+folio = 152
+why = "Passage ends on a full stop with room below and still continues overleaf."
+
+[[page]]
+book = "rr"
+folio = 153
+why = "Receives the continuation from folio 152; pairs with it for stitching."

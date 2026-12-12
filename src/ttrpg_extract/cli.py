@@ -1,0 +1,2259 @@
+"""Command line for the mechanics-index pipeline.
+
+Each command is one stage. Everything book-derived is read from and written
+to the data directory (`--data-dir` or TTRPG_EXTRACT_DATA), never the
+repository. Console output is structural: ids, counts, and short snippets.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from . import canon as canon_mod
+from pydantic import ValidationError
+
+from . import paths, store, textnorm
+from .calibration import Calibration
+from .models import PageRequest, RawTagResult
+
+EXIT_OK = 0
+EXIT_REFUSED = 2
+EXIT_GATE = 3
+AUDIT_SCALE = 1.5
+"""Pixels per point of the page images `source` writes: every page of every book is kept."""
+AUDIT_JPEG = 80
+
+
+def _say(text: str = "") -> None:
+    sys.stdout.write(text + "\n")
+
+
+def _calibration(root: Path, book: str) -> Calibration:
+    return Calibration(store.load_blocks(root, book), store.load_profile(root, book))
+
+
+def _parse_pages(spec: str | None) -> tuple[int, ...] | None:
+    """'3,7-9' -> (3, 7, 8, 9)."""
+    if not spec:
+        return None
+    pages: set[int] = set()
+    for part in spec.split(","):
+        first, _, last = part.strip().partition("-")
+        pages.update(range(int(first), int(last or first) + 1))
+    return tuple(sorted(pages))
+
+
+def _requests_path(root: Path, book: str, version: str) -> Path:
+    return paths.tags_dir(root, book, version) / "requests.jsonl"
+
+
+def _raw_path(root: Path, book: str, version: str) -> Path:
+    return paths.tags_dir(root, book, version) / "raw.jsonl"
+
+
+def _batch_path(root: Path, book: str, version: str) -> Path:
+    return paths.tags_dir(root, book, version) / "batch.json"
+
+
+def _answers_other_requests(
+    root: Path, book: str, version: str, requests: Sequence[PageRequest], *, collected: bool
+) -> str | None:
+    """Why the stored batch does not answer `requests`, or None.
+
+    A response is matched to a request by page alone, so requests rebuilt with
+    other pages or options would pair with answers to questions the model was
+    never asked. The batch file records a digest of the requests it was
+    submitted from and, once collected, of the requests its responses answer.
+    With `collected`, the stored responses must be that batch's. A batch file
+    from before the record, or responses stored with no batch file, say nothing."""
+    batch_file = _batch_path(root, book, version)
+    if not batch_file.exists():
+        return None
+    batch = store.read_json(batch_file)
+    sent = batch.get("requests_sha")
+    if sent is None:
+        return None
+    if sent != store.jsonl_digest(requests):
+        return "the requests file changed after the batch was submitted"
+    if collected and batch.get("collected_sha") != sent:
+        return "the submitted batch has not been collected, so the stored responses are not its answers"
+    return None
+
+
+def _parts_runs(root: Path, book: str, cal: Calibration) -> tuple[list, list[str]]:
+    """The collected rule-parts runs of a book at the current rule-parts
+    prompt, verified, and notes: why any stored run was left out, and for a
+    run that is read, how many blocks on the pages it read are running text
+    now and were not in its requests. A run is read only when its batch was
+    collected for the requests on disk and it was made from this extraction.
+
+    The second note is for a profile that changed after the run: a line ruled
+    to be body text since was a heading when the run was built, so the run
+    never read it. Blocks the run's own outline leaves unread are not
+    counted. The count cannot tell a block ruled since from one the operator
+    did not ask for or one that was held back."""
+    from . import modelparts
+
+    home = paths.book_dir(root, book) / "parts" / modelparts.PROMPT_VERSION
+    runs, notes = [], []
+    for folder in sorted(p for p in home.iterdir() if p.is_dir()) if home.is_dir() else ():
+        batch_file, requests_file, raw_file = folder / "batch.json", folder / "requests.jsonl", folder / "raw.jsonl"
+        if not (batch_file.exists() and requests_file.exists() and raw_file.exists()):
+            notes.append(f"rule-parts run {folder.name}: not collected, left out")
+            continue
+        batch = store.read_json(batch_file)
+        requests = store.read_jsonl(requests_file, PageRequest)
+        if batch.get("collected_sha") != store.jsonl_digest(requests):
+            notes.append(f"rule-parts run {folder.name}: its responses do not answer the requests on disk, left out")
+            continue
+        if batch.get("extraction") != cal.book.extraction_id:
+            notes.append(f"rule-parts run {folder.name}: made from another extraction, left out")
+            continue
+        raws = store.read_jsonl(raw_file, RawTagResult)
+        model = str(batch.get("model", folder.name))
+        name = model if folder.name == model else f"{folder.name} ({model})"
+        runs.append(modelparts.Run(name, requests, modelparts.verify_all(requests, raws)))
+        shown = {b.id for r in requests for b in r.blocks}
+        read_pages = {r.page for r in requests}
+        unread = (_outline_unread(root, book, cal, batch["outline"])[0] if batch.get("outline") else None) or {}
+        missed = [
+            b
+            for b in cal.flow
+            if b.page in read_pages and b.id not in shown and b.id not in unread and modelparts.readable(b, cal.kind(b))
+        ]
+        if missed:
+            notes.append(
+                f"rule-parts run {folder.name}: {len(missed)} block(s) on {len({b.page for b in missed})} of the page(s) it read "
+                "are running text now and were not in its requests (ruled since, not asked for, or held back)"
+            )
+    return runs, notes
+
+
+def _outline_unread(root: Path, book: str, cal: Calibration, name: str | None) -> tuple[dict[str, str] | None, str]:
+    """What the book's collected outline leaves unread (block id -> why), and
+    the name of the run it was read from. None with the reason when no run
+    can be used: none is collected, or several are and none was named."""
+    from . import outline
+
+    home = paths.book_dir(root, book) / "outline" / outline.PROMPT_VERSION
+    usable = {}
+    for folder in sorted(p for p in home.iterdir() if p.is_dir()) if home.is_dir() else ():
+        batch_file, requests_file, raw_file = folder / "batch.json", folder / "requests.jsonl", folder / "raw.jsonl"
+        if not (batch_file.exists() and requests_file.exists() and raw_file.exists()):
+            continue
+        batch = store.read_json(batch_file)
+        requests = store.read_jsonl(requests_file, PageRequest)
+        if batch.get("collected_sha") != store.jsonl_digest(requests) or batch.get("extraction") != cal.book.extraction_id:
+            continue
+        usable[folder.name] = (batch, requests, raw_file)
+    if name is not None and name not in usable:
+        return None, f"no collected outline run named {name} for this extraction"
+    if not usable:
+        return None, "no outline is collected for this extraction: nothing is left unread by kind"
+    if name is None and len(usable) > 1:
+        return None, f"{len(usable)} outline runs are collected ({', '.join(usable)}); name one with --outline-run"
+    name = name or next(iter(usable))
+    batch, requests, raw_file = usable[name]
+    raw = next((r for r in store.read_jsonl(raw_file, RawTagResult) if r.request_id == requests[0].request_id), None)
+    if raw is None:
+        return None, f"outline run {name} holds no response: nothing is left unread by kind"
+    result = outline.verify(requests[0], raw)
+    if result.error:
+        return None, f"outline run {name} came back with an error ({result.error}): nothing is left unread by kind"
+    found = outline.unread(outline.parts(cal, result), batch.get("skipped_pages", ()))
+    # Pages the profile rules unread where the outline did not find the part: an outline's own kind stands.
+    for block in cal.flow:
+        if block.page in cal.unread_pages:
+            found.setdefault(block.id, cal.unread_pages[block.page])
+    return found, name
+
+
+def _held_back(cal: Calibration, requests) -> bool:
+    """Say what the repeats gate found, and whether any block of `requests`
+    is one it lists. Such a request is never written or sent."""
+    from . import gates
+
+    report, held = gates.held_back(cal, requests)
+    _say(f"repeats: {report.note}")
+    if held:
+        _say(
+            f"REFUSED: {len(held)} block(s) to be sent hold text that repeats on half the pages, first {held[0]}; "
+            "nothing was written or sent. Rule on each with a profile override (furniture, or body once it is read)."
+        )
+    return bool(held)
+
+
+# -- commands ------------------------------------------------------------
+
+
+def cmd_extract(args: argparse.Namespace, root: Path) -> int:
+    from . import extract
+
+    pdf = Path(args.pdf)
+    fingerprint = extract.fingerprint(pdf)
+    page_range = None
+    if args.pages:
+        pages = _parse_pages(args.pages)
+        page_range = (pages[0], pages[-1])
+    # In a child process, retried: Docling's native parser can crash outright.
+    scratch = paths.book_dir(root, args.book) / "docling.partial.json"
+    doc = extract.convert_isolated(pdf, scratch, pages=page_range, device=args.device)
+    blocks = extract.blocks_from_docling(doc, args.book, fingerprint, extract.docling_version())
+    run = {"device": args.device, "host": platform.node(), "docling_version": blocks.docling_version}
+    store.save_extraction(root, args.book, doc, blocks, replace=args.replace, run=run)
+    _say(f"device    {args.device} on {run['host']}")
+    _say(f"extracted {args.book}: {fingerprint.page_count} pages in the file, {len(blocks.blocks)} blocks")
+    if page_range:
+        _say("this is a pilot of a page range: its block ids are not those of a full extraction, "
+             "so keep it under its own alias")
+    _say(json.dumps(extract.extraction_report(blocks, doc=doc), indent=1, sort_keys=True))
+    return EXIT_OK
+
+
+def _fields_as_body(root: Path, book: str, spec: str) -> int:
+    """Rule, for the named pages, that each line the `labels` gate lists there
+    is body text and not a heading.
+
+    Each ruling is one authored `body` override, so it reaches every stage
+    through the calibration and can be read, audited, or taken out one by one.
+    Nothing is learned again. Only named pages are ruled on: whether a page
+    holds a list of fields or a heading that has a colon is read off the page
+    by a person, and a ruling for every page at once would be a global rule
+    under another name."""
+    from . import gates
+    from .models import BlockOverride
+
+    pages = set(_parse_pages(spec) or ())
+    cal = _calibration(root, book)
+    found = gates.field_lines(cal)
+    listed = sorted({cal.by_id[i].page for i in found})
+    chosen = [i for i in found if cal.by_id[i].page in pages]
+    if not chosen:
+        _say(f"REFUSED: the labels gate lists no line on the named page(s); it lists {len(found)} line(s) on {len(listed)} page(s); nothing was written")
+        return EXIT_REFUSED
+    rulings = tuple(
+        BlockOverride(
+            block_id=i,
+            action="body",
+            reason=f"labels gate, page {cal.by_id[i].page}: {found[i]}, read as a heading by shape",
+        )
+        for i in chosen
+    )
+    store.save_profile(root, cal.profile.model_copy(update={"overrides": cal.profile.overrides + rulings}))
+    by_page: dict[int, int] = {}
+    for i in chosen:
+        by_page[cal.by_id[i].page] = by_page.get(cal.by_id[i].page, 0) + 1
+    _say(f"{len(rulings)} line(s) on {len(by_page)} page(s) ruled to be body text: " + ", ".join(f"p{p} x{n}" for p, n in sorted(by_page.items())))
+    left = len(found) - len(chosen)
+    _say(f"the labels gate still lists {left} line(s) on {len(set(listed) - set(by_page))} other page(s)")
+    _say("each ruled line is now a block the index must claim, and no longer ends a passage; the stored requests and answers were made while it was read as a heading, and `build` reads them as they are")
+    return EXIT_OK
+
+
+def _names_open(root: Path, book: str, spec: str) -> int:
+    """Rule, for the named pages, that each table the `names` gate lists there
+    opens with the name of the thing whose fields it holds.
+
+    Each ruling is one authored `name_table` override. The table stays a
+    table for every stage, so no block moves between entries and no stored
+    request or answer is touched; a heading container opens at it, called by
+    its first cell, and a table no entry claims, itself or one under it on its
+    page, takes that cell for its name. Only named pages are ruled on: whether the first cell is a
+    name or the start of a line of fields is read off the page by a person."""
+    from . import gates
+    from .models import BlockOverride
+
+    pages = set(_parse_pages(spec) or ())
+    cal = _calibration(root, book)
+    found = gates.name_tables(cal)
+    listed = sorted({cal.by_id[i].page for i in found})
+    chosen = [i for i in found if cal.by_id[i].page in pages]
+    if not chosen:
+        _say(f"REFUSED: the names gate lists no table on the named page(s); it lists {len(found)} table(s) on {len(listed)} page(s); nothing was written")
+        return EXIT_REFUSED
+    rulings = tuple(
+        BlockOverride(block_id=i, action="name_table", reason=f"names gate, page {cal.by_id[i].page}: {found[i]}, opens with a name")
+        for i in chosen
+    )
+    store.save_profile(root, cal.profile.model_copy(update={"overrides": cal.profile.overrides + rulings}))
+    by_page: dict[int, int] = {}
+    for i in chosen:
+        by_page[cal.by_id[i].page] = by_page.get(cal.by_id[i].page, 0) + 1
+    _say(f"{len(rulings)} table(s) on {len(by_page)} page(s) ruled to open with a name: " + ", ".join(f"p{p} x{n}" for p, n in sorted(by_page.items())))
+    left = len(found) - len(chosen)
+    _say(f"the names gate still lists {left} table(s) on {len(set(listed) - set(by_page))} other page(s)")
+    _say("each ruled table stays a table for the index and opens a heading container; `build` writes the containers again, moves no block between entries, and calls a table no entry claims by the ruled table's first cell")
+    return EXIT_OK
+
+
+def _names_cut(root: Path, book: str, spec: str) -> int:
+    """Rule, for tables named one by one, that each opens with a name which
+    is the first N words of its first cell; N may be all of them.
+
+    This is for a table the `names` gate cannot list: the extraction drew the
+    name into one cell with a level or a field, so the cell holds a digit or a
+    colon, or it drew the table in more rows than the gate reads. The spec is `tables/178=2,tables/12=3`: a table's id, with or
+    without its leading `#/`, and the number of words. Each ruling is one
+    authored `name_table` override; how many words are the name is read off
+    the page by a person."""
+    from . import tables
+    from .models import BlockOverride
+
+    cal = _calibration(root, book)
+    rulings = []
+    for part in spec.split(","):
+        ref, sep, count = part.strip().partition("=")
+        block_id = ref if ref.startswith("#/") else f"#/{ref}"
+        block = cal.by_id.get(block_id)
+        if not sep or not count.isdigit() or int(count) < 1:
+            _say(f"REFUSED: {part.strip()!r} is not <table id>=<number of words>; nothing was written")
+            return EXIT_REFUSED
+        if block is None or block.label != "table":
+            _say(f"REFUSED: {block_id} is not a table of this book; nothing was written")
+            return EXIT_REFUSED
+        if any(o.block_id == block_id for o in cal.profile.overrides):
+            _say(f"REFUSED: {block_id} already has an authored ruling; nothing was written")
+            return EXIT_REFUSED
+        have = len(tables.opening_cell(block).split())
+        if int(count) > have:
+            _say(f"REFUSED: the first cell of {block_id} has {have} word(s), fewer than {count}; nothing was written")
+            return EXIT_REFUSED
+        rulings.append(
+            BlockOverride(
+                block_id=block_id,
+                action="name_table",
+                name_words=int(count),
+                reason=f"page {block.page}: read on the page, the first cell holds a name of {count} word(s) and then a level or a field",
+            )
+        )
+    store.save_profile(root, cal.profile.model_copy(update={"overrides": cal.profile.overrides + tuple(rulings)}))
+    _say(f"{len(rulings)} table(s) ruled to open with a name cut from the first cell: " + ", ".join(f"{r.block_id} p{cal.by_id[r.block_id].page} x{r.name_words}" for r in rulings))
+    _say("each stays a table for the index and opens a heading container called by those words")
+    return EXIT_OK
+
+
+def cmd_profile(args: argparse.Namespace, root: Path) -> int:
+    from . import profile
+
+    if args.fields_as_body:
+        if args.relearn or args.folio_offset is not None:
+            _say("REFUSED: --fields-as-body writes rulings into the stored profile and is run by itself; nothing was written")
+            return EXIT_REFUSED
+        return _fields_as_body(root, args.book, args.fields_as_body)
+    if args.names_open:
+        if args.relearn or args.folio_offset is not None:
+            _say("REFUSED: --names-open writes rulings into the stored profile and is run by itself; nothing was written")
+            return EXIT_REFUSED
+        return _names_open(root, args.book, args.names_open)
+    if args.names_cut:
+        if args.relearn or args.folio_offset is not None:
+            _say("REFUSED: --names-cut writes rulings into the stored profile and is run by itself; nothing was written")
+            return EXIT_REFUSED
+        return _names_cut(root, args.book, args.names_cut)
+
+    blocks = store.load_blocks(root, args.book)
+    existing_path = paths.profile_path(root, args.book)
+    if existing_path.exists() and args.folio_offset is not None and not args.relearn:
+        old = store.load_profile(root, args.book)
+        store.save_profile(root, old.model_copy(update={"folio_offset": args.folio_offset}))
+        _say(f"profile for {args.book}: folio offset {old.folio_offset} -> {args.folio_offset}; nothing was learned again")
+        return EXIT_OK
+    learned = profile.learn_profile(blocks)
+    if existing_path.exists():
+        if not args.relearn:
+            _say(f"{args.book} already has a profile; pass --relearn to learn it again (authored fields are kept)")
+            return EXIT_REFUSED
+        # What was authored survives a relearn. An offset of 0 is the default and says nothing.
+        old = store.load_profile(root, args.book)
+        keep = {name: getattr(old, name) for name in profile.AUTHORED}
+        if old.folio_offset:
+            keep["folio_offset"] = old.folio_offset
+        rulings = {name: getattr(old, name) for name in profile.AUTHORED_BY_BLOCK}
+        if old.extraction in ("", learned.extraction):
+            keep |= rulings
+        elif any(rulings.values()):
+            # Their block ids name other blocks now; carrying them would
+            # apply each ruling to whatever took the id.
+            _say(f"{sum(map(len, rulings.values()))} ruling(s) on blocks were written for another extraction and were not carried over")
+        learned = learned.model_copy(update=keep)
+    if args.folio_offset is not None:
+        learned = learned.model_copy(update={"folio_offset": args.folio_offset})
+    store.save_profile(root, learned)
+    _say(f"profile for {args.book}: body line {learned.body_line_height:.2f}pt, heading floor {learned.heading_floor:.2f}pt, "
+         f"pitch break {learned.pitch_break:.2f}pt, {len(learned.furniture_ids)} learned furniture blocks, "
+         f"folio offset {learned.folio_offset}")
+    _say(json.dumps(profile.learn_report(blocks), indent=1, sort_keys=True, default=str))
+    return EXIT_OK
+
+
+def cmd_requests(args: argparse.Namespace, root: Path) -> int:
+    from . import prompt, tagger
+
+    cal = _calibration(root, args.book)
+    pages: set[int] = set(_parse_pages(args.pages) or ())
+    if args.canon:
+        pages.update(canon_mod.pdf_pages(canon_mod.load(Path(args.canon)), cal))
+    if args.draw:
+        pages.update(canon_mod.random_draw(cal, args.draw, args.seed, exclude=tuple(sorted(pages))))
+    if not pages and not args.all:
+        _say("name the pages to tag: --pages, --canon, --draw, or --all for the whole book")
+        return EXIT_REFUSED
+    requests = prompt.build_requests(
+        cal, pages=tuple(sorted(pages)) if pages else None, cues=args.cues, window=args.window
+    )
+    if _held_back(cal, requests):
+        return EXIT_REFUSED
+    path = _requests_path(root, args.book, prompt.PROMPT_VERSION)
+    store.write_jsonl(path, requests)
+    _say(f"{len(requests)} request(s) for {args.book} at prompt {prompt.PROMPT_VERSION}")
+    _say(json.dumps(tagger.estimate(requests), indent=1, sort_keys=True))
+    return EXIT_OK
+
+
+def cmd_tag(args: argparse.Namespace, root: Path) -> int:
+    from . import prompt, tagger
+
+    version = prompt.PROMPT_VERSION
+    requests = store.read_jsonl(_requests_path(root, args.book, version), PageRequest)
+    batch_file = _batch_path(root, args.book, version)
+    worker = tagger.AnthropicBatchTagger(args.model, effort=args.effort)
+
+    if args.collect:
+        if not batch_file.exists():
+            _say("no submitted batch to collect")
+            return EXIT_REFUSED
+        why = _answers_other_requests(root, args.book, version, requests, collected=False)
+        if why:
+            _say(f"REFUSED: {why}; nothing was stored. Submit these requests with tag --force.")
+            return EXIT_REFUSED
+        batch_id = store.read_json(batch_file)["batch_id"]
+        status = worker.status(batch_id)
+        _say(f"batch {batch_id}: {status}")
+        if not status.ended:
+            return EXIT_REFUSED
+        # Passing the requests gives request order and an error row for any
+        # page the batch never answered.
+        raws = worker.collect(batch_id, requests)
+        store.write_jsonl(_raw_path(root, args.book, version), raws)
+        batch = store.read_json(batch_file)
+        used = getattr(worker, "last_usage", None)
+        if batch.get("requests_sha"):
+            batch = {**batch, "collected_sha": batch["requests_sha"]}
+        if used:
+            batch = {**batch, "usage": used}  # what the batch spent is kept with the batch, not only said
+            _say("tokens    " + ", ".join(f"{n} {name}" for name, n in sorted(used.items())))
+        store.write_json(batch_file, batch)
+        _say(f"stored {len(raws)} response(s), {sum(1 for r in raws if r.error)} with errors")
+        return EXIT_OK
+
+    _say(json.dumps(tagger.estimate(requests), indent=1, sort_keys=True))
+    if not args.yes_spend:
+        _say(f"this would send {len(requests)} page(s) of book text to {args.model}; pass --yes-spend to submit")
+        return EXIT_REFUSED
+    if batch_file.exists() and not args.force:
+        _say("a batch is already submitted for this prompt version; collect it, or pass --force to submit again")
+        return EXIT_REFUSED
+    if _held_back(_calibration(root, args.book), requests):
+        return EXIT_REFUSED
+    batch_id = worker.submit(requests)
+    store.write_json(
+        batch_file,
+        {
+            "batch_id": batch_id,
+            "model": args.model,
+            "effort": args.effort,
+            "requests": len(requests),
+            "requests_sha": store.jsonl_digest(requests),
+        },
+    )
+    _say(f"submitted batch {batch_id}; run tag --collect when it has ended")
+    return EXIT_OK
+
+
+def _local_run_refusal(home: Path, extraction: str) -> str | None:
+    """Why a local run's stored responses cannot be built from, or None."""
+    batch_file, requests_file, raw_file = home / "batch.json", home / "requests.jsonl", home / "raw.jsonl"
+    if not (batch_file.exists() and requests_file.exists() and raw_file.exists()):
+        return f"no complete local run in {home.name}"
+    batch = store.read_json(batch_file)
+    if batch.get("extraction") != extraction:
+        return "the local run was made from another extraction"
+    if batch.get("collected_sha") != store.jsonl_digest(store.read_jsonl(requests_file, PageRequest)):
+        return "the local run did not finish on the requests it holds; run tag-local again"
+    return None
+
+
+def cmd_tag_local(args: argparse.Namespace, root: Path) -> int:
+    """The tag requests sent to OpenAI-compatible servers you run. Results are
+    stored as they arrive; a rerun asks only for pages with no response."""
+    import os
+
+    from . import prompt, tagger, verify
+
+    version = prompt.PROMPT_VERSION
+    stored = store.read_jsonl(_requests_path(root, args.book, version), PageRequest)
+    cal = _calibration(root, args.book)
+    pages: set[int] = set(_parse_pages(args.pages) or ())
+    if args.canon:
+        pages.update(canon_mod.pdf_pages(canon_mod.load(Path(args.canon)), cal))
+    if args.draw:
+        drawn = canon_mod.random_draw(cal, args.draw, args.seed, exclude=tuple(sorted(pages)))
+        pages.update(drawn)
+    if pages:
+        requests = tuple(r for r in stored if r.page in pages)
+        missing = sorted(pages - {r.page for r in requests})
+        if missing:
+            _say(f"{len(missing)} named page(s) have no stored request and are not asked, first p{missing[0]}")
+    else:
+        requests = stored
+    if not requests:
+        _say("REFUSED: no stored request for these pages; run requests first")
+        return EXIT_REFUSED
+    worker = tagger.OpenAICompatTagger(
+        args.model,
+        args.endpoint,
+        max_tokens=args.max_tokens,
+        workers_per_endpoint=args.workers,
+        timeout=args.timeout,
+        api_key=os.environ.get(args.api_key_env) if args.api_key_env else None,
+    )
+    home = paths.local_tags_dir(root, args.book, version, args.run or args.model)
+    requests_file, batch_file, raw_file = home / "requests.jsonl", home / "batch.json", home / "raw.jsonl"
+    sha = store.jsonl_digest(requests)
+    batch = store.read_json(batch_file) if batch_file.exists() else None
+    if batch is not None and batch.get("model", args.model) != args.model:
+        _say(f"REFUSED: run {home.name} holds answers from {batch.get('model')}; one run is one model. Name another --run")
+        return EXIT_REFUSED
+    if batch is not None and (batch.get("requests_sha") != sha or batch.get("extraction") != cal.book.extraction_id):
+        if not args.force:
+            _say("REFUSED: this run holds answers to other requests; pass --force to start it again, or name another --run")
+            return EXIT_REFUSED
+        batch = None
+    held = store.read_jsonl(raw_file, RawTagResult) if batch is not None and raw_file.exists() else ()
+    answered = {r.request_id for r in held if r.error is None}
+    todo = [r for r in requests if r.request_id not in answered]
+
+    size = tagger.estimate(todo)
+    _say(json.dumps(size, indent=1, sort_keys=True))
+    _say(f"{len(answered)} of {len(requests)} page(s) already answered in run {home.name}; {len(todo)} to ask")
+    if args.context and todo:
+        # Three characters a token is a generous guess for English; the real
+        # count is the server's. The largest page decides, not the mean.
+        need = (size["largest_user_chars"] + size["fixed_chars_per_request"] + len(tagger._json_instruction(worker.spec))) // 3 + args.max_tokens
+        if need > args.context:
+            _say(
+                f"REFUSED: the largest page may need about {need} tokens of context with the output cap, "
+                f"more than --context {args.context}; raise the servers' context per slot, or lower --max-tokens"
+            )
+            return EXIT_REFUSED
+    if not todo:
+        _say(_local_summary(verify, requests, held, root, args.book, version))
+        return EXIT_OK
+    if not args.yes_send:
+        _say(
+            f"this would send {len(todo)} page(s) of book text to {len(worker.endpoints)} endpoint(s) "
+            f"serving {args.model}; pass --yes-send to start"
+        )
+        return EXIT_REFUSED
+    if _held_back(cal, todo):
+        return EXIT_REFUSED
+
+    probe = worker.probe()
+    for endpoint, why in probe.items():
+        _say(f"endpoint  {endpoint}: " + ("ready" if why is None else f"NOT USED, {why}"))
+    ready = tuple(e for e, why in probe.items() if why is None)
+    if not ready:
+        _say("REFUSED: no endpoint serves this model; nothing was sent")
+        return EXIT_REFUSED
+    worker.endpoints = ready
+
+    if batch is None:
+        store.write_jsonl(requests_file, requests)
+        raw_file.unlink(missing_ok=True)
+        held = ()
+    batch = {
+        **(batch or {}),
+        "transport": "openai chat completions, response_format json_schema",
+        "model": args.model,
+        "endpoints": list(ready),
+        "max_tokens": args.max_tokens,
+        "requests": len(requests),
+        "requests_sha": sha,
+        "extraction": cal.book.extraction_id,
+        "prompt_version": worker.version,
+    }
+    batch.pop("collected_sha", None)
+    store.write_json(batch_file, batch)
+
+    with open(raw_file, "a", encoding="utf-8", newline="\n") as out:
+
+        def append(raw: RawTagResult) -> None:
+            out.write(store.dumps(raw.model_dump(mode="json")) + "\n")
+            out.flush()
+
+        raws = worker.tag(todo, on_result=append)
+
+    usage = dict(batch.get("usage") or {})
+    for name, n in worker.last_usage.items():
+        usage[name] = usage.get(name, 0) + n
+    store.write_json(batch_file, {**batch, "usage": usage, "collected_sha": sha})
+    for endpoint, n in sorted(worker.answered_by.items()):
+        _say(f"answered  {n} page(s) by {endpoint}")
+    for endpoint, why in sorted(worker.down.items()):
+        _say(f"down      {endpoint}: {why}")
+    if usage:
+        _say("tokens    " + ", ".join(f"{n} {name}" for name, n in sorted(usage.items())))
+    _say(f"stored {len(raws)} response(s), {sum(1 for r in raws if r.error)} with errors; a rerun asks for those again")
+    _say(_local_summary(verify, requests, (*held, *raws), root, args.book, version))
+    return EXIT_OK
+
+
+def _local_summary(verify, requests, raws, root: Path, book: str, version: str) -> str:
+    """Counts only: the local run verified, beside the collected batch's
+    answers to the same pages when the batch answers the stored requests and
+    these are among them."""
+    from collections import Counter
+
+    def line(name: str, rows) -> str:
+        _, report = verify.verify_all(requests, rows)
+        why = Counter(d.reason for d in report.drops)
+        last = {r.request_id: r for r in rows}
+        errors = Counter((r.error or "").split(":")[0] for r in last.values() if r.error)
+        text = (
+            f"{name:<9} pages {report.pages_total}, failed {report.pages_failed}; "
+            f"claims kept {report.claims_kept} of {report.claims_total}; dropped "
+            + (", ".join(f"{n} {k}" for k, n in sorted(why.items())) or "none")
+        )
+        if errors:
+            text += "; errors " + ", ".join(f"{n} {k}" for k, n in sorted(errors.items()))
+        return text
+
+    lines = [line("local", raws)]
+    batch_raw, requests_file = _raw_path(root, book, version), _requests_path(root, book, version)
+    stored = store.read_jsonl(requests_file, PageRequest) if requests_file.exists() else ()
+    by_id = {r.request_id: r for r in stored}
+    same = all(by_id.get(r.request_id) == r for r in requests)
+    if batch_raw.exists() and same and _answers_other_requests(root, book, version, stored, collected=True) is None:
+        lines.append(line("batch", store.read_jsonl(batch_raw, RawTagResult)))
+    else:
+        lines.append("batch     no collected batch answers these requests; nothing to compare")
+    return "\n".join(lines)
+
+
+def cmd_train_export(args: argparse.Namespace, root: Path) -> int:
+    """Fine-tuning examples from the stored responses that verified whole."""
+    import re
+
+    from . import prompt, trainset
+
+    version = prompt.PROMPT_VERSION
+    cal = _calibration(root, args.book)
+    if args.local_run:
+        home = paths.local_tags_dir(root, args.book, version, args.local_run)
+        why = _local_run_refusal(home, cal.book.extraction_id)
+        source = f"local-{args.local_run}"
+        if why is None:
+            requests = store.read_jsonl(home / "requests.jsonl", PageRequest)
+            raws = store.read_jsonl(home / "raw.jsonl", RawTagResult)
+    else:
+        source = "batch"
+        requests = store.read_jsonl(_requests_path(root, args.book, version), PageRequest)
+        why = _answers_other_requests(root, args.book, version, requests, collected=True)
+        if why is None and not _raw_path(root, args.book, version).exists():
+            why = "no stored batch responses"
+        if why is None:
+            raws = store.read_jsonl(_raw_path(root, args.book, version), RawTagResult)
+    if why:
+        _say(f"REFUSED: {why}; nothing was written")
+        return EXIT_REFUSED
+    exclude = set(_parse_pages(args.exclude_pages) or ())
+    if args.exclude_canon:
+        exclude.update(canon_mod.pdf_pages(canon_mod.load(Path(args.exclude_canon)), cal))
+    built = trainset.build(requests, raws, exclude=exclude)
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", source)
+    home = paths.train_dir(root, args.book, version)
+    home.mkdir(parents=True, exist_ok=True)
+    out = home / f"{name}.jsonl"
+    with open(out, "w", encoding="utf-8", newline="\n") as fh:
+        for example in built.examples:
+            fh.write(json.dumps(example, ensure_ascii=False) + "\n")
+    store.write_json(
+        home / f"{name}.manifest.json",
+        {
+            "book": args.book,
+            "source": source,
+            "extraction": cal.book.extraction_id,
+            "prompt_version": version,
+            "requests_sha": store.jsonl_digest(requests),
+            "examples": len(built.examples),
+            "empty": built.empty,
+            "left_out": built.left_out,
+            "held_out_pages": sorted(exclude),
+        },
+    )
+    _say(built.summary())
+    _say(f"written: {out}")
+    return EXIT_OK
+
+
+def cmd_parts(args: argparse.Namespace, root: Path) -> int:
+    from . import modelparts
+
+    return _locate(args, root, modelparts, paths.parts_dir, "parts", "rule-parts", "rule parts")
+
+
+def cmd_ties(args: argparse.Namespace, root: Path) -> int:
+    from . import modelties
+
+    return _locate(args, root, modelties, paths.ties_dir, "ties", "tie", "ties")
+
+
+def cmd_audience(args: argparse.Namespace, root: Path) -> int:
+    from . import audience
+
+    chosen = _audience_list(args.list)
+    if chosen is None:
+        return EXIT_REFUSED
+    return _locate(args, root, audience.bound(chosen), paths.audience_dir, "audience", "audience", "audiences", unit="run(s) of sections")
+
+
+def _audience_list(name: str):
+    """The named list of audiences, or None with the refusal said."""
+    from . import audience
+
+    if name not in audience.LISTS:
+        _say(f"REFUSED: no list of audiences named {name!r}; there are: {', '.join(audience.LISTS)}")
+        return None
+    return audience.LISTS[name]
+
+
+def cmd_audience_compare(args: argparse.Namespace, root: Path) -> int:
+    """Two collected audience runs of one book side by side, each made with its own list of audiences. Reads what is stored; sends nothing."""
+    from . import audience
+
+    runs, lists = [], []
+    for name, listed in ((args.run, args.list), (args.against, args.against_list or args.list)):
+        chosen = _audience_list(listed)
+        if chosen is None:
+            return EXIT_REFUSED
+        at = audience.version(chosen)
+        home = paths.audience_dir(root, args.book, at, name)
+        if not (home / "raw.jsonl").exists():
+            _say(f"REFUSED: no collected audience run named {name!r} at prompt {at} (list {chosen.name})")
+            return EXIT_REFUSED
+        batch = store.read_json(home / "batch.json")
+        requests = store.read_jsonl(home / "requests.jsonl", PageRequest)
+        if batch.get("collected_sha") != store.jsonl_digest(requests):
+            _say(f"REFUSED: the requests of run {name!r} are not the ones its responses were collected for")
+            return EXIT_REFUSED
+        lists.append(chosen)
+        runs.append(
+            (batch.get("extraction"), requests, audience.verify_all(requests, store.read_jsonl(home / "raw.jsonl", RawTagResult), chosen))
+        )
+    if runs[0][0] != runs[1][0]:
+        _say("REFUSED: the two runs were made from different extractions of the book; their block ids do not compare")
+        return EXIT_REFUSED
+    named = tuple(dict.fromkeys(word for chosen in lists for word in chosen.takes_names))
+    if lists[0] is not lists[1]:
+        _say(f"lists     {args.run}: {lists[0].name}; {args.against}: {lists[1].name}")
+    _say(audience.render_agreement(audience.agree(runs[0][1:], runs[1][1:], named), args.run, args.against))
+    for name, (_, requests, verified) in zip((args.run, args.against), runs):
+        _say(audience.render_packing(audience.packing(requests, verified), name))
+    _say(audience.PACKING_NOT_CHECKED)
+    return EXIT_OK
+
+
+def _locate(args: argparse.Namespace, root: Path, kind, home_dir, command: str, noun: str, what: str, unit: str = "page(s)") -> int:
+    """A blind locating request (`modelparts`, `modelties`, `audience`):
+    sized, held back, submitted, or collected. `kind` is the module that
+    owns the request; each kind keeps its runs in its own directory. A kind
+    that has its own way of leaving blocks out (`leave_out`) or of saying
+    what its requests hold (`render_local`) is asked for it."""
+    from . import modelparts, tagger
+
+    if args.max_tokens is None:
+        args.max_tokens = kind.DEFAULT_MAX_TOKENS
+    spec = kind.spec()
+    home = home_dir(root, args.book, spec.version, args.run or args.model)
+    requests_file, batch_file, raw_file = home / "requests.jsonl", home / "batch.json", home / "raw.jsonl"
+    worker = tagger.AnthropicBatchTagger(args.model, effort=args.effort, spec=spec, max_tokens=args.max_tokens)
+
+    if args.collect:
+        if not batch_file.exists():
+            _say(f"no submitted {noun} batch to collect for this model")
+            return EXIT_REFUSED
+        batch = store.read_json(batch_file)
+        requests = store.read_jsonl(requests_file, PageRequest)
+        if batch.get("requests_sha") != store.jsonl_digest(requests):
+            _say("REFUSED: the requests file changed after the batch was submitted; nothing was stored")
+            return EXIT_REFUSED
+        status = worker.status(batch["batch_id"])
+        _say(f"batch {batch['batch_id']}: {status}")
+        if not status.ended:
+            return EXIT_REFUSED
+        raws = worker.collect(batch["batch_id"], requests)
+        store.write_jsonl(raw_file, raws)
+        store.write_json(batch_file, {**batch, "collected_sha": batch["requests_sha"]})
+        used = getattr(worker, "last_usage", None)
+        store.write_json(batch_file, {**batch, "collected_sha": batch["requests_sha"], **({"usage": used} if used else {})})
+        if used:
+            _say("tokens    " + ", ".join(f"{n} {name}" for name, n in sorted(used.items())))
+        verified = kind.verify_all(requests, raws)
+        _say(kind.render_summary(verified))
+        if hasattr(kind, "packing"):
+            _say(kind.render_packing(kind.packing(requests, verified)))
+            _say(kind.PACKING_NOT_CHECKED)
+        return EXIT_OK
+
+    cal = _calibration(root, args.book)
+    pages = _parse_pages(args.pages)
+    only = [b.strip() for b in args.blocks.split(",") if b.strip()] if args.blocks else None
+    if args.blocks_file:
+        only = [*(only or ()), *(line.strip() for line in Path(args.blocks_file).read_text(encoding="utf-8").splitlines() if line.strip())]
+    if not pages and not only and not args.all:
+        _say(f"name what to read for {what}: --pages, --blocks, or --all for the whole book")
+        return EXIT_REFUSED
+    requests = kind.build_requests(cal, pages, only)
+    left_unread: dict[str, int] = {}
+    outline_run = None
+    if args.read_all:
+        _say("unread    --read-all: every block is read, whatever the outline says")
+    else:
+        from . import outline
+
+        why, note = _outline_unread(root, args.book, cal, args.outline_run)
+        if why is None:
+            _say(f"unread    {note}")
+            if args.outline_run or "--outline-run" in note:
+                return EXIT_REFUSED
+            if args.all:
+                # The ruling on what a book leaves unread must not lapse because its outline is missing or out of date.
+                _say(
+                    "REFUSED: a whole-book pass goes by the book's outline and none can be used; "
+                    "run outline for this book and collect it, or pass --read-all to read every block"
+                )
+                return EXIT_REFUSED
+        else:
+            outline_run = note
+            by_reason: dict[str, list] = {}
+            for block in (b for r in requests for b in r.blocks if b.id in why):
+                by_reason.setdefault(why[block.id], []).append(block)
+            left_unread = {reason: len(blocks) for reason, blocks in sorted(by_reason.items())}
+            said = "; ".join(
+                f"{reason} {len(blocks)} block(s) on pages {outline.page_ranges(b.page for b in blocks)}"
+                for reason, blocks in sorted(by_reason.items())
+            )
+            _say(f"unread    by outline run {note}: {said or 'no block of these requests'}")
+            requests = getattr(kind, "leave_out", modelparts.leave_out)(requests, why)
+    _say(f"{len(requests)} {noun} request(s) for {args.book} at prompt {spec.version}")
+    if hasattr(kind, "render_local"):
+        _say(kind.render_local(cal, requests))
+    _say(json.dumps(tagger.estimate(requests, spec), indent=1, sort_keys=True))
+    if not requests or _held_back(cal, requests):
+        return EXIT_REFUSED
+    if not args.yes_spend:
+        _say(f"this would send {len(requests)} {unit} of book text to {args.model}; pass --yes-spend to submit")
+        return EXIT_REFUSED
+    if batch_file.exists() and not args.force:
+        _say(f"a {noun} batch is already submitted for this model and prompt version; collect it, or pass --force")
+        return EXIT_REFUSED
+    store.write_jsonl(requests_file, requests)
+    batch_id = worker.submit(requests)
+    store.write_json(
+        batch_file,
+        {
+            "batch_id": batch_id,
+            "model": args.model,
+            "effort": args.effort,
+            "max_tokens": args.max_tokens,
+            "requests": len(requests),
+            "requests_sha": store.jsonl_digest(requests),
+            "extraction": cal.book.extraction_id,
+            "outline": outline_run,
+            "left_unread": left_unread,
+        },
+    )
+    _say(f"submitted batch {batch_id}; run {command} --collect with the same model and run name when it has ended")
+    return EXIT_OK
+
+
+def cmd_outline(args: argparse.Namespace, root: Path) -> int:
+    from . import outline, tagger
+
+    spec = outline.spec()
+    cal = _calibration(root, args.book)
+    home = paths.outline_dir(root, args.book, spec.version, args.run or args.model or "unsent")
+    requests_file, batch_file, raw_file = home / "requests.jsonl", home / "batch.json", home / "raw.jsonl"
+
+    if args.collect:
+        if not args.model or not batch_file.exists():
+            _say("no submitted outline batch to collect for this model")
+            return EXIT_REFUSED
+        batch = store.read_json(batch_file)
+        requests = store.read_jsonl(requests_file, PageRequest)
+        if batch.get("requests_sha") != store.jsonl_digest(requests):
+            _say("REFUSED: the request file changed after the batch was submitted; nothing was stored")
+            return EXIT_REFUSED
+        if batch.get("extraction") != cal.book.extraction_id:
+            _say("REFUSED: the outline batch was made from another extraction of this book; nothing was stored")
+            return EXIT_REFUSED
+        worker = tagger.AnthropicBatchTagger(args.model, effort=args.effort, spec=spec, max_tokens=batch.get("max_tokens", args.max_tokens))
+        status = worker.status(batch["batch_id"])
+        _say(f"batch {batch['batch_id']}: {status}")
+        if not status.ended:
+            return EXIT_REFUSED
+        raws = worker.collect(batch["batch_id"], requests)
+        store.write_jsonl(raw_file, raws)
+        used = getattr(worker, "last_usage", None)
+        store.write_json(batch_file, {**batch, "collected_sha": batch["requests_sha"], **({"usage": used} if used else {})})
+        raw = next((r for r in raws if r.request_id == requests[0].request_id), None)
+        if raw is None:
+            _say("outline   error: no stored response")
+            return EXIT_REFUSED
+        _say(outline.render_summary(cal, outline.verify(requests[0], raw)))
+        return EXIT_OK
+
+    saved = paths.docling_json_path(root, args.book)
+    labelled = outline.labelled_index_pages(store.read_json(saved) if saved.exists() else None)
+    contents = _parse_pages(args.contents_pages) or ()
+    skipped = _parse_pages(args.skip_pages) or ()
+    request = outline.build_request(cal, contents, skipped)
+    _say(f"1 outline request for {args.book} at prompt {spec.version}")
+    _say(outline.render_local(cal, request, labelled))
+    _say(json.dumps(tagger.estimate([request], spec), indent=1, sort_keys=True))
+    if not request.blocks:
+        _say("REFUSED: the flow holds no heading; there is no outline to send")
+        return EXIT_REFUSED
+    if _held_back(cal, [request]):
+        return EXIT_REFUSED
+    if not args.model or not args.yes_spend:
+        _say(
+            f"this would send {len(request.blocks)} heading(s) and {len(request.context_before)} block(s) of contents pages "
+            "to a model; name it with --model and pass --yes-spend to submit"
+        )
+        return EXIT_REFUSED
+    if batch_file.exists() and not args.force:
+        _say("an outline batch is already submitted for this model and prompt version; collect it, or pass --force")
+        return EXIT_REFUSED
+    worker = tagger.AnthropicBatchTagger(args.model, effort=args.effort, spec=spec, max_tokens=args.max_tokens)
+    store.write_jsonl(requests_file, [request])
+    batch_id = worker.submit([request])
+    store.write_json(
+        batch_file,
+        {
+            "batch_id": batch_id,
+            "model": args.model,
+            "effort": args.effort,
+            "max_tokens": args.max_tokens,
+            "requests": 1,
+            "requests_sha": store.jsonl_digest([request]),
+            "extraction": cal.book.extraction_id,
+            "contents_pages": list(contents),
+            "skipped_pages": list(skipped),
+        },
+    )
+    _say(f"submitted batch {batch_id}; run outline --collect with the same model and run name when it has ended")
+    return EXIT_OK
+
+
+def cmd_build(args: argparse.Namespace, root: Path) -> int:
+    from . import gates, pipeline, prompt
+
+    version = args.prompt_version or prompt.PROMPT_VERSION
+    cal = _calibration(root, args.book)
+    if args.local_run:
+        home = paths.local_tags_dir(root, args.book, version, args.local_run)
+        why = _local_run_refusal(home, cal.book.extraction_id)
+        if why is None:
+            requests = store.read_jsonl(home / "requests.jsonl", PageRequest)
+            raws = store.read_jsonl(home / "raw.jsonl", RawTagResult)
+            # Report only: the index and the ledger stay the batch's.
+            args.no_index, args.accept_ledger = True, False
+            _say(f"built from local run {home.name}: reported only, no index or ledger is written")
+    else:
+        requests = store.read_jsonl(_requests_path(root, args.book, version), PageRequest)
+        raws = store.read_jsonl(_raw_path(root, args.book, version), RawTagResult)
+        why = _answers_other_requests(root, args.book, version, requests, collected=True)
+    if why:
+        _say(f"REFUSED: {why}; nothing was written")
+        return EXIT_REFUSED
+    ledger = None if args.accept_ledger else store.load_ledger(root, args.book)
+    out_dir = None if args.no_index else paths.index_dir(root, args.book)
+
+    try:
+        result = pipeline.build(
+            cal, requests, raws, version, out_dir=out_dir, ledger=ledger, allow_shrink=args.allow_shrink
+        )
+    except pipeline.LedgerFailure as failure:
+        _say(f"REFUSED: {failure}; nothing was written")
+        for f in failure.check.new:
+            blocks = f"  blocks {', '.join(f.members)}" if f.members else ""
+            _say(f"  new  {f.gate:<10} {f.key}  p{f.page}  {f.snippet}{blocks}")
+        _say("fix the defect, add a waiver with a reason, or pass --accept-ledger to record these as known")
+        return EXIT_GATE
+
+    _say(pipeline.render_summary(result))
+    if args.findings:
+        for g in result.gates:
+            for f in g.findings[: args.findings]:
+                _say(f"  {g.gate:<10} {f.key}  p{f.page}  x{f.count}  {f.snippet}")
+    if result.manifest is not None:
+        _say(
+            f"index written: {result.manifest.entry_count} entries, {result.manifest.instance_count} instances, "
+            f"{result.manifest.container_count} heading containers"
+        )
+
+    if args.local_run:
+        return EXIT_OK
+    # A build of some pages cannot say a finding on the others is fixed.
+    partial = any(g.gate == "residue" and g.checked < g.total for g in result.gates)
+    old = store.load_ledger(root, args.book)
+    if args.accept_ledger or old is None:
+        from .models import Ledger
+
+        fresh = Ledger(book=args.book, waivers=old.waivers if old else ())
+        mine = old is not None and old.extraction in ("", cal.book.extraction_id)
+        base = old if mine else fresh
+        recorded = gates.ratchet(result.gates, base)
+        if partial and base.known:
+            recorded = _keeping(recorded, base)
+            _say("ledger recorded: these findings were added to the known set; not every page was tagged, so nothing was removed")
+        else:
+            _say("ledger recorded: these findings are now the known set")
+        store.save_ledger(root, _stamped(recorded, cal))
+    elif result.ledger_check is not None and result.ledger_check.fixed:
+        fixed = sum(len(v) for v in result.ledger_check.fixed.values())
+        if partial:
+            _say(f"{fixed} known finding(s) did not occur, but not every page was tagged: the ledger was left as it is")
+        else:
+            store.save_ledger(root, _stamped(gates.ratchet(result.gates, old), cal))
+            _say(f"ledger ratcheted down: {fixed} known finding(s) no longer occur")
+    return EXIT_OK
+
+
+def _keeping(recorded, base):
+    """`recorded` with every key `base` already knew kept: what a build of
+    some pages may add to a ledger without removing anything from it."""
+    gates_named = sorted(set(recorded.known) | set(base.known))
+    known = {g: tuple(sorted(set(recorded.known.get(g, ())) | set(base.known.get(g, ())))) for g in gates_named}
+    return recorded.model_copy(update={"known": known})
+
+
+def _stamped(ledger, cal):
+    """The ledger, naming the extraction its block-id keys belong to."""
+    return ledger.model_copy(update={"extraction": cal.book.extraction_id})
+
+
+def cmd_audit(args: argparse.Namespace, root: Path) -> int:
+    from . import audit, pipeline, prompt
+
+    version = args.prompt_version or prompt.PROMPT_VERSION
+    cal = _calibration(root, args.book)
+    if _raw_path(root, args.book, version).exists():
+        requests = store.read_jsonl(_requests_path(root, args.book, version), PageRequest)
+        raws = store.read_jsonl(_raw_path(root, args.book, version), RawTagResult)
+        why = _answers_other_requests(root, args.book, version, requests, collected=True)
+        if why:
+            _say(f"REFUSED: {why}; nothing was written")
+            return EXIT_REFUSED
+    else:
+        # A book that was never tagged still has blocks, kinds, gaps, and rule parts to look at.
+        requests, raws = [], []
+        _say(f"no tag responses are stored for {args.book} at prompt {version}: no page is drawn as tagged")
+    # No ledger and no index: the audit shows what the build does with every
+    # block, whether or not its findings are known.
+    result = pipeline.build(cal, requests, raws, version)
+    out = paths.audit_dir(root, args.book)
+    # Table cells are drawn from the saved Docling document, when this data
+    # directory still holds it.
+    saved = paths.docling_json_path(root, args.book)
+    runs, left_out = ([], []) if args.no_model_parts else _parts_runs(root, args.book, cal)
+    for note in left_out:
+        _say(note)
+    report = audit.write_audit(
+        cal,
+        result,
+        {r.page for r in requests},
+        out,
+        pdf_path=args.pdf,
+        pages=_parse_pages(args.pages),
+        scale=args.scale,
+        prompt_version=version,
+        docling=store.read_json(saved) if saved.exists() else None,
+        model_runs=runs,
+    )
+    _say(audit.render_report(report))
+    _say(f"audit written: {out / 'index.html'}")
+    return EXIT_OK
+
+
+def cmd_srd(args: argparse.Namespace, root: Path) -> int:
+    """Lay a book's text out fresh as a PDF under its data directory, and say
+    what was printed, what was left out and why, and what two checks of the
+    written file found. Everything is kept in this step: no model is asked,
+    and no rule is told from an example or from lore. With `--leave-unread`
+    the parts a collected outline names as names, licence, index, or contents,
+    and the pages the operator kept from that outline, are left out and
+    counted, and the file takes another name, so both can be looked at side
+    by side.
+
+    With `--mechanics` the examples a label names, the tables of templates,
+    and what the book's stored readings name are left out too, and the
+    written file is searched for them. With `--pages` only those pages of the
+    book are laid out. With `--redact` the book's stored redactions are
+    applied to the Markdown file, which takes another name: rows and columns
+    of tables left out, and rewordings, each with a footnote of its original
+    with REDACTED over each listed name."""
+    if not args.markdown:
+        try:
+            import pymupdf  # noqa: F401
+        except ImportError:
+            _say("REFUSED: laying out a PDF needs PyMuPDF, which is in the `integration` extra; nothing was written (--markdown needs none)")
+            return EXIT_REFUSED
+
+    if args.redact and not args.markdown:
+        _say("REFUSED: --redact prints each rewording with a footnote of its original, which only the Markdown file has; nothing was written")
+        return EXIT_REFUSED
+    cal = _calibration(root, args.book)
+    composed = _srd_composed(args, root, cal)
+    if isinstance(composed, int):
+        return composed
+    comp, mended, made, printed, name, kept = composed
+    folios = {page: cal.folio(page) for page in {n.page for n in comp.nodes}}
+    title = f"{args.book}: text laid out fresh, {kept}"
+    if args.markdown:
+        applied = None
+        if args.redact:
+            from . import srdredact
+
+            redactions, why = _srd_redactions(root, args.book, cal)
+            if redactions is None:
+                _say(f"REFUSED: {why}; nothing was written")
+                return EXIT_REFUSED
+            _say(f"redactions  {why}")
+            applied = srdredact.apply(comp, redactions)
+            comp, name, title = applied.comp, f"{name}-redacted", f"{title}, and the names of its setting"
+        return _srd_markdown(args, root, cal, comp, mended, made, printed, name, title, folios, applied)
+    return _srd_pdf(args, root, cal, comp, mended, made, printed, name, title, folios)
+
+
+def _srd_composed(args: argparse.Namespace, root: Path, cal: Calibration):
+    """What `srd` prints, composed and mended, by the options that choose
+    it: (composition, what mending did, the cut made or None, blocks printed,
+    the file's name, what was kept in words). An exit code when it is
+    refused; what was refused is said."""
+    from . import srd, srdcut
+
+    unread: dict[str, str] | None = None
+    name, kept = f"{args.book}-srd-all", "everything kept"
+    if args.leave_unread:
+        unread, note = _outline_unread(root, args.book, cal, args.outline_run)
+        if unread is None:
+            _say(f"REFUSED: --leave-unread goes by the book's outline; {note}; nothing was written")
+            return EXIT_REFUSED
+        _say(f"unread      by outline run {note}")
+        name, kept = f"{args.book}-srd-less-unread", "less what its outline leaves unread"
+    made = None
+    if args.mechanics:
+        readings, why = _srd_readings(root, args.book, cal)
+        if readings is None:
+            _say(f"REFUSED: {why}; nothing was written")
+            return EXIT_REFUSED
+        _say(f"readings    {why}")
+        made = srdcut.cut(cal, readings)
+        name = f"{args.book}-srd-mechanics" + ("-less-unread" if args.leave_unread else "")
+        kept = "less examples, tables of templates, and what its readings name" + (", and what its outline leaves unread" if args.leave_unread else "")
+    only = _parse_pages(args.pages)
+    if only:
+        unread = dict(unread or {})
+        for block in cal.flow:
+            if block.page not in only:
+                unread.setdefault(block.id, "not on the pages asked for")
+        name, kept = f"{name}-p{only[0]}-{only[-1]}", f"{kept}; pages {only[0]} to {only[-1]} only"
+    inks, why = _symbol_inks(root, args.book, cal)
+    if inks is None:
+        _say(f"REFUSED: {why}; nothing was written")
+        return EXIT_REFUSED
+    if cal.glyphs:
+        _say(f"inks        {why}")
+    comp = srd.compose(cal, unread, made.cut if made is not None else None, inks)
+    _say(srd.render_composition(comp))
+    printed = len(comp.nodes)
+    # The accounting above is of blocks; from here a paragraph the extraction broke in two is one node.
+    mended = srd.mend(cal, comp)
+    comp = mended.comp
+    _say(srd.render_mended(mended))
+    return comp, mended, made, printed, name, kept
+
+
+def _srd_pdf(args, root: Path, cal: Calibration, comp, mended, made, printed: int, name: str, title: str, folios: dict[int, int]) -> int:
+    """The composition laid out as a PDF, and the checks of the written file."""
+    import dataclasses
+
+    from . import gates, srd, srdcut, srdpdf
+
+    if args.columns > 1:
+        name = f"{name}-{args.columns}col"  # beside the file of one column, and not over it
+    out = paths.srd_dir(root, args.book) / f"{name}.pdf"
+    layout = srdpdf.lay_out(srd.units(comp, folios), out, title=title, foot=name, columns=args.columns)
+    placed = srd.placement(comp, layout)
+    texts = srdpdf.page_texts(out)
+    back = srd.read_back(comp, layout, texts, srdpdf.page_words(out))
+    repeating = gates.stamp_lines_in(cal, "\n".join(texts))
+    _say(srd.render_checks(comp, layout, placed, back, repeating))
+    checked = srdcut.check(comp, texts) if made is not None else None
+    bare = srdcut.bare_headings(cal, comp) if made is not None else None
+    lost = srdcut.untitled(cal, comp) if made is not None else None
+    if made is not None:
+        _say(srdcut.render(made, comp, checked, bare, lost))
+    store.write_json(
+        out.with_suffix(".report.json"),
+        {
+            "bare_headings": None if bare is None else list(bare),
+            "untitled_headings": None if lost is None else {"as_tall": list(lost[0]), "shorter": list(lost[1])},
+            "cut": {block_id: dict(reasons) for block_id, reasons in comp.cut.items()},
+            "read": comp.read,
+            "left_out_found_in_file": None if checked is None else list(checked.found),
+            "left_out_in_file_by_right": None if checked is None else list(checked.by_right),
+            "example_labels_in_file": None if checked is None else checked.labels,
+            "book": args.book,
+            "extraction": cal.book.extraction_id,
+            "flow": comp.flow,
+            "printed": printed,
+            **_mended_report(mended),
+            "left_out": dict(comp.left_out),
+            "grid_mismatch": list(comp.grid_mismatch),
+            "marks": comp.marks,
+            "symbols": comp.symbols,
+            "symbols_with_no_ink": comp.inkless,
+            "signs": comp.signs,
+            "leader_rows_left_out": comp.leaders,
+            "miscounted": list(comp.miscounted),
+            "tables_less_a_column": list(comp.columns),
+            "pages": layout.pages,
+            "columns": layout.columns,
+            "tables_across_the_frame": layout.across,
+            "column_left_empty_above_them": round(layout.blank, 1),
+            "failures": [list(f) for f in layout.failures],
+            "placement": dataclasses.asdict(placed),
+            "read_back": dataclasses.asdict(back),
+            "purchaser_lines_found": repeating,
+            "nodes": {n.id: n.block_id for n in comp.nodes},
+        },
+    )
+    _say(f"srd written: {out}")
+    clean = (
+        not layout.failures
+        and placed.placed_once == placed.nodes
+        and not placed.rows_wrong
+        and not placed.outside
+        and not placed.off_column
+        and not placed.overlaps
+        and not back.words_astray
+        and back.text_found == back.text_nodes
+        and back.cells_found == back.cells
+        and not repeating
+        and (checked is None or (not checked.found and not checked.labels))
+    )
+    return EXIT_OK if clean else EXIT_GATE
+
+
+def _mended_report(mended) -> dict:
+    return {
+        "joined": [list(pair) for pair in mended.joined],
+        "half_cut": [list(pair) for pair in mended.half_cut],
+        "unfinished": list(mended.unfinished),
+        "words_joined": mended.words_joined,
+        "words_left": mended.words_left,
+        "ordinals_joined": mended.ordinals_joined,
+        "ordinals_left": mended.ordinals_left,
+    }
+
+
+def _srd_markdown(
+    args, root: Path, cal: Calibration, comp, mended, made, printed: int, name: str, title: str, folios: dict[int, int], applied=None
+) -> int:
+    """The composition written as one Markdown file, and the file read back:
+    every node is the block at its place, and the searches for a purchaser's
+    line, for left-out text and for example labels run on what was read.
+    With redactions applied, the footnotes are read back too, and a listed
+    name still printed, in a node or in a footnote, fails the gate."""
+    from . import gates, srdcut, srdmd, srdredact
+
+    out = paths.srd_dir(root, args.book) / f"{name}.md"
+    srdmd.write(comp, out, folios, title=title, notes=applied.notes if applied is not None else ())
+    blocks = srdmd.read(out)
+    back = srdmd.read_back(comp, blocks)
+    text = srdmd.plain(blocks)
+    repeating = gates.stamp_lines_in(cal, text)
+    _say(srdmd.render(back))
+    notes_same = notes_named = None
+    if applied is not None:
+        written = srdmd.notes(out)
+        notes_same = sum(1 for number, words in applied.notes if written.get(number) == words) if len(written) == len(applied.notes) else 0
+        notes_named = srdredact.names_in(written.values(), _srd_redactions(root, args.book, cal)[0] or ())
+        _say(srdredact.render(applied, notes_same, notes_named))
+    _say("purchaser   " + ("no purchaser's line is known for this book" if repeating is None else f"{repeating} purchaser's line(s) found in the written file"))
+    checked = srdcut.check(comp, [text]) if made is not None else None
+    bare = srdcut.bare_headings(cal, comp) if made is not None else None
+    lost = srdcut.untitled(cal, comp) if made is not None else None
+    if made is not None:
+        _say(srdcut.render(made, comp, checked, bare, lost))
+    store.write_json(
+        out.with_suffix(".report.json"),
+        {
+            "bare_headings": None if bare is None else list(bare),
+            "untitled_headings": None if lost is None else {"as_tall": list(lost[0]), "shorter": list(lost[1])},
+            "cut": {block_id: dict(reasons) for block_id, reasons in comp.cut.items()},
+            "read": comp.read,
+            "left_out_found_in_file": None if checked is None else list(checked.found),
+            "left_out_in_file_by_right": None if checked is None else list(checked.by_right),
+            "example_labels_in_file": None if checked is None else checked.labels,
+            "book": args.book,
+            "extraction": cal.book.extraction_id,
+            "flow": comp.flow,
+            "printed": printed,
+            **_mended_report(mended),
+            "left_out": dict(comp.left_out),
+            "grid_mismatch": list(comp.grid_mismatch),
+            "marks": comp.marks,
+            "symbols": comp.symbols,
+            "symbols_with_no_ink": comp.inkless,
+            "signs": comp.signs,
+            "leader_rows_left_out": comp.leaders,
+            "miscounted": list(comp.miscounted),
+            "tables_less_a_column": list(comp.columns),
+            "read_back": {"nodes": back.nodes, "blocks": back.blocks, "same": back.same, "first_wrong": back.first_wrong},
+            "purchaser_lines_found": repeating,
+            "nodes": {n.id: n.block_id for n in comp.nodes},
+            "redaction": None
+            if applied is None
+            else {
+                "names_listed": applied.names,
+                "reworded": applied.reworded,
+                "rows_left_out": applied.rows,
+                "columns_left_out": applied.columns,
+                "tables_left_with_no_row": list(applied.tables_emptied),
+                "stale": list(applied.stale),
+                "words_put_in": applied.put_in,
+                "most_words_put_in": applied.most_put_in,
+                "lost_a_figure": list(applied.figures_gone),
+                "names_left": list(applied.names_left),
+                "footnotes": len(applied.notes),
+                "footnotes_read_back": notes_same,
+                "footnotes_with_a_name": notes_named,
+            },
+        },
+    )
+    _say(f"srd written: {out}")
+    clean = back.same == back.nodes == back.blocks and not repeating and (checked is None or (not checked.found and not checked.labels))
+    if applied is not None:
+        clean = clean and not applied.stale and not applied.names_left and notes_same == len(applied.notes) and not notes_named
+    return EXIT_OK if clean else EXIT_GATE
+
+
+def cmd_source(args: argparse.Namespace, root: Path) -> int:
+    """Write the book's source document (D100): its flow as one Markdown file,
+    a metadata line before each entry, and a manifest of every block that is
+    not printed. Read the file back against the source, the extraction, and
+    the book's purchaser's lines; a finding exits 3. No model is asked.
+
+    The parts a collected outline leaves unread are listed beside the file.
+    With no outline collected, nothing is left unread by kind, and the pages
+    the profile rules unread are still left out; the report says which.
+
+    Every stored classification is read again into the tag store (D103),
+    written beside the book, and carried on the metadata line of the entry
+    that holds its block; a run of another extraction is refused and
+    counted. The book's pages are drawn beside it with every block coloured
+    by what the document did with it (`_source_audit`). The file names the store's digest. A stored tag no item stands
+    for exits 3 too."""
+    from . import sourcedoc, tagstore
+
+    cal = _calibration(root, args.book)
+    unread, note = _outline_unread(root, args.book, cal, args.outline_run)
+    if unread is None:
+        if args.outline_run is not None or note.endswith("name one with --outline-run"):
+            _say(f"REFUSED: {note}; nothing was written")
+            return EXIT_REFUSED
+        unread, outline_run = {}, "none"
+        for block in cal.flow:
+            if block.page in cal.unread_pages:
+                unread[block.id] = cal.unread_pages[block.page]
+        _say(f"unread      {note}; {len(unread)} block(s) on pages the profile rules unread")
+    else:
+        outline_run = note
+        _say(f"unread      by outline run {note}: {len(unread)} block(s)")
+    inks, why = _symbol_inks(root, args.book, cal)
+    if inks is None:
+        _say(f"REFUSED: {why}; nothing was written")
+        return EXIT_REFUSED
+    found_tags, items, digest = _tag_store(root, cal, unread)
+    made_from = {
+        "profile": sourcedoc.profile_digest(cal),
+        "outline": outline_run,
+        "inks": str(sum(1 for row in inks.values() for ink in row if ink is not None)) if paths.srd_inks_path(root, args.book).exists() else "none",
+        "tags": digest,
+    }
+    # Rule parts and ties are kept in the store and not yet printed on the
+    # metadata line: a span names offsets in the extraction's text, and the
+    # line's form for them is not settled.
+    printed = [i for i in items if i.family not in tagstore.SPAN_FAMILIES]
+    if len(printed) < len(items):
+        _say(f"spans       {len(items) - len(printed)} rule-part and tie item(s) kept in the tag store, not printed on the metadata line")
+    source = sourcedoc.make(cal, unread, inks, made_from, printed)
+    out = paths.source_dir(root, args.book) / f"{args.book}.md"
+    shots, why = _pictures(args, root, cal, [e.ids for e in source.entries if e.kind == "picture"], out.parent)
+    if shots is None:
+        _say(f"REFUSED: {why}; nothing was written")
+        return EXIT_REFUSED
+    source = sourcedoc.with_pictures(source, {p.block_id: p.asset() for p in shots})
+    sourcedoc.write(source, out, title=f"{args.book}: source document")
+    found = sourcedoc.check(cal, source, out)
+    store.write_json(out.with_suffix(".manifest.json"), sourcedoc.manifest(source, found))
+    _say(sourcedoc.render(source, found))
+    _say(f"source written: {out}")
+    _source_audit(args, root, cal, source)
+    return EXIT_OK if found.clean and not tagstore.unplaced(found_tags, items) else EXIT_GATE
+
+
+def _source_pdf(args: argparse.Namespace, root: Path, book: str) -> tuple[Path | None, str]:
+    """(the book's PDF, ''), (None, why the folder gives none), or (None, '')
+    when neither `--pdf`, `--pdf-dir` nor TTRPG_EXTRACT_PDFS names a place."""
+    from . import pictures
+
+    if args.pdf:
+        return Path(args.pdf), ""
+    folder = args.pdf_dir or os.environ.get(paths.PDF_DIR_ENV)
+    if not folder:
+        return None, ""
+    return pictures.one_pdf(Path(folder), pictures.origin_name(paths.docling_json_path(root, book)))
+
+
+def _source_audit(args: argparse.Namespace, root: Path, cal: Calibration, source) -> None:
+    """Draw every block on its page, coloured by what the source document
+    did with it: an output of every run (D111). With no PDF, or one that is
+    not the book's, the blocks are drawn on blank pages and the line says
+    so; page images of an earlier run are not kept beside newer colours."""
+    import shutil
+    from types import SimpleNamespace
+
+    from . import audit, sourcedoc
+
+    out = paths.source_audit_dir(root, cal.book.book)
+    pdf, why = _source_pdf(args, root, cal.book.book)
+    saved = paths.docling_json_path(root, cal.book.book)
+    given = {
+        "scale": AUDIT_SCALE,
+        "jpeg": AUDIT_JPEG,
+        "docling": store.read_json(saved) if saved.exists() else None,
+        "placed": sourcedoc.placed(source),
+    }
+    nothing = SimpleNamespace(entries=(), instances=())
+    shutil.rmtree(out, ignore_errors=True)
+    try:
+        report = audit.write_audit(cal, nothing, (), out, pdf_path=pdf, **given)
+    except audit.AuditError as error:
+        pdf, why = None, str(error)
+        report = audit.write_audit(cal, nothing, (), out, **given)
+    lost = report.states.get(audit.MISSING, 0)
+    _say(
+        f"audit       {len(report.pages)} page(s), {report.blocks} block(s), {lost} in no entry and not listed; "
+        + (
+            f"{len(report.text_gaps)} run(s) of words and {len(report.image_gaps)} image(s) in the PDF that no block covers"
+            if pdf is not None
+            else f"drawn on blank pages: {why or 'no PDF was given (--pdf, --pdf-dir or ' + paths.PDF_DIR_ENV + ')'}"
+        )
+    )
+    _say(f"audit written: {out / 'index.html'}")
+
+
+def cmd_ocr(args: argparse.Namespace, root: Path) -> int:
+    """Read the book's pages by OCR, a second witness of what is printed
+    (D113). Pages already read are kept, so a stopped run goes on."""
+    import time
+
+    from . import ocr
+
+    sizes = store.load_blocks(root, args.book).page_sizes
+    pdf, why = _source_pdf(args, root, args.book)
+    if pdf is None:
+        _say(f"REFUSED: {why or 'no PDF was given (--pdf, --pdf-dir or ' + paths.PDF_DIR_ENV + ')'}")
+        return EXIT_REFUSED
+    began = time.monotonic()
+
+    def say(done: int, wanted: int) -> None:
+        if done % 25 == 0:
+            _say(f"  {done} of {wanted} page(s), {(time.monotonic() - began) / 60:.1f} min")
+
+    try:
+        run = ocr.read_book(
+            pdf, sizes, ocr.Rapid(args.threads, cuda=args.device == "cuda"), paths.ocr_dir(root, args.book),
+            pages=_parse_pages(args.pages), dpi=args.dpi, replace=args.replace, say=say,
+        )
+    except ocr.OcrError as error:
+        _say(f"REFUSED: {error}")
+        return EXIT_REFUSED
+    seconds = time.monotonic() - began
+    _say(
+        f"ocr         {len(run.read)} page(s) read in {seconds / 60:.1f} min"
+        + (f" ({seconds / len(run.read):.1f} s a page)" if run.read else "")
+        + f", {run.lines} line(s); {len(run.kept)} read before and kept; on {args.device}"
+    )
+    for page, reason in run.unusable.items():
+        _say(f"  p{page} NOT read: {reason}")
+    return EXIT_OK
+
+
+def cmd_readings(args: argparse.Namespace, root: Path) -> int:
+    """Compare the extraction with the stored OCR reading and store where
+    they disagree. Corrects nothing."""
+    from . import ocr, readings
+
+    cal = _calibration(root, args.book)
+    reading = ocr.load(paths.ocr_dir(root, args.book))
+    if reading is None:
+        _say("REFUSED: the book has no OCR reading; run ocr first")
+        return EXIT_REFUSED
+    found = readings.compare(cal, reading)
+    store.write_json(paths.readings_path(root, args.book), readings.record(cal, reading, found))
+    _say(readings.render(found, args.limit))
+    _say(f"readings written: {paths.readings_path(root, args.book)}")
+    return EXIT_OK
+
+
+def cmd_abbreviations(args: argparse.Namespace, root: Path) -> int:
+    """Read what each book says its short forms stand for, and set every
+    stored book's record side by side."""
+    import csv
+
+    from . import abbreviations
+
+    stored = paths.stored_books(root)
+    if args.book and args.book not in stored:
+        _say(f"REFUSED: {args.book} has no extraction and profile")
+        return EXIT_REFUSED
+    for book in [args.book] if args.book else stored:
+        cal = _calibration(root, book)
+        store.write_json(paths.abbreviations_path(root, book), abbreviations.record(cal, abbreviations.read(cal)))
+    records, stale = [], []
+    for book in stored:
+        path = paths.abbreviations_path(root, book)
+        if path.exists():
+            rec = store.read_json(path)
+            fits = rec.get("version") == abbreviations.VERSION and rec["extraction"] == store.load_profile(root, book).extraction
+            (records if fits else stale).append(rec if fits else book)
+    library = abbreviations.merge(records)
+    store.write_json(root / "abbreviations.json", library)
+    with open(root / "abbreviations.csv", "w", encoding="utf-8-sig", newline="") as fh:
+        csv.writer(fh, lineterminator="\n").writerows(abbreviations.rows(library))
+    _say(abbreviations.render(library, args.limit))
+    if stale:
+        _say(f"left out    {len(stale)} record(s) left out, made from another extraction: {' '.join(stale)}")
+    _say(f"written: {root / 'abbreviations.json'}, {root / 'abbreviations.csv'}")
+    return EXIT_OK
+
+
+def cmd_serve(args: argparse.Namespace, root: Path) -> int:
+    """Watch a folder and move every PDF in it through the pipeline (D112)."""
+    import time
+
+    from . import service
+
+    try:
+        settings = service.read_settings(Path(args.settings) if args.settings else None)
+        with service.only_one(root):
+            worker = service.Service(root, Path(args.inbox), settings)
+            worker.retry = args.retry
+            while True:
+                books = worker.once()
+                if args.once:
+                    _say(f"{len(books)} book(s): " + (", ".join(f"{b.alias or b.pdf.name} {b.state}" for b in books) or "none"))
+                    _say(f"status: {root / 'index.html'}")
+                    return EXIT_GATE if any(b.needs_you for b in books) else EXIT_OK
+                time.sleep(args.every)
+    except service.ServiceError as error:
+        _say(f"REFUSED: {error}")
+        return EXIT_REFUSED
+
+
+def _pictures(args: argparse.Namespace, root: Path, cal: Calibration, ids: list[tuple[str, ...]], home: Path):
+    """(each picture entry's image, '') or (None, why the PDF given cannot
+    be used). With `--pdf`, or `--pdf-dir` holding one copy of the file of the
+    name Docling recorded, the pictures are cropped from it; otherwise the
+    crops an earlier run stored for this extraction are linked, each found
+    by its digest, and any other picture has none and says why."""
+    from . import pictures
+
+    none = "no image: no PDF was given and no crop is stored for this extraction"
+    pdf, why = _source_pdf(args, root, cal.book.book)
+    if pdf is None and why:
+        none = f"no image: {why}"
+        _say(f"pictures    {why}; the crops stored for this extraction are linked")
+    if pdf is None:
+        return pictures.stored(home, cal.book.extraction_id, ids, none), ""
+    shots, why = pictures.crop_all(cal, pdf, ids, home)
+    if why and not args.pdf:
+        # A file found by name that is not the book's: say so, and link what is stored.
+        _say(f"pictures    {why}; the crops stored for this extraction are linked")
+        return pictures.stored(home, cal.book.extraction_id, ids, f"no image: {why}"), ""
+    if why:
+        return None, why
+    return shots, ""
+
+
+def _tag_store(root: Path, cal: Calibration, unread: dict[str, str]):
+    """Read every stored classification of the book into the tag store,
+    write it beside the book, and say what it holds: (what was gathered, its
+    items, the digest of its tags)."""
+    from . import tagstore
+
+    found = tagstore.gather(root, cal)
+    items = tagstore.items(found)
+    projected = tagstore.project(cal, found, unread)
+    home = paths.tagstore_dir(root, cal.book.book)
+    digest = tagstore.write(found, home, cal)
+    store.write_json(home / "manifest.json", tagstore.manifest(found, items, projected, digest))
+    _say(tagstore.render(found, items, projected))
+    return found, items, digest
+
+
+def cmd_tags(args: argparse.Namespace, root: Path) -> int:
+    """Read every stored classification of the book into the tag store and
+    write it beside the book: each tag with its run and the check it passed,
+    what each run was shown, and the projection of section tags onto today's
+    sections. Asks no model; the console gets counts."""
+    cal = _calibration(root, args.book)
+    unread, note = _outline_unread(root, args.book, cal, args.outline_run)
+    if unread is None and (args.outline_run is not None or note.endswith("name one with --outline-run")):
+        _say(f"REFUSED: {note}; nothing was written")
+        return EXIT_REFUSED
+    from . import tagstore
+
+    found, items, _ = _tag_store(root, cal, unread or {})
+    _say(f"tag store written: {paths.tagstore_dir(root, args.book)}")
+    return EXIT_GATE if tagstore.unplaced(found, items) else EXIT_OK
+
+
+def _symbol_inks(root: Path, book: str, cal: Calibration) -> tuple[dict | None, str]:
+    """(block id -> the ink of each named symbol in it, a note), or (None, why)
+    when the stored inks were read for another extraction: they are placed on
+    its blocks, and the build does not mix. With none stored, symbols are
+    printed by name alone and the note says so."""
+    from .models import SymbolInks
+
+    file = paths.srd_inks_path(root, book)
+    if not file.exists():
+        return {}, "none stored: a named symbol is printed with no word for its ink (srd-inks reads them from the PDF)"
+    stored = store.read_model(file, SymbolInks)
+    if stored.book != book or stored.extraction != cal.book.extraction_id:
+        return None, "the stored symbol inks were read for another book or another extraction"
+    placed = sum(1 for row in stored.blocks.values() for ink in row if ink is not None)
+    return dict(stored.blocks), f"{placed} symbol(s) with an ink in {len(stored.blocks)} block(s), {sum(stored.unplaced.values())} with none"
+
+
+def cmd_srd_inks(args: argparse.Namespace, root: Path) -> int:
+    """Read the ink of each named symbol from the book's PDF, place it on
+    the extraction's blocks by position, and store it with the book. The
+    console gets counts. No model is asked."""
+    from . import audit, symbols
+
+    cal = _calibration(root, args.book)
+    if not cal.glyphs:
+        _say(f"REFUSED: the profile of {args.book} names no symbol (glyph_names); there is no ink to read")
+        return EXIT_REFUSED
+    inked, unusable = audit.read_inks(args.pdf, cal.book.page_sizes, cal.glyphs)
+    found = symbols.place(cal, inked, unusable, len(cal.book.page_sizes))
+    out = paths.srd_inks_path(root, args.book)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    store.write_model(out, found)
+    _say(symbols.render(cal, found))
+    _say(f"inks written: {out}")
+    return EXIT_OK
+
+
+def _srd_readings(root: Path, book: str, cal: Calibration) -> tuple[list | None, str]:
+    """(the book's stored readings, a note), or (None, why) when one of them
+    was made from another extraction: its block ids and sentence numbers are
+    then of another text, and the build does not mix."""
+    from .models import SrdReading
+
+    found = []
+    home = paths.srd_readings_dir(root, book)
+    for file in sorted(home.glob("*.json")) if home.is_dir() else ():
+        reading = store.read_model(file, SrdReading)
+        if reading.book != book or reading.extraction != cal.book.extraction_id:
+            return None, f"the reading {file.stem} was made from another book or another extraction"
+        found.append(reading)
+    asked = {i for r in found for i in r.asked}
+    return found, f"{len(found)} stored reading(s), asked about {len(asked)} block(s)"
+
+
+def _srd_redactions(root: Path, book: str, cal: Calibration) -> tuple[list | None, str]:
+    """(the book's stored redactions in the order of their names, a note),
+    or (None, why) when one was made from another extraction."""
+    from .models import SrdRedaction
+
+    found = []
+    home = paths.srd_redactions_dir(root, book)
+    for file in sorted(home.glob("*.json")) if home.is_dir() else ():
+        redaction = store.read_model(file, SrdRedaction)
+        if redaction.book != book or redaction.extraction != cal.book.extraction_id:
+            return None, f"the redaction {file.stem} was made from another book or another extraction"
+        found.append(redaction)
+    return found, f"{len(found)} stored redaction(s), {len({n for r in found for n in r.names})} name(s) listed"
+
+
+def cmd_srd_redact(args: argparse.Namespace, root: Path) -> int:
+    """Read an operator's redaction against the composition `srd` would
+    print with the same options, and store what stands: rows and columns of
+    tables to leave out, and rewordings. Each is stored with the text it was
+    made from. The names and the answers are the book's words and stay under
+    the data directory; the console gets counts."""
+    from . import srdredact
+
+    cal = _calibration(root, args.book)
+    try:
+        lines = Path(args.answers).read_text(encoding="utf-8").splitlines()
+        names = [n for n in Path(args.names).read_text(encoding="utf-8").splitlines() if n.strip() and not n.lstrip().startswith("#")]
+    except OSError as exc:
+        _say(f"REFUSED: the answers or the names could not be read ({type(exc).__name__})")
+        return EXIT_REFUSED
+    composed = _srd_composed(args, root, cal)
+    if isinstance(composed, int):
+        return composed
+    redaction = srdredact.take(composed[0], cal.book.extraction_id, lines, names, args.source)
+    home = paths.srd_redactions_dir(root, args.book)
+    home.mkdir(parents=True, exist_ok=True)
+    store.write_model(home / f"{args.name}.json", redaction)
+    _say(srdredact.render_take(redaction))
+    _say(f"redaction stored: {home / (args.name + '.json')}")
+    return EXIT_GATE if redaction.dropped else EXIT_OK
+
+
+def cmd_srd_ask(args: argparse.Namespace, root: Path) -> int:
+    """Write what a reader is shown: blocks as the SRD would print them, with
+    their sentences numbered. The text is the book's and stays under the data
+    directory; the console gets counts."""
+    from . import srdcut
+
+    cal = _calibration(root, args.book)
+    pages = _parse_pages(args.pages)
+    if sum((pages is not None, args.after_labels is not None, args.labels_inside, args.around_templates is not None, args.bare_headings is not None)) != 1:
+        _say(
+            "name one thing to show: --pages, --after-labels N for each labelled example and the N blocks after it, "
+            "--labels-inside, --around-templates N for each left-out table of templates and the N blocks on each side of it, "
+            "or --bare-headings N for each heading printed with nothing under it and the N blocks on each side of it"
+        )
+        return EXIT_REFUSED
+    if args.bare_headings is not None:
+        from . import srd
+
+        readings, why = _srd_readings(root, args.book, cal)
+        if readings is None:
+            _say(f"REFUSED: {why}; nothing was written")
+            return EXIT_REFUSED
+        unread, note = _outline_unread(root, args.book, cal, None)
+        _say("unread      " + (f"by outline run {note}" if unread is not None else f"nothing left unread: {note}"))
+        comp = srd.compose(cal, unread, srdcut.cut(cal, readings).cut)
+        bare = srdcut.bare_headings(cal, comp)
+        _say(f"bare        {len(bare)} heading(s) printed with nothing printed before the next heading and a left-out block between")
+        text, asked = srdcut.ask(cal, blocks=srdcut.beside(cal, bare, args.bare_headings), left_out=comp.left_out)
+    elif pages is not None:
+        text, asked = srdcut.ask(cal, pages=pages)
+    elif args.around_templates is not None:
+        text, asked = srdcut.ask(cal, blocks=srdcut.around_templates(cal, args.around_templates))
+    elif args.labels_inside:
+        text, asked = srdcut.ask(cal, blocks=srdcut.labels_inside(cal))
+    else:
+        text, asked = srdcut.ask(cal, blocks=srdcut.after_labels(cal, args.after_labels))
+    home = paths.srd_asks_dir(root, args.book)
+    home.mkdir(parents=True, exist_ok=True)
+    (home / f"{args.name}.txt").write_text(text, encoding="utf-8", newline="\n")
+    store.write_model(home / f"{args.name}.json", asked)
+    _say(f"ask         {len(asked.blocks)} block(s) on {len(asked.pages)} page(s), {sum(asked.blocks.values())} sentence(s), {len(text)} character(s)")
+    _say(f"held back   {asked.held_back} block(s) that hold a purchaser's line or a repeating line no one ruled on: never shown")
+    _say(f"ask written: {home / (args.name + '.txt')}")
+    return EXIT_OK
+
+
+def cmd_srd_take(args: argparse.Namespace, root: Path) -> int:
+    """Read a reader's answers against the ask they answer and store what
+    stands. An answer that names a block the ask did not show, a class not
+    offered, or a sentence the block does not have is dropped and counted."""
+    from . import srdcut
+    from .models import SrdAsk, SrdReading
+
+    cal = _calibration(root, args.book)
+    ask_file = paths.srd_asks_dir(root, args.book) / f"{args.name}.json"
+    if not ask_file.exists():
+        _say(f"REFUSED: no ask named {args.name} is stored for {args.book}; answers are read against an ask")
+        return EXIT_REFUSED
+    asked = store.read_model(ask_file, SrdAsk)
+    if asked.book != args.book or asked.extraction != cal.book.extraction_id:
+        _say("REFUSED: the ask was made from another book or another extraction")
+        return EXIT_REFUSED
+    try:
+        lines = Path(args.answers).read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        _say(f"REFUSED: the answers could not be read ({type(exc).__name__})")
+        return EXIT_REFUSED
+    reading = srdcut.take(asked, lines, args.source)
+    home = paths.srd_readings_dir(root, args.book, second=args.second)
+    home.mkdir(parents=True, exist_ok=True)
+    store.write_model(home / f"{args.name}.json", reading)
+    _say(srdcut.render_take(reading))
+    other = paths.srd_readings_dir(root, args.book, second=not args.second) / f"{args.name}.json"
+    if other.exists():
+        first, second = (store.read_model(other, SrdReading), reading) if args.second else (reading, store.read_model(other, SrdReading))
+        a = srdcut.agreement(first, second)
+        _say(
+            f"two readers {a.blocks} block(s) and {a.sentences} sentence(s) shown to both: {a.both} sentence(s) taken out by both "
+            f"({a.same_class} called the same), {a.only_first} by the first only, {a.only_second} by the second only"
+        )
+    _say(f"reading written: {home / (args.name + '.json')}")
+    return EXIT_OK
+
+
+def cmd_marks(args: argparse.Namespace, root: Path) -> int:
+    from . import gates, marking, modelparts
+    from .models import Judgements, MarkSample
+
+    out = paths.marking_dir(root, args.book)
+    sample_file = out / marking.SAMPLE_FILE
+    if args.score:
+        if not sample_file.exists():
+            _say(f"no marking sample is drawn for {args.book}; nothing to read answers against")
+            return EXIT_REFUSED
+        sample = store.read_model(sample_file, MarkSample)
+        try:
+            answers = store.read_model(Path(args.score), Judgements)
+        except (OSError, json.JSONDecodeError) as exc:
+            # The kind of failure only: a parser's message quotes the file.
+            _say(f"REFUSED: the answers file could not be read ({type(exc).__name__})")
+            return EXIT_REFUSED
+        _say(marking.render_score(sample, marking.score(sample, answers)))
+        return EXIT_OK
+
+    if args.check_of or args.agree or args.agree_digits:
+        # A check never draws or writes the sample: it returns here, before either.
+        return _marks_check(args, root, out, sample_file)
+
+    cal = _calibration(root, args.book)
+    if sample_file.exists() and not args.force:
+        # Answers name the sample by its digest: a second draw strands every answer given to the first.
+        sample = store.read_model(sample_file, MarkSample)
+        _say(f"a marking sample is already drawn for {args.book} ({sample.digest}); its page is written again, unchanged")
+        _say("pass --force to draw another, which strands every answer given to this one")
+    else:
+        runs, left_out = ([], []) if args.no_model_parts else _parts_runs(root, args.book, cal)
+        for note in left_out:
+            _say(note)
+        skip = _parse_pages(args.skip_pages) or ()
+        sample = marking.draw(
+            cal,
+            marking.read(cal, runs, skip_pages=skip),
+            seed=args.seed,
+            sizes={"added": args.added, "registered": args.registered, "printed": args.printed},
+            runs=[run.model for run in runs],
+            prompt_version=modelparts.PROMPT_VERSION if runs else "",
+            skipped_pages=skip,
+        )
+    page = marking.write(cal, sample, out)  # refuses a drawn block the repeats gate lists
+    _say(marking.render_draw(sample))
+    _say(f"repeats: {gates.gate_repeats(cal).note}")
+    _say(f"marking page written: {page}")
+    return EXIT_OK
+
+
+def _read_answers(path: str):
+    """The answers in a file, or None with the kind of failure said: a parser's message quotes the file."""
+    from .models import Judgements
+
+    try:
+        return store.read_model(Path(path), Judgements)
+    except (OSError, ValueError) as exc:
+        _say(f"REFUSED: the answers file could not be read ({type(exc).__name__})")
+        return None
+
+
+def _marks_check(args: argparse.Namespace, root: Path, out: Path, sample_file: Path) -> int:
+    """Draw a check from a first reader's answers and write its page, or read
+    a second reader's answers against the check that was drawn."""
+    import hashlib
+
+    from . import marking
+    from .models import MarkCheck, MarkSample
+
+    if sum(bool(given) for given in (args.check_of, args.agree, args.agree_digits)) > 1:
+        _say("REFUSED: --check-of draws a check; --agree and --agree-digits read answers against one; give one of them")
+        return EXIT_REFUSED
+    if not sample_file.exists():
+        _say(f"no marking sample is drawn for {args.book}; there is nothing to check")
+        return EXIT_REFUSED
+    sample = store.read_model(sample_file, MarkSample)
+    home = out / "check"
+    check_file = home / marking.CHECK_FILE
+    try:
+        if args.agree or args.agree_digits:
+            if not check_file.exists():
+                _say(f"no check is drawn for {args.book}; draw one with --check-of")
+                return EXIT_REFUSED
+            check = store.read_model(check_file, MarkCheck)
+            second = _read_answers(args.agree) if args.agree else marking.from_digits(check, args.agree_digits)
+            if second is None:
+                return EXIT_REFUSED
+            _say(marking.render_agree(check, marking.agree(sample, check, second)))
+            return EXIT_OK
+        cal = _calibration(root, args.book)
+        if check_file.exists() and not args.force:
+            check = store.read_model(check_file, MarkCheck)
+            _say(f"a check is already drawn for {args.book} ({check.digest}); its page is written again, unchanged")
+            _say("pass --force to draw another, which strands every answer given to this one")
+        else:
+            first = _read_answers(args.check_of)
+            if first is None:
+                return EXIT_REFUSED
+            told = [f"m{n:03d}" for n in (_parse_pages(args.check_told) or ())]
+            sizes = {"term": args.check_term, "extent": args.check_extent, "not": args.check_not}
+            sha = hashlib.sha256(Path(args.check_of).read_bytes()).hexdigest()
+            check = marking.check_draw(sample, first, first_sha=sha, seed=args.seed, sizes=sizes, told=told)
+        page = marking.write_check(cal, sample, check, home)
+    except marking.MarkingError as exc:
+        _say(f"REFUSED: {exc}")
+        return EXIT_REFUSED
+    _say(marking.render_check_draw(sample, check))
+    _say(f"check page written: {page}")
+    return EXIT_OK
+
+
+def cmd_tables(args: argparse.Namespace, root: Path) -> int:
+    from . import tables
+
+    cal = _calibration(root, args.book)
+    for shape in tables.table_shapes(cal):
+        _say(f"p{shape.page:<4} folio {cal.folio(shape.page):<4} {shape.rows:>3} x {shape.cols:<3} {shape.block_id:<16} {shape.title}")
+    return EXIT_OK
+
+
+def cmd_search(args: argparse.Namespace, root: Path) -> int:
+    from . import index
+
+    db = paths.index_dir(root, args.book) / index.SQLITE_FILE
+    for hit in index.search(db, args.query, limit=args.limit):
+        _say(f"{hit['kind']:<10} folio {','.join(map(str, hit['folios'])):<10} {textnorm.snippet(hit['term'])}  [{hit['entry_id']}]  {hit['snippet']}")
+    return EXIT_OK
+
+
+# -- parser --------------------------------------------------------------
+
+
+def _parser() -> argparse.ArgumentParser:
+    from .marking import CHECK_SIZES as marking_check_sizes
+    from .marking import SIZES as marking_sizes
+
+    p = argparse.ArgumentParser(prog="ttrpg-extract", description=__doc__.splitlines()[0])
+    p.add_argument("--data-dir", help=f"where book-derived data lives (or set {paths.ENV_VAR}); never inside the repository")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    def add(name: str, func, help_text: str) -> argparse.ArgumentParser:
+        sp = sub.add_parser(name, help=help_text)
+        sp.set_defaults(func=func)
+        sp.add_argument("--book", required=True, help="short alias for the book, e.g. rr")
+        return sp
+
+    sp = add("extract", cmd_extract, "run Docling once and save the blocks")
+    sp.add_argument("pdf")
+    sp.add_argument("--pages", help="restrict to a page range, e.g. 90-99 (for piloting)")
+    sp.add_argument("--replace", action="store_true", help="re-extract; invalidates stored tags for this book")
+    sp.add_argument(
+        "--device",
+        choices=("auto", "cpu", "cuda", "mps"),
+        default="auto",
+        help="where Docling runs its models (default: Docling's choice); recorded beside the extraction",
+    )
+
+    sp = add("profile", cmd_profile, "learn the book's calibration from its own blocks")
+    sp.add_argument("--relearn", action="store_true", help="learn again, keeping every ruling and an authored folio offset")
+    sp.add_argument("--folio-offset", type=int, help="pdf page minus printed folio, where the learner cannot read it; on a stored profile, sets this and learns nothing")
+    sp.add_argument(
+        "--fields-as-body",
+        metavar="PAGES",
+        help="pdf pages, e.g. 3,7-9: rule each line the labels gate lists there to be body text, as authored overrides; learns nothing",
+    )
+    sp.add_argument(
+        "--names-open",
+        metavar="PAGES",
+        help="pdf pages, e.g. 3,7-9: rule each table the names gate lists there to open with a name, as authored overrides; the table stays a table and opens a heading container; learns nothing",
+    )
+    sp.add_argument(
+        "--names-cut",
+        metavar="TABLE=WORDS",
+        help="e.g. tables/178=2,tables/12=3: rule each named table to open with a name that is the first N words of its first cell, for a name drawn into one cell with a level or a field; learns nothing",
+    )
+
+    sp = add("requests", cmd_requests, "build the per-page requests and show the cost exposure")
+    sp.add_argument("--pages", help="pdf pages, e.g. 3,7-9")
+    sp.add_argument("--canon", help="a canon file of hard pages")
+    sp.add_argument("--draw", type=int, default=0, help="add this many randomly drawn pages")
+    sp.add_argument("--seed", type=int, default=0, help="seed for --draw")
+    sp.add_argument("--all", action="store_true", help="every page of the book")
+    sp.add_argument(
+        "--cues",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="mark the openings the layout shows as candidates for the model (default: on)",
+    )
+    sp.add_argument(
+        "--window",
+        choices=("fixed", "passage"),
+        default="passage",
+        help="context around the page: the passage in progress and what follows (default), or a fixed tail of the previous page",
+    )
+
+    sp = add("tag", cmd_tag, "send the requests to the model as one batch, or collect a finished batch")
+    sp.add_argument("--model", required=True)
+    sp.add_argument(
+        "--effort",
+        choices=("low", "medium", "high", "xhigh", "max"),
+        help="how hard the model works; omitted, the model's own default applies",
+    )
+    sp.add_argument("--yes-spend", action="store_true", help="confirm that book text is sent and tokens are spent")
+    sp.add_argument("--collect", action="store_true", help="fetch the results of the submitted batch")
+    sp.add_argument("--force", action="store_true")
+
+    sp = add("tag-local", cmd_tag_local, "send the requests to OpenAI-compatible servers you run (llama.cpp, Ollama, vLLM)")
+    sp.add_argument("--model", required=True, help="the model name every endpoint serves (its /v1/models id)")
+    sp.add_argument(
+        "--endpoint", action="append", required=True, help="a server's base URL, e.g. http://nas:8080/v1; repeat for more"
+    )
+    sp.add_argument("--run", help="a name for this run's directory; the default is the model's name")
+    sp.add_argument("--pages", help="ask only these pdf pages of the stored requests, e.g. 3,7-9")
+    sp.add_argument("--canon", help="ask only the stored requests of a canon file's pages")
+    sp.add_argument("--draw", type=int, default=0, help="add this many randomly drawn pages")
+    sp.add_argument("--seed", type=int, default=0, help="seed for --draw")
+    sp.add_argument("--workers", type=int, default=1, help="requests in flight per endpoint (match the server's parallel slots)")
+    sp.add_argument("--max-tokens", type=int, default=8000, help="output cap of one request; a response cut at the cap is an error row")
+    sp.add_argument("--timeout", type=float, default=900.0, help="seconds to wait for one response; a page that takes longer is an error row")
+    sp.add_argument("--context", type=int, help="the servers' context per slot in tokens; refuses before sending when the largest page may not fit")
+    sp.add_argument("--api-key-env", help="an environment variable holding a bearer key, if the servers ask for one")
+    sp.add_argument("--yes-send", action="store_true", help="confirm that book text is sent to these endpoints")
+    sp.add_argument("--force", action="store_true", help="start the run again when its requests changed")
+
+    sp = add("train-export", cmd_train_export, "write fine-tuning examples from the stored responses that verified whole")
+    sp.add_argument("--local-run", help="take the responses of this tag-local run instead of the batch's")
+    sp.add_argument("--exclude-canon", help="a canon file whose pages are held out for evaluation")
+    sp.add_argument("--exclude-pages", help="more pdf pages to hold out, e.g. 3,7-9")
+
+    for name, func, text in (
+        ("parts", cmd_parts, "ask a model to locate rule parts in running text, or collect a finished batch"),
+        ("ties", cmd_ties, "ask a model to locate each amount with what it is of and what it holds under, or collect a finished batch"),
+        (
+            "audience",
+            cmd_audience,
+            "a trial: ask a model whom the rules under each heading are for and which printed words name them, or collect a finished batch",
+        ),
+    ):
+        sp = add(name, func, text)
+        sp.add_argument("--model", required=True)
+        sp.add_argument("--pages", help="pdf pages, e.g. 3,7-9; for audience, the sections whose heading is on them")
+        sp.add_argument("--all", action="store_true", help="every page of the book")
+        sp.add_argument("--blocks", help="only these block ids, comma-separated (for a pilot on chosen blocks); for audience, the ids of headings")
+        sp.add_argument("--blocks-file", help="a file of block ids, one a line (for a sample of blocks)")
+        sp.add_argument("--read-all", action="store_true", help="read every block, also those the book's outline leaves unread")
+        sp.add_argument("--outline-run", help="the collected outline run to go by, when the book holds more than one")
+        sp.add_argument("--run", help="a name for this run's directory; the default is the model's name")
+        sp.add_argument(
+            "--max-tokens",
+            type=int,
+            default=None,
+            help="output cap of one request; a response cut at the cap is discarded and still billed",
+        )
+        sp.add_argument(
+            "--effort",
+            choices=("low", "medium", "high", "xhigh", "max"),
+            help="how hard the model works; omitted, the model's own default applies",
+        )
+        sp.add_argument("--yes-spend", action="store_true", help="confirm that book text is sent and tokens are spent")
+        sp.add_argument("--collect", action="store_true", help="fetch the results of the submitted batch")
+        sp.add_argument("--force", action="store_true")
+        if name == "audience":
+            sp.add_argument(
+                "--list",
+                default="trialled",
+                help="the list of audiences the run is made with (trialled, holder, holder-some, holder-all); each is proposed, "
+                "none is ruled, and each keeps its runs apart; give the same one to --collect",
+            )
+
+    sp = add("audience-compare", cmd_audience_compare, "count where two collected audience runs of a book agree on the headings both were shown; sends nothing")
+    sp.add_argument("--run", required=True, help="the first run's name: its --run, or its model's name")
+    sp.add_argument("--against", required=True, help="the second run's name")
+    sp.add_argument("--list", default="trialled", help="the list of audiences the first run was made with")
+    sp.add_argument("--against-list", help="the list the second run was made with; the first run's when omitted")
+
+    sp = add("srd", cmd_srd, "lay the book's text out fresh as a PDF under its data directory, everything kept, and check what was written")
+    sp.add_argument("--leave-unread", action="store_true", help="leave out the parts a collected outline names as names, licence, index, or contents, and the pages kept from that outline; written beside the whole one")
+    sp.add_argument("--outline-run", help="which collected outline run --leave-unread goes by, when there are several")
+    sp.add_argument("--mechanics", action="store_true", help="also leave out examples a label names, tables of templates, and what the book's stored readings name; the written file is searched for them")
+    sp.add_argument("--pages", help="lay out only these pdf pages of the book, e.g. 9-60")
+    sp.add_argument("--markdown", action="store_true", help="write one Markdown file and no PDF: needs no layout and no PDF library, and the written file is read back block by block")
+    sp.add_argument("--redact", action="store_true", help="with --markdown: apply the book's stored redactions, and print each rewording with a footnote of its original with REDACTED over each listed name")
+    sp.add_argument("--columns", type=int, default=1, choices=(1, 2, 3), help="columns to an upright page of the PDF; a table too wide for a column is laid across the page, and the file is named for it")
+
+    sp = add("source", cmd_source, "write the book's source document: its flow as one Markdown file with a metadata line before each entry, a manifest of what is not printed, and a read-back")
+    sp.add_argument("--outline-run", help="which collected outline run says what is left unread, when there are several")
+    sp.add_argument("--pdf", help="the book's source PDF, the one the extraction was made from: each picture is cropped from it")
+    sp.add_argument("--pdf-dir", help="a folder holding the book's source PDF under the file name Docling recorded, found when one file has it or every file that has it holds the same bytes")
+
+    sp = add("tags", cmd_tags, "read every stored classification of the book into its tag store, each tag with its run and its check, and count what was refused")
+    sp.add_argument("--outline-run", help="which collected outline run says what is unread today, for the projection, when there are several")
+
+    sp = add("srd-redact", cmd_srd_redact, "read a redaction against the composition srd prints with the same options, and store what stands")
+    sp.add_argument("--name", required=True, help="the name the redaction is stored under; redactions apply in the order of their names")
+    sp.add_argument("--answers", required=True, help='a file of answers, one JSON object a line: {"id", "original", "reworded"} for a line, {"id", "row", "column", "reworded"} for a cell, {"id", "row"} or {"id", "column"} to leave one out')
+    sp.add_argument("--names", required=True, help="a file of the names looked for, one a line; a trailing * takes any ending, a leading = keeps the name in its own case, # opens a comment")
+    sp.add_argument("--source", required=True, help="who ruled, e.g. the operator, or a session agent and its model")
+    sp.add_argument("--leave-unread", action="store_true", help="as for srd")
+    sp.add_argument("--outline-run", help="as for srd")
+    sp.add_argument("--mechanics", action="store_true", help="as for srd")
+    sp.add_argument("--pages", help="as for srd")
+
+    sp = add("srd-ask", cmd_srd_ask, "write what a reader is shown to say what an SRD leaves out: blocks with their sentences numbered")
+    sp.add_argument("--name", required=True, help="a name for this ask; the answers are taken under the same name")
+    sp.add_argument("--pages", help="show every block of these pdf pages, e.g. 9-60")
+    sp.add_argument("--after-labels", type=int, help="show each block that opens with an example label and this many blocks after it")
+    sp.add_argument("--labels-inside", action="store_true", help="show each block that holds an example label after its start")
+    sp.add_argument(
+        "--around-templates",
+        type=int,
+        help="show each table of templates a header row leaves out, this many blocks on each side of it, and each block that names templates",
+    )
+    sp.add_argument(
+        "--bare-headings",
+        type=int,
+        help="show each heading the mechanics SRD prints with nothing printed before the next heading and a left-out block between, this many blocks on each side of it",
+    )
+
+    sp = add("srd-inks", cmd_srd_inks, "read the ink of each symbol the profile names from the book's PDF and store it for the SRD")
+    sp.add_argument("--pdf", required=True, help="the book's source PDF, the one the extraction was made from")
+
+    sp = add("srd-take", cmd_srd_take, "read a reader's answers against their ask and store what stands")
+    sp.add_argument("--name", required=True, help="the ask the answers are to")
+    sp.add_argument("--answers", required=True, help='a file of answers, one JSON object a line: {"id": block id, "class": example|lore|note|content, "sentences": [numbers]}')
+    sp.add_argument("--source", required=True, help="who read, e.g. 'reader agent, sonnet'")
+    sp.add_argument("--second", action="store_true", help="a second reader's answers: stored apart, compared with the first's, never used for a cut")
+
+    sp = add("outline", cmd_outline, "size the request of a book's headings, ask a model where its parts begin, or collect a finished batch")
+    sp.add_argument("--model", help="the model to ask; without it the request is sized and nothing is sent")
+    sp.add_argument("--contents-pages", help="pdf pages of the book's own contents page, e.g. 5-7; their text goes beside the headings")
+    sp.add_argument("--skip-pages", help="pdf pages whose headings stay out of the request, e.g. 1-6")
+    sp.add_argument("--run", help="a name for this run's directory; the default is the model's name")
+    sp.add_argument("--max-tokens", type=int, default=8000, help="output cap of the request")
+    sp.add_argument(
+        "--effort",
+        choices=("low", "medium", "high", "xhigh", "max"),
+        help="how hard the model works; omitted, the model's own default applies",
+    )
+    sp.add_argument("--yes-spend", action="store_true", help="confirm that the headings are sent and tokens are spent")
+    sp.add_argument("--collect", action="store_true", help="fetch the results of the submitted batch")
+    sp.add_argument("--force", action="store_true")
+
+    sp = add("build", cmd_build, "verify, stitch, gate, and write the index from stored responses")
+    sp.add_argument("--prompt-version", help="build from an earlier prompt version's stored responses")
+    sp.add_argument("--local-run", help="build from this tag-local run's responses instead of the batch's")
+    sp.add_argument("--allow-shrink", action="store_true", help="permit an index with fewer entries than the last one")
+    sp.add_argument("--accept-ledger", action="store_true", help="record the current findings as the known set")
+    sp.add_argument("--no-index", action="store_true", help="report only; write no index")
+    sp.add_argument("--findings", type=int, default=0, help="list up to this many findings per gate")
+
+    add("tables", cmd_tables, "list every table's shape for a spot-check against the printed page")
+
+    sp = add("audit", cmd_audit, "draw every block on its page, coloured by what the build did with it")
+    sp.add_argument("--pdf", help="the source PDF; with it, text and images that no block covers are marked as gaps")
+    sp.add_argument("--pages", help="pdf pages, e.g. 3,7-9; the default is every extracted page")
+    sp.add_argument("--prompt-version", help="audit an earlier prompt version's stored responses")
+    sp.add_argument("--scale", type=float, default=2.0, help="page image pixels per point")
+    sp.add_argument("--no-model-parts", action="store_true", help="draw only what is read locally, leaving stored rule-parts runs out")
+
+    sp = add("marks", cmd_marks, "draw a sample of term marks for a person to judge, or read their answers back")
+    sp.add_argument("--score", help="a file of answers exported from the marking page; report what they say of the sample")
+    sp.add_argument("--seed", type=int, default=0, help="seed of the draw")
+    sp.add_argument("--added", type=int, default=marking_sizes["added"], help="marks to draw of those a model run's terms add")
+    sp.add_argument(
+        "--registered", type=int, default=marking_sizes["registered"], help="marks to draw of keywords the book registered by counting"
+    )
+    sp.add_argument("--printed", type=int, default=marking_sizes["printed"], help="marks to draw of those read from the print alone")
+    sp.add_argument("--skip-pages", help="pdf pages whose marks are left out of the draw and counted, e.g. a page of backers' names")
+    sp.add_argument("--no-model-parts", action="store_true", help="read with the book's own vocabulary only")
+    sp.add_argument("--force", action="store_true", help="draw again over an existing sample (with --check-of: over an existing check only)")
+    sp.add_argument("--check-of", help="a first reader's answers to the marking page; draw a check of them and write its page for a second reader")
+    sp.add_argument("--check-told", help="item numbers whose answer the second reader was told, e.g. 6-12,34; their keywords are never drawn")
+    sp.add_argument("--check-term", type=int, default=marking_check_sizes["term"], help="keywords to draw per cell of the first reader's term answers")
+    sp.add_argument("--check-extent", type=int, default=marking_check_sizes["extent"], help="the same, of the wrong-extent answers")
+    sp.add_argument("--check-not", type=int, default=marking_check_sizes["not"], help="the same, of the not-a-term answers")
+    sp.add_argument("--agree", help="a second reader's answers exported from the check page; report how they compare with the first reader's")
+    sp.add_argument("--agree-digits", help="the same answers as one digit per card in the order shown: 1 term, 2 wrong extent, 3 not a term, 4 unsure, 0 none")
+
+    sp = add("ocr", cmd_ocr, "read the book's pages by OCR, a second reading beside the extraction; pages read before are kept")
+    sp.add_argument("--pdf", help="the book's PDF")
+    sp.add_argument("--pdf-dir", help=f"a folder holding it under the name Docling recorded (or set {paths.PDF_DIR_ENV})")
+    sp.add_argument("--pages", help="pdf pages, e.g. 3,7-9; default: every page of the extraction")
+    sp.add_argument("--dpi", type=int, default=200, help="pixels per inch of the page image read")
+    sp.add_argument("--threads", type=int, help="processor threads the engine uses; default: its own choice")
+    sp.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="cuda needs onnxruntime-gpu in place of onnxruntime")
+    sp.add_argument("--replace", action="store_true", help="read again over a reading made with another PDF, engine or dpi")
+
+    sp = add("readings", cmd_readings, "compare the extraction with the OCR reading and list where they disagree; corrects nothing")
+    sp.add_argument("--limit", type=int, default=40, help="findings to print; all are stored")
+
+    sp = sub.add_parser("abbreviations", help="list what each book says its short forms stand for, and which it never says, beside the other books'")
+    sp.set_defaults(func=cmd_abbreviations)
+    sp.add_argument("--book", help="read this book again and take the others as stored; without it, read every book")
+    sp.add_argument("--limit", type=int, default=20, help="short forms with more than one sense to print; all are stored")
+
+    sp = sub.add_parser("serve", help="watch a folder and move every PDF in it through the pipeline, sending model batches only within the limit the settings give")
+    sp.set_defaults(func=cmd_serve)
+    sp.add_argument("--inbox", required=True, help="the folder to watch; PDFs in folders under it count")
+    sp.add_argument("--settings", help="a TOML file: models, the spending limit, prices, device; without it nothing is sent to a model")
+    sp.add_argument("--once", action="store_true", help="make one pass and stop (3: a book waits for a person)")
+    sp.add_argument("--every", type=float, default=60.0, help="seconds between passes")
+    sp.add_argument("--retry", action="store_true", help="try stages again that were refused or failed")
+
+    sp = add("search", cmd_search, "look up entries in the built index")
+    sp.add_argument("query")
+    sp.add_argument("--limit", type=int, default=10)
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    from .audit import AuditError
+    from .calibration import CoherenceError
+    from .extract import ExtractionError
+    from .index import IndexRefusedError
+    from .marking import MarkingError
+    from .tagger import KeyRefusedError
+
+    args = _parser().parse_args(argv)
+    try:
+        root = paths.data_dir(args.data_dir)
+        return args.func(args, root)
+    except (paths.DataDirError, store.StoreError, IndexRefusedError, CoherenceError, ExtractionError, AuditError, MarkingError, KeyRefusedError) as exc:
+        _say(f"REFUSED: {exc}")
+        return EXIT_REFUSED
+    except ValidationError as exc:
+        # Field path and error type only: the message and the input would
+        # carry stored text into the console.
+        first = exc.errors(include_url=False, include_context=False, include_input=False)[0]
+        where = ".".join(str(part) for part in first["loc"])
+        _say(f"REFUSED: a stored {exc.title} does not match its schema: {exc.error_count()} error(s), first at {where}: {first['type']}")
+        return EXIT_REFUSED
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

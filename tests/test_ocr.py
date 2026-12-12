@@ -1,0 +1,86 @@
+from __future__ import annotations
+
+import sys
+import subprocess
+
+import pytest
+from synth import PAGE_H, PAGE_W
+
+from ttrpg_extract import ocr
+
+
+class FakeEngine:
+    """Says what it was shown: one line the size of the image's top-left quarter."""
+
+    name = "fake 1"
+
+    def __init__(self, models=None):
+        self.models = models or {"m.onnx": "aa"}
+        self.seen = []
+
+    def __call__(self, image):
+        self.seen.append(image.size)
+        w, h = image.size
+        return [ocr.Line((0.0, 0.0, w / 2, h / 2), "Zorp", 0.91234567)]
+
+
+@pytest.fixture
+def pdf(tmp_path):
+    pymupdf = pytest.importorskip("pymupdf")
+    pytest.importorskip("pypdfium2")
+    pytest.importorskip("PIL")
+    doc = pymupdf.open()
+    for _ in range(3):
+        doc.new_page(width=PAGE_W, height=PAGE_H).insert_text((72, 100), "Invented words")
+    path = tmp_path / "book.pdf"
+    doc.save(path)
+    doc.close()
+    return path
+
+
+SIZES = {1: (PAGE_W, PAGE_H), 2: (PAGE_W, PAGE_H), 3: (PAGE_W + 40, PAGE_H)}
+
+
+def test_a_page_is_read_once_in_page_points_and_a_page_that_does_not_fit_is_named(tmp_path, pdf):
+    engine, out = FakeEngine(), tmp_path / "ocr"
+    run = ocr.read_book(pdf, SIZES, engine, out, pages=[1], dpi=144)
+    assert run.read == [1] and run.lines == 1 and engine.seen == [(round(PAGE_W * 2), round(PAGE_H * 2))]
+    again = ocr.read_book(pdf, SIZES, engine, out, dpi=144)
+    assert again.kept == [1] and again.read == [2] and list(again.unusable) == [3] and len(engine.seen) == 2
+    stored = ocr.load(out)
+    (line,) = stored.lines[1]
+    assert line.box == pytest.approx((0, 0, PAGE_W / 2, PAGE_H / 2), abs=0.5) and line.text == "Zorp" and line.score == 0.9123
+    assert sorted(stored.lines) == [1, 2] and stored.sizes[1] == (PAGE_W, PAGE_H)
+    assert stored.made_from["engine"] == "fake 1" and stored.made_from["dpi"] == 144 and len(stored.made_from["pdf_sha256"]) == 64
+
+
+def test_two_readings_are_never_mixed(tmp_path, pdf):
+    out = tmp_path / "ocr"
+    ocr.read_book(pdf, SIZES, FakeEngine(), out, pages=[1, 2])
+    with pytest.raises(ocr.OcrError, match="another models"):
+        ocr.read_book(pdf, SIZES, FakeEngine({"m.onnx": "bb"}), out, pages=[1])
+    with pytest.raises(ocr.OcrError, match="another dpi"):
+        ocr.read_book(pdf, SIZES, FakeEngine(), out, pages=[1], dpi=100)
+    assert sorted(ocr.load(out).lines) == [1, 2], "a refused call changes nothing"
+    ocr.read_book(pdf, SIZES, FakeEngine({"m.onnx": "bb"}), out, pages=[1], replace=True)
+    assert sorted(ocr.load(out).lines) == [1], "the old pages went with the old reading"
+
+
+def test_a_page_outside_the_extraction_is_refused_and_no_reading_is_none(tmp_path, pdf):
+    with pytest.raises(ocr.OcrError, match="not in the extraction"):
+        ocr.read_book(pdf, SIZES, FakeEngine(), tmp_path / "ocr", pages=[9])
+    assert ocr.load(tmp_path / "nowhere") is None
+
+
+def test_the_module_imports_without_the_engine():
+    code = "import sys, ttrpg_extract.ocr, ttrpg_extract.readings; print(sorted({'rapidocr','onnxruntime','pypdfium2','numpy'} & set(sys.modules)))"
+    assert subprocess.run([sys.executable, "-c", code], capture_output=True, text=True).stdout.strip() == "[]"
+
+
+def test_the_card_is_used_or_refused_never_quietly_replaced():
+    ort = pytest.importorskip("onnxruntime")
+    pytest.importorskip("rapidocr")
+    if ocr.CUDA in ort.get_available_providers():
+        pytest.skip("this machine has the CUDA build")
+    with pytest.raises(ocr.OcrError, match="the card was asked for"):
+        ocr.Rapid(cuda=True)
