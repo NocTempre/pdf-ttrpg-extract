@@ -149,7 +149,10 @@ apt install mesa-vulkan-drivers vulkan-tools && vulkaninfo --summary
     It takes the next free container id and a storage that holds containers, shows what it will make, and asks once. The result is one unprivileged Debian 13 container with 8 cores, 16 GB of memory, 40 GB of disk, and the host folder `/srv/ttrpg` in it. To choose, set the variables named at the top of [create-container.sh](../deploy/create-container.sh) before the line, or give an id and a folder after it: `bash -c "$(curl ...)" -- 120 /srv/books`. The installer downloads PyTorch, Docling, and the OCR engine, several GB; Docling fetches its layout models when the first book is extracted.
 
 2. With an NVIDIA card in the host (Turing or later, driver 580 or later), the container gets it:
-    - A host without a driver is offered one, after a second question. If the `nouveau` driver holds the card, the host has to be restarted once, and the same line run again.
+    - A host without a driver is offered one, after a question of its own. If `nouveau` or `nova` holds the card, the host has to be restarted once, and the same line run again.
+    - The distribution's own NVIDIA packages (Debian 13 has 550, too old for CUDA 13 and for Proxmox's newer kernels) are removed first, after another question that lists them. What apt would take with them is checked, and the script stops if the host needs any of it.
+    - The script installs no kernel. It builds the driver for the kernel that runs and for the newest one installed, which the next start uses, and says so if the second fails.
+    - A kernel update whose driver build fails leaves the kernel package half installed. `dpkg --audit` prints nothing on a host that is safe to restart.
     - The container gets the libraries of the host's driver version, and the host a unit that makes the card's device nodes at every start, since a container does not start without a node it was given.
     - The card is used only if [check_card.py](../deploy/check_card.py) passes, which makes PyTorch and the OCR engine each compute something on it. Otherwise everything runs on the processor, and the installer says so.
     - When the host's driver changes, the container needs the same version again: run NVIDIA's installer in it with `--no-kernel-modules`.
@@ -157,16 +160,63 @@ apt install mesa-vulkan-drivers vulkan-tools && vulkaninfo --summary
 
 3. While the repository is private, the line above finds nothing. Copy the script to the host and run it there; it stops once and shows a key to add under the repository's Settings > Deploy keys, without write access. `ARCHIVE` installs from a `git archive` file instead. A container made while the repository was public cannot update itself once it is private.
 
-4. Put PDFs in `/srv/ttrpg/inbox` on the host, in folders or not. Open `/srv/ttrpg/data/index.html`: each book, where it stands, what it waits for, and links to its document and highlighted pages. The log is `pct exec ID -- journalctl -u ttrpg-extract -f`.
+4. `pct enter ID` on the host opens a shell in the container without a password. The web console asks for one, and none is set: `passwd` in that shell sets root's.
+
+5. Put PDFs in `/srv/ttrpg/inbox` on the host, in folders or not. Open `/srv/ttrpg/data/index.html`: each book, where it stands, what it waits for, and links to its document and highlighted pages. The log is `pct exec ID -- journalctl -u ttrpg-extract -f`.
 
 On a machine made another way (it needs Python 3.12 or later), put a checkout at `/opt/ttrpg-extract` and run `/opt/ttrpg-extract/deploy/install.sh` as root.
+
+### The web page
+
+`http://ADDRESS:8080` shows what runs, every book's state, the money held and the disk left, and has buttons to pause, try again, do next, and leave a book out. A pause takes effect after the step that runs. The page shows no book text and cannot raise the limit on spend. It has no login, so keep it inside a home network. `port = 0` under `[panel]` in the settings turns it off.
+
+### In and out on network drives
+
+The container can serve its own two folders as Windows (SMB) drives, so nothing else has to be set up. In the container (`pct enter ID`):
+
+```bash
+apt-get install -y samba
+cat >/etc/samba/smb.conf <<'EOF'
+[global]
+   server role = standalone server
+   server min protocol = SMB3
+   map to guest = never
+   disable spoolss = yes
+   load printers = no
+[books-in]
+   path = /srv/ttrpg/inbox
+   read only = no
+   valid users = ttrpg
+   force user = ttrpg
+[books-out]
+   path = /srv/ttrpg/data
+   read only = yes
+   valid users = ttrpg
+   veto files = /_service/tagstore/ties/trials/parts/outline/ocr/tags/marking/index/audience/docling.json/blocks.json/profile.json/ledger.json/
+EOF
+testparm -s >/dev/null && systemctl restart smbd
+```
+
+```bash
+smbpasswd -a ttrpg
+```
+
+The drives are then `\\ADDRESS\books-in` and `\\ADDRESS\books-out`, for the user `ttrpg` and that password. Give the container a fixed address in the router.
+
+For folders on another machine (a NAS), an unprivileged container cannot attach the drive itself:
+
+1. Attach it on the Proxmox host in `/etc/fstab`, for SMB with the options `credentials=FILE,uid=101000,gid=101000,_netdev,nofail,x-systemd.before=pve-guests.service`, so it is there before the containers start.
+2. Give it to the container: `pct set ID -mp1 /mnt/books,mp=/mnt/books`, then `pct reboot ID`.
+3. Make the two folders on it, name them under `[folders]` in `/etc/ttrpg-extract/settings.toml`, and `systemctl restart ttrpg-extract`.
+
+The service copies between those folders and its own disk, so it goes on when the drive is away and says so on the status page. A PDF is taken once it has stopped changing. What is made to be read goes out: the documents with their pictures, tables and highlighted pages, the SRDs, and the status page. Nothing is deleted on either side.
 
 ### Let it spend
 
 Nothing is sent to a model until both are done, and the limit is the go-ahead on spend:
 
-1. Put the API key in `/etc/ttrpg-extract/anthropic-api-key.txt` and run the installer again, which sets who may read it.
-2. In `/etc/ttrpg-extract/settings.toml` name the outline's model, give its batch price, and set `limit_usd`. Then `systemctl restart ttrpg-extract`.
+1. Put the API key in `/etc/ttrpg-extract/settings.toml`, as `key` under `[api]`. Only root and the service can read that file. A key in `/etc/ttrpg-extract/anthropic-api-key.txt` is used when the settings hold none.
+2. In the same file name the outline's model, give its batch price, and set `limit_usd`. Then `systemctl restart ttrpg-extract`.
 
 A batch goes out only if the most it could cost fits under what is left of the limit, counting every batch still out at its most. What was spent is in `/srv/ttrpg/data/_service/spend.jsonl`. Books done without the model get their outline, and their document again, once there is room.
 

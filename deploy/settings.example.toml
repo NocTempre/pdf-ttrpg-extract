@@ -7,6 +7,22 @@ ocr = true           # read every page by OCR as a second witness; about 7 s a p
 # ocr_device = "cuda"  # the installer turns this on when the card passes its check (deploy/check_card.py)
 # ocr_threads = 4
 
+[folders]
+# Where PDFs are put and where finished books appear, as this machine sees the two. They may be on a network
+# drive. The service copies between them and its own disk, makes neither, and deletes nothing in either.
+# Without them it is /srv/ttrpg/inbox and /srv/ttrpg/data.
+# in = "/mnt/books/in"
+# out = "/mnt/books/out"
+
+[api]
+# The Anthropic API key. With a key alone nothing is sent: that takes a model and a limit, below.
+# key = ""
+
+[panel]
+# The web page, http://ADDRESS:8080: what runs, pause, leave out, do next, try again. It shows no book text and
+# has no login, so keep it inside a home network. 0 turns it off.
+port = 8080
+
 [models]
 # The model asked where a book's parts begin (one request a book: its headings and no text under them).
 # outline = "claude-haiku-5-5"

@@ -316,3 +316,55 @@ def test_a_file_of_the_same_name_that_is_another_book_gets_a_folder_of_its_own(p
     put(place, "Vorls.pdf")  # `place` gives it no fingerprint, so it is not the stored book
     (book,) = s.once()
     assert book.alias != "vorls" and book.alias.startswith("vorls-") and "extract" in stages(c)
+
+
+def test_the_two_folders_and_the_key_are_settings(tmp_path):
+    path, put_in, out = tmp_path / "s.toml", tmp_path / "books" / "in", tmp_path / "books" / "out"
+    path.write_text(f"[folders]\nin = '{put_in}'\nout = '{out}'\n[api]\nkey = ' not-a-key '\n", encoding="utf-8")
+    s = service.read_settings(path)
+    assert (s.folder_in, s.folder_out, s.api_key) == (put_in, out, "not-a-key") and "not-a-key" not in repr(s)
+    path.write_text("[folders]\nin = ''\nout = ''\n[api]\nkey = ''\n", encoding="utf-8")
+    assert service.read_settings(path) == service.Settings()
+    for bad in ("[folders]\nin = 'books'", f"[folders]\nin = '{tmp_path}'\nout = '{out}'", "[api]\nkye = 'x'"):
+        path.write_text(bad, encoding="utf-8")
+        with pytest.raises(service.ServiceError):
+            service.read_settings(path)
+
+
+def test_a_pdf_goes_from_one_folder_and_the_book_comes_out_in_the_other(place):
+    for name in ("books-in", "books-out"):
+        (place / name).mkdir()
+    (place / "books-in" / "Vorls.pdf").write_bytes(b"%PDF one")
+    os.utime(place / "books-in" / "Vorls.pdf", (1e9, 1e9))
+    s, c = make(place, folder_in=place / "books-in", folder_out=place / "books-out")
+    s.once()
+    assert "source" in stages(c, "vorls") and (place / "in" / "Vorls.pdf").exists()
+    assert (place / "books-out" / "vorls" / "source" / "vorls.md").exists() and "1 done" in (place / "books-out" / "index.html").read_text(encoding="utf-8")
+    assert not (place / "books-out" / "vorls" / "blocks.json").exists()
+
+
+def test_the_work_goes_on_when_the_drives_are_away_and_the_page_says_so(place):
+    put(place)
+    s, c = make(place, folder_in=place / "gone-in", folder_out=place / "gone-out")
+    s.once()
+    s.once()
+    page = (s.root / "index.html").read_text(encoding="utf-8")
+    assert "1 done" in page and page.count("is the drive attached?") == 2 and not (place / "gone-out").exists()
+
+
+def test_the_folders_may_not_hold_the_services_own(place):
+    for wrong in (dict(folder_in=place / "in"), dict(folder_out=place / "data" / "out"), dict(folder_out=place)):
+        with pytest.raises(service.ServiceError, match="may not hold one another"):
+            make(place, **wrong)
+    with pytest.raises(paths.DataDirError):
+        make(place, folder_out=paths.REPO_ROOT / "out")
+
+
+def test_only_a_stage_that_asks_a_model_is_given_the_key(place, monkeypatch):
+    given = {}
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(service.subprocess, "run", lambda argv, env, **k: given.update({argv[-1]: (env.get("ANTHROPIC_API_KEY"), "not-a-key" in " ".join(argv))}) or type("R", (), {"returncode": 0}))
+    s = service.Service(place / "data", place / "in", service.Settings(api_key="not-a-key"))
+    for stage in ("extract", "ocr", "source", "outline", "outline-collect"):
+        s.run("vorls", stage, [stage])
+    assert given == {"extract": (None, False), "ocr": (None, False), "source": (None, False), "outline": ("not-a-key", False), "outline-collect": ("not-a-key", False)}

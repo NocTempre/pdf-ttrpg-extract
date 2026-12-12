@@ -1960,3 +1960,40 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - Before the repository is public: every version of every file and every commit message was searched. No name, address, path, key, or purchaser's line of the owner's. Against the stored books, the longest run of words shared is ten, a stock phrase. The local compute guide named the owner's machines, and three entries here told of them (D63, D64, D112): those words are taken out, at the owner's request and against this log's rule that entries are not changed.
 - Rejected: installing the card's driver without asking; taking "the card is seen" for "the card works".
 - Cost: no model call.
+
+## 2026-12-12 — D119: The container script clears the distribution's NVIDIA driver from the host first, and installs no kernel
+
+- What happened: the first run of D118's script on a real Proxmox host stopped while preparing the driver. The host already had Debian's NVIDIA 550 driver half installed. The script's `proxmox-default-headers` brought a newer kernel, whose package could not be set up because the 550 module does not build for it. The script then blamed a missing package source. D118 had tested it with stand-ins for `apt-get`, which accept anything.
+- Ruling: before the driver is installed, the distribution's NVIDIA packages are found by their source package, and what apt would remove with them is listed and asked about. The script stops if that holds anything of Proxmox, the boot loader, or storage. They are removed with `dpkg --purge`, which sets up nothing on the way, and then `dpkg --configure -a` finishes the rest. Half-installed packages that are not the driver's stop the script before it changes anything.
+- Headers are installed by kernel version, and nothing is installed that apt's own dry run says would bring or change a kernel.
+- The driver is built for the newest installed kernel as well as the running one. If that fails, the script says so and names the command that keeps the running kernel.
+- `nova_core` is turned off along with `nouveau`: users report that it takes the card first on 7.0 kernels.
+- The driver's version stands. NVIDIA's open modules stopped building on Proxmox 7.0.14-20 and later with 615; the fix is in the published source of 620.73.04, read for this entry.
+- Tested with the real `apt` and `dpkg` in a throwaway copy of an Ubuntu system, with packages made for it that fail as the host's did. The old script fails there as it did on the host, and the new one, run on what that left, ends with nothing half installed. Also: the removal refused by the user, a clean host, a removal that would take `proxmox-ve`, another package half installed, and a driver that does not build for the next kernel.
+- NOT tested: the driver's build against Proxmox's headers, and everything after it, on a real host.
+- Cost: no model call.
+
+## 2026-12-12 — D120: The folders a person uses and the API key are settings; the service copies between a drive and its own disk
+
+- The owner wants to "point it at a network drives for in and out", asked how to give it the API key, and then: "Shouldn't these both just be configs?" The rest is the session's.
+- Ruling: `[folders]` `in` and `out`, and `[api]` `key`, in the one settings file. All three may be left out, and then nothing changes.
+- The service works on its own disk and copies (`folders.py`): PDFs from `in` to the inbox at the start of a pass, and what is made to be read to `out` after each book. No stage reads or writes over the network. With the drive away the work goes on, the status page says so, and the copying is made up for later.
+- Neither folder is ever made. A drive that is not attached leaves an empty folder, and making `in` or `out` there would fill the machine's own disk. Nothing is deleted on either side.
+- A PDF is taken when its own time is two minutes old or it has not changed since the pass before. What was sent is recorded beside the service's other records, so an unchanged library costs no look at the drive.
+- `in` and `out` may not hold one another, since an SRD's PDF would come back in as a book, and may not hold or lie in the service's own folders. `out` may not lie in this repository.
+- The key is given only to the stages that ask a model, as an environment variable of that process. It is never printed. The installer makes the settings file readable by root and the service alone, and adds the new sections, commented out, to settings written before.
+- The container may also serve its own folders as drives with Samba; the guide has the configuration. It was NOT tested: no SMB server was at hand. Neither was a drive from another machine.
+- Tested: 12 new tests, and the service itself on two small books from one folder to another, twice, then with both folders gone.
+- Rejected: a job on the host that copies, which is a second thing to set up outside the settings; reading the PDFs where they lie on the drive.
+- Cost: no model call.
+
+## 2026-12-12 — D121: The service has a web page with a few buttons, and starts nothing on an almost full disk
+
+- The owner asked for "some sort of processing dashboard, probably built on bokeh?" and a "webui for managing the service".
+- Ruling: `panel.py`, served by the service itself from the standard library at the port in `[panel]`: what runs and for how long, OCR pages read, every book's state, money held, disk left, the log. Buttons: pause, try again, do next, leave out. The requests are kept in a file, so a restart keeps them.
+- Rejected: Bokeh. It draws charts, and this is a table with buttons; it would add a pinned package and a second program. The case for it is charts of speed or spend over time, which nobody has asked for yet.
+- The page shows no book text and serves no file of a book. No button changes a limit on spend. There is no login. A request that changes something needs a header another site's page cannot send, and the page answers only to an address or a home network's name.
+- A pause takes effect after the stage that runs. No money is put aside while paused.
+- No stage starts with less than 2 GB free. A library copied to a machine filled its system disk.
+- Tested: 13 new tests, and the page in a browser on a running service with made-up books.
+- Cost: no model call.

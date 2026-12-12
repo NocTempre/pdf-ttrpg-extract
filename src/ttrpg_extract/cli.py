@@ -1562,22 +1562,27 @@ def cmd_abbreviations(args: argparse.Namespace, root: Path) -> int:
 
 def cmd_serve(args: argparse.Namespace, root: Path) -> int:
     """Watch a folder and move every PDF in it through the pipeline (D112)."""
-    import time
-
-    from . import service
+    from . import panel, service
 
     try:
         settings = service.read_settings(Path(args.settings) if args.settings else None)
         with service.only_one(root):
             worker = service.Service(root, Path(args.inbox), settings)
             worker.retry = args.retry
+            if settings.panel_port and not args.once:
+                try:
+                    panel.start(worker, settings.panel_port)
+                    _say(f"web page: port {settings.panel_port}")
+                except OSError as error:  # the books do not need it
+                    _say(f"no web page: port {settings.panel_port}: {error.strerror}")
             while True:
                 books = worker.once()
                 if args.once:
                     _say(f"{len(books)} book(s): " + (", ".join(f"{b.alias or b.pdf.name} {b.state}" for b in books) or "none"))
                     _say(f"status: {root / 'index.html'}")
                     return EXIT_GATE if any(b.needs_you for b in books) else EXIT_OK
-                time.sleep(args.every)
+                worker.control.wake.wait(args.every)
+                worker.control.wake.clear()
     except service.ServiceError as error:
         _say(f"REFUSED: {error}")
         return EXIT_REFUSED

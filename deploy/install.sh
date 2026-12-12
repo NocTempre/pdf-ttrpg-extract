@@ -43,7 +43,14 @@ if "$home/.venv/bin/pip" show -q "$other" 2>/dev/null; then "$home/.venv/bin/pip
 mkdir -p "$data/inbox" "$data/data" "$etc"
 # Only the folders themselves: what is in a bind-mounted folder keeps its owner.
 chown ttrpg:ttrpg "$data/inbox" "$data/data" || echo "could not take $data: on the host, chown the bind-mounted folder to $((100000 + uid))" >&2
-[ -f "$etc/settings.toml" ] || install -m 0644 "$home/deploy/settings.example.toml" "$etc/settings.toml"
+[ -f "$etc/settings.toml" ] || cp "$home/deploy/settings.example.toml" "$etc/settings.toml"
+# Sections that came after this machine's settings were written are added at the end, as the example has them.
+for section in folders api panel; do
+    grep -q "^\[$section\]" "$etc/settings.toml" || { echo; sed -n "/^\[$section\]/,/^$/p" "$home/deploy/settings.example.toml"; } >>"$etc/settings.toml"
+done
+# The file may hold the API key: root writes it, the service reads it, nobody else.
+chown root:ttrpg "$etc/settings.toml"
+chmod 0640 "$etc/settings.toml"
 if [ "$card" = yes ]; then
     # Both programs are made to work on the card, as the service's user, before the settings name it.
     if runuser -u ttrpg -- env HOME=/home/ttrpg "$home/.venv/bin/python" "$home/deploy/check_card.py"; then

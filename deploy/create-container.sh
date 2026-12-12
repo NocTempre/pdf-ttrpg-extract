@@ -40,28 +40,89 @@ driver_file() {  # NVIDIA's installer for version $1, kept on the host
     say "$file"
 }
 
+unfinished() { dpkg-query -W -f='${db:Status-Abbrev}|${Package}\n' 2>/dev/null | awk -F'|' '$1 !~ /^(ii|hi|rc|un|pn) ?$/ { print $2 }'; }
+packaged_driver() {  # the distribution's own NVIDIA driver packages, whole or half installed
+    dpkg-query -W -f='${db:Status-Abbrev}|${source:Package}|${Package}\n' 2>/dev/null | awk -F'|' '
+        $1 !~ /^(rc|un|pn)/ && ($2 ~ /^nvidia-(graphics-drivers|open-gpu-kernel-modules|modprobe|persistenced|settings|xconfig|support)/ || $3 == "glx-alternative-nvidia") { print $3 }'
+}
+kernels() { dpkg-query -W -f='${db:Status-Abbrev}|${Package}\n' 'proxmox-kernel-*-pve*' 2>/dev/null | sed -n -E 's/^ii ?\|proxmox-kernel-(.*-pve)(-signed)?$/\1/p' | sort -uV; }
+would() { LC_ALL=C apt-get -s "$@" 2>/dev/null | awk -v verb="$verb" '$1 ~ "^(" verb ")$" { print $2 }' | sort -u; }
+
+clear_packages() {  # leaves the host with no half-installed package and no driver of the distribution's
+    local old gone bad
+    old=$(packaged_driver || true)
+    bad=$(unfinished || true)
+    if [ -z "$old" ]; then
+        [ -z "$bad" ] || stop "Nothing was changed. These packages of the host are half installed: $(echo $bad). Finish them first (dpkg --configure -a), then run this again."
+        return 0
+    fi
+    # Its module has to go before anything else: while it fails to build, no kernel package can be set up either.
+    gone=$(verb='Remv|Purg' would purge $old || true)
+    [ -n "$gone" ] || stop "Nothing was changed. apt could not say what removing the old driver would take with it; see: apt-get -s purge $(echo $old)"
+    if grep -qE '^(proxmox|pve|qemu|lxc|ceph|zfs|corosync|libpve|grub|systemd|linux-image)' <<<"$gone"; then
+        stop "Nothing was changed. Removing the old driver would also remove packages this host needs: $(echo $gone)"
+    fi
+    say ""
+    say "The distribution's NVIDIA driver is on this host and does not run. It has to be removed first:"
+    say "  $(echo $gone)"
+    bad=$(grep -vxF "$gone" <<<"$bad" | xargs || true)
+    [ -z "$bad" ] || say "Then these, left half installed, are finished: $bad"
+    agree "Remove it?" || stop "Nothing was changed. NVIDIA=no makes the container without the card."
+    DEBIAN_FRONTEND=noninteractive dpkg --purge $gone || stop "The old driver could not be removed; the lines above say why. Do not restart this host until 'dpkg --audit' prints nothing."
+    DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true
+    bad=$(unfinished)
+    [ -z "$bad" ] || stop "Still half installed: $(echo $bad). The lines above say why. Do not restart this host until 'dpkg --audit' prints nothing."
+    say "The old driver is gone and no package is half installed."
+}
+
+add_packages() {  # installs these, and refuses when apt would bring or change a kernel with them
+    local extra
+    extra=$(verb=Inst would install --no-install-recommends "$@" | grep -E '^(proxmox-kernel|pve-kernel|linux-image|proxmox-default-kernel)' || true)
+    [ -z "$extra" ] || { say "(not installed, since it would change this host's kernel: $*)"; return 1; }
+    DEBIAN_FRONTEND=noninteractive apt-get install -q -y --no-install-recommends "$@"
+}
+
 install_host_driver() {
-    local version=${DRIVER:-620.73.04} file
+    local version=${DRIVER:-620.73.04} file running next kernel
+    running=$(uname -r)
     say ""
     say "This host has an NVIDIA card ($slot) and no working NVIDIA driver (in use: ${bound:-none})."
-    say "Installing driver $version builds a module for this kernel and later ones (DKMS) and turns nouveau off."
-    say "Running guests go on. If nouveau is in use now, the host has to be restarted once, by you."
+    say "Installing driver $version builds a module for the installed kernels (DKMS) and turns nouveau and nova off."
+    say "No kernel is installed or changed. Running guests go on. If nouveau or nova is in use now, the host has to be restarted once, by you."
     agree "Install it on this host?" || stop "Nothing was changed. NVIDIA=no makes the container without the card."
     if command -v mokutil >/dev/null && mokutil --sb-state 2>/dev/null | grep -qi 'enabled'; then
         stop "Secure Boot is on, and this host would refuse the unsigned module. Turn it off, or install a signed driver, and run this again."
     fi
+    clear_packages
     apt-get update -q || say "(a package source could not be read; going on with the others)"
-    apt-get install -q -y "proxmox-headers-$(uname -r)" proxmox-default-headers dkms build-essential pkg-config ||
-        stop "The kernel headers are not offered. Add the pve-no-subscription source (node > Updates > Repositories) and run this again."
+    add_packages "proxmox-headers-$running" dkms build-essential pkg-config ||
+        stop "The tools that build the driver could not be installed; the lines above say why. If apt does not know proxmox-headers-$running, add the pve-no-subscription source (node > Updates > Repositories)."
+    # The kernel the next start will use is often a newer one than the one running now.
+    next=$(kernels | tail -1 || true)
+    for kernel in $(kernels || true); do
+        if [ "$kernel" != "$running" ] && [ "$kernel" = "$next" ]; then add_packages "proxmox-headers-$kernel" || true; fi
+    done
+    add_packages proxmox-default-headers || say "After a kernel update, install its proxmox-headers package too, or the driver is not built for it."
     file=$(driver_file "$version")
-    printf 'blacklist nouveau\noptions nouveau modeset=0\n' >/etc/modprobe.d/ttrpg-no-nouveau.conf
-    if [ "$bound" = nouveau ]; then
-        update-initramfs -u
+    printf 'blacklist %s\n' nouveau nova_core nova_drm >/etc/modprobe.d/ttrpg-no-nouveau.conf
+    echo 'options nouveau modeset=0' >>/etc/modprobe.d/ttrpg-no-nouveau.conf
+    update-initramfs -u -k all
+    case $bound in nouveau|nova*)
         say ""; say "Restart this host, then run the same line again: it goes on from here."
-        exit 0
-    fi
-    sh "$file" --silent --dkms || stop "The driver did not install; see /var/log/nvidia-installer.log"
+        exit 0 ;;
+    esac
+    sh "$file" --silent --dkms || stop "The driver did not install; see /var/log/nvidia-installer.log. The host is as it was, without a driver."
     [ -n "$(driver_version)" ] || stop "The driver is installed and does not see the card; see dmesg. With an external dock, check that it has power."
+    if [ -n "$next" ] && [ "$next" != "$running" ]; then
+        dkms install "nvidia/$version" -k "$next" || true
+        if [[ $(dkms status "nvidia/$version" -k "$next") == *installed* ]]; then
+            say "The driver is also built for $next, the kernel of the next start."
+        else
+            say ""
+            say "WARNING: the driver does not build for $next, the kernel of the next start. After a restart the container would not start."
+            say "To keep the kernel that runs now: proxmox-boot-tool kernel pin $running"
+        fi
+    fi
 }
 
 find_card() {  # sets card, version
@@ -186,6 +247,7 @@ main() {
     say ""
     say "Container $ctid is running at $(run 'hostname -I' | awk '{print $1}')."
     say "Put PDFs in $data/inbox on this host; $data/data/index.html says where each book stands."
+    say "To get a shell in it: pct enter $ctid, on this host. No password is set; 'passwd' in that shell sets root's, for the web console."
     say "To update later: pct exec $ctid -- bash -c 'git -C $home pull -q && bash $home/deploy/install.sh'"
 }
 
