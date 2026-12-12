@@ -422,7 +422,7 @@ def cmd_tag(args: argparse.Namespace, root: Path) -> int:
     version = prompt.PROMPT_VERSION
     requests = store.read_jsonl(_requests_path(root, args.book, version), PageRequest)
     batch_file = _batch_path(root, args.book, version)
-    worker = tagger.AnthropicBatchTagger(args.model, effort=args.effort)
+    worker = tagger.AnthropicBatchTagger(args.model, effort=args.effort, **({"max_tokens": args.max_tokens} if args.max_tokens else {}))
 
     if args.collect:
         if not batch_file.exists():
@@ -2029,6 +2029,7 @@ def _parser() -> argparse.ArgumentParser:
         choices=("low", "medium", "high", "xhigh", "max"),
         help="how hard the model works; omitted, the model's own default applies",
     )
+    sp.add_argument("--max-tokens", type=int, default=None, help="output cap of one request; a response cut at the cap is discarded and still billed")
     sp.add_argument("--yes-spend", action="store_true", help="confirm that book text is sent and tokens are spent")
     sp.add_argument("--collect", action="store_true", help="fetch the results of the submitted batch")
     sp.add_argument("--force", action="store_true")

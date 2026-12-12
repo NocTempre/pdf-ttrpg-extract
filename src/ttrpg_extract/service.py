@@ -20,8 +20,8 @@ A book waits, and the others go on, when:
 Spending. Book text is sent to a model only when the settings name a model for
 the stage and a limit in dollars, and the limit holds the most the batch could
 cost beside everything already spent or out. With no limit nothing is ever
-sent. The limit in the settings file is the owner's go-ahead on spend; there
-is no other switch, and no default.
+sent. The limit is the owner's go-ahead on spend: it is given in the settings
+file or on the web page behind its password, and has no default.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ import tomllib
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import folders, ocr, outline, paths, store, tagger
@@ -61,6 +61,24 @@ ROOM = 2e9
 """Bytes kept free on the disk. No stage is started with less: a full disk stops more than this service."""
 
 
+FEATURES = {
+    "outline": "Where each book's parts begin",
+    "tag": "Game mechanics: where each is defined and used",
+    "parts": "The parts of each rule",
+    "ties": "Amounts: what each is of, and when it holds",
+}
+"""What a model is asked, each by the command of that name, and said for a person."""
+
+PRICES = {"claude-haiku-5-5": (0.05, 0.25), "claude-sonnet-5-5": (1.0, 5.0), "claude-opus-5-5": (2.0, 10.0)}
+"""Dollars a million tokens in and out at batch prices, as published on 2026-11-03. The settings' prices go before these."""
+
+TAG_TOKENS = 10_000
+"""Output cap of one tag request. The money put aside is sized on it; a page took about 650 in the runs so far."""
+
+SWEEP, POLL = 600.0, 300.0
+"""Seconds between looks at what to send and collect while books are worked on, and between two questions about one batch."""
+
+
 class ServiceError(ValueError):
     """The settings cannot be used, or another service holds the data directory."""
 
@@ -79,6 +97,9 @@ class Settings:
     ocr_threads: int = 0  # 0: the engine's own choice
     ocr_device: str = "cpu"
     outline_model: str = ""  # no model: the stage is left out
+    tag_model: str = ""
+    parts_model: str = ""
+    ties_model: str = ""
     limit_usd: float = 0.0  # all spending, ever, of this data directory
     book_limit_usd: float = 0.0  # of one book; 0: only the limit above
     prices: Mapping[str, tuple[float, float]] = field(default_factory=dict)  # model -> dollars a million tokens, in and out
@@ -86,6 +107,7 @@ class Settings:
     folder_in: Path | None = None  # where PDFs are put, when it is not the inbox itself
     folder_out: Path | None = None  # where finished books are copied to
     panel_port: int = 0  # the web page; 0: none
+    panel_password: str = field(default="", repr=False)  # without one the page cannot change models or money
     api_key: str = field(default="", repr=False)  # given to the stages that ask a model, and never printed
 
     def __post_init__(self) -> None:
@@ -95,8 +117,9 @@ class Settings:
             raise ServiceError(f"ocr_device is {self.ocr_device!r}; it is cpu or cuda")
         if self.limit_usd < 0 or self.book_limit_usd < 0:
             raise ServiceError("a limit in dollars is below zero")
-        if self.outline_model and self.limit_usd and self.outline_model not in self.prices:
-            raise ServiceError(f"no price is given for {self.outline_model}: a batch of it cannot be held to the limit")
+        for model in (self.model(feature) for feature in FEATURES):
+            if model and self.limit_usd and self.price(model) is None:
+                raise ServiceError(f"no price is given for {model}: a batch of it cannot be held to the limit")
         for name, folder in (("in", self.folder_in), ("out", self.folder_out)):
             if folder is not None and not folder.is_absolute():
                 raise ServiceError(f"the {name!r} folder is given as {str(folder)!r}: write the whole path, as the machine the service runs on sees it")
@@ -109,13 +132,24 @@ class Settings:
                 raise ServiceError(f"the short name given for {name!r} cannot be used: {error}") from error
 
 
+    def model(self, feature: str) -> str:
+        """The model asked for a feature; '': the feature is off."""
+        return getattr(self, f"{feature}_model")
+
+    def price(self, model: str) -> tuple[float, float] | None:
+        return self.prices.get(model) or PRICES.get(model)
+
+
+CHOICES = ("limit_usd", "book_limit_usd", *(f"{feature}_model" for feature in FEATURES))
+"""The settings the web page can change."""
+
 _KEYS = {
     "": {"device", "ocr", "ocr_threads", "ocr_device"},
-    "models": {"outline"},
+    "models": set(FEATURES),
     "budget": {"limit_usd", "book_limit_usd"},
     "folders": {"in", "out"},
     "api": {"key"},
-    "panel": {"port"},
+    "panel": {"port", "password"},
     "prices": None,
     "aliases": None,
 }
@@ -149,7 +183,7 @@ def read_settings(path: Path | None) -> Settings:
         ocr=bool(top.get("ocr", True)),
         ocr_threads=int(top.get("ocr_threads", 0)),
         ocr_device=str(top.get("ocr_device", "cpu")),
-        outline_model=str(data.get("models", {}).get("outline", "")),
+        **{f"{feature}_model": str(data.get("models", {}).get(feature, "")) for feature in FEATURES},
         limit_usd=float(budget.get("limit_usd", 0.0)),
         book_limit_usd=float(budget.get("book_limit_usd", 0.0)),
         prices=prices,
@@ -157,6 +191,7 @@ def read_settings(path: Path | None) -> Settings:
         folder_in=Path(places["in"]) if places.get("in") else None,
         folder_out=Path(places["out"]) if places.get("out") else None,
         panel_port=int(data.get("panel", {}).get("port", 0)),
+        panel_password=str(data.get("panel", {}).get("password", "")),
         api_key=str(data.get("api", {}).get("key", "")).strip(),
     )
 
@@ -197,7 +232,7 @@ class Purse:
         return sum(self._cost(r) for r in self.rows().values() if book in (None, r["book"]))
 
     def at_most(self, model: str, size: Mapping[str, int], max_tokens: int) -> float:
-        into, out = self.settings.prices[model]
+        into, out = self.settings.price(model) or (0.0, 0.0)
         return (size["total_chars"] / CHARS_PER_TOKEN * into + size["requests"] * max_tokens * out) / 1e6
 
     def why_not(self, book: str, model: str, usd: float) -> str:
@@ -220,7 +255,7 @@ class Purse:
         row = self.rows().get(ident)
         if row is None or "usd" in row or not usage:
             return
-        into, out = self.settings.prices.get(str(row["model"]), (0.0, 0.0))
+        into, out = self.settings.price(str(row["model"])) or (0.0, 0.0)
         # Writing a cache costs at most twice the plain price; reading one is counted at the plain price.
         read = usage.get("input_tokens", 0) + usage.get("cache_read_input_tokens", 0) + 2 * usage.get("cache_creation_input_tokens", 0)
         if into or out:
@@ -399,8 +434,15 @@ class Service:
         self.books: list[Book] = []
         self.before: dict[str, str] = {}  # how far each book was on the pass before
         self.needs: dict[str, str] = {}
+        self.sizes: dict[tuple[str, str, int], tuple[dict[str, int], int]] = {}
+        self.polled: dict[Path, float] = {}
+        self.poll_every, self.swept = POLL, 0.0
+        self.answers = {feature: [0, 0] for feature in FEATURES}  # books answered, books whose batch is out
+        self.from_file = {key: getattr(settings, key) for key in CHOICES}
+        self.choices: dict[str, object] = {}
         self.register = Register(root)
         self.purse = Purse(root / HOME / "spend.jsonl", settings)
+        self._kept_choices()
         self.retry = False
         for name, folder in (("in", settings.folder_in), ("out", settings.folder_out)):
             if folder is None:
@@ -413,6 +455,45 @@ class Service:
         self.inward = folders.Inward(settings.folder_in, inbox) if settings.folder_in else None
         self.outward = folders.Outward(root, settings.folder_out, root / HOME / "sent.json") if settings.folder_out else None
         self.away: dict[str, str] = {}  # what is wrong with the two folders, for the status page
+
+    # -- what the web page chose -----------------------------------------
+
+    def _kept_choices(self) -> None:
+        """Take up the choices made on the page before a restart. A choice
+        stands while the settings file says what it said when it was made: a
+        value changed in the file since goes before it."""
+        path = self.root / HOME / "choices.json"
+        kept: dict = store.read_json(path) if path.exists() else {}  # type: ignore[assignment]
+        stands = {k: v["value"] for k, v in kept.items() if k in CHOICES and v["file"] == self.from_file[k]}
+        try:
+            self.settings = self.purse.settings = replace(self.settings, **stands)
+            self.choices = stands
+        except ServiceError as error:
+            self.say(f"the choices made on the web page are left aside: {error}")
+
+    def choose(self, changes: Mapping[str, object]) -> None:
+        """Change models and limits, as asked on the page. Refused whole or taken whole."""
+        clean: dict[str, object] = {}
+        for key, value in changes.items():
+            if key not in CHOICES:
+                raise ServiceError("no such setting")
+            if key.endswith("_usd"):
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 10_000:
+                    raise ServiceError("a limit is a number of dollars from 0 to 10000")
+                clean[key] = float(value)
+            else:
+                if not isinstance(value, str) or (value and self.settings.price(value) is None):
+                    raise ServiceError("no price is known for that model")
+                clean[key] = value
+        merged = {**self.choices, **clean}
+        self.settings = self.purse.settings = replace(self.settings, **merged)  # type: ignore[arg-type]
+        self.choices = merged
+        path = self.root / HOME / "choices.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        store.write_json(path, {k: {"value": v, "file": self.from_file[k]} for k, v in merged.items()})
+        self.say("set on the web page: " + ", ".join(f"{k} {v if v != '' else 'off'}" for k, v in clean.items()))
+        self.swept = 0.0
+        self.control.wake.set()
 
     # -- the inbox -------------------------------------------------------
 
@@ -534,6 +615,7 @@ class Service:
         answered = self._outline(book, _mtime(blocks, profile))
         if book.waits:
             return
+        self._asks(book)
         manifest = paths.source_dir(root, alias) / f"{alias}.manifest.json"
         made_from = _mtime(blocks, profile, *answered, *self._stored_tags(alias))
         if _mtime(manifest) < made_from:
@@ -550,7 +632,128 @@ class Service:
     def _stored_tags(self, alias: str) -> list[Path]:
         """Collected answers of runs made by hand or by a later stage: `source` reads them all."""
         home = paths.book_dir(self.root, alias)
-        return [p for folder in ("tags", "audience", "parts", "ties", "srd") for p in (home / folder).rglob("*.json*")] if home.is_dir() else []
+        return [p for folder in ("tags", "audience", "parts", "ties", "srd") for p in (home / folder).rglob("*.json*") if p.name not in ("requests.jsonl", "batch.json")] if home.is_dir() else []
+
+    # -- what a model is asked beyond the outline ------------------------
+
+    def _note(self, book: Book, about: str, text: str) -> None:
+        book.notes[:] = [n for n in book.notes if not n.startswith(about)] + ([f"{about}: {text}"] if text else [])
+
+    def _size(self, alias: str, feature: str, reads: int) -> tuple[dict[str, int], int]:
+        """(what the batch would send, its output cap). The outline may leave
+        blocks out of it, so this is the most."""
+        from . import modelparts, modelties, prompt
+        from .models import PageRequest
+
+        key = (alias, feature, reads)
+        if key not in self.sizes:
+            if feature == "tag":
+                size = tagger.estimate(store.read_jsonl(paths.tags_dir(self.root, alias, prompt.PROMPT_VERSION) / "requests.jsonl", PageRequest)), TAG_TOKENS
+            else:
+                kind = {"parts": modelparts, "ties": modelties}[feature]
+                cal = Calibration(store.load_blocks(self.root, alias), store.load_profile(self.root, alias))
+                size = tagger.estimate(kind.build_requests(cal), kind.spec()), kind.DEFAULT_MAX_TOKENS
+            self.sizes[key] = size
+        return self.sizes[key]
+
+    def _asks(self, book: Book) -> None:
+        """Send what the settings name a model for, and collect what has been
+        answered. A book answered before, by any run, is not asked again.
+        Nothing waits for it: `source` is made again when an answer comes."""
+        from . import prompt
+
+        root, alias = self.root, book.alias
+        blocks, profile = paths.blocks_path(root, alias), paths.profile_path(root, alias)
+        if not (blocks.exists() and profile.exists()):
+            return
+        reads, home, out = _mtime(blocks, profile), paths.book_dir(root, alias), []
+        for feature, folder in (("tag", "tags"), ("parts", "parts"), ("ties", "ties")):
+            deep = "*/" if feature == "tag" else "*/*/"
+            if any((home / folder).glob(f"{deep}raw.jsonl")):
+                continue
+            sent = next(iter(sorted((home / folder).glob(f"{deep}batch.json"))), None)
+            if sent is not None:
+                if not self._collect(book, feature, sent):
+                    out.append(feature)
+                continue
+            model = self.settings.model(feature)
+            if not model or self.halt():
+                continue
+            if not self.settings.limit_usd:
+                self._note(book, f"no {feature}", "no limit is set, so nothing is sent")
+                continue
+            if feature != "tag" and not any((home / "outline").glob("*/*/raw.jsonl")):
+                self._note(book, f"no {feature}", "it goes by the book's outline, and there is none")
+                continue
+            if self.stopped(book, feature, reads):
+                book.waits = False
+                continue
+            asked = paths.tags_dir(root, alias, prompt.PROMPT_VERSION) / "requests.jsonl"
+            if feature == "tag" and _mtime(asked) < reads and not self.do(book, "requests", ["requests", "--book", alias, "--all"], reads):
+                book.waits = False
+                continue
+            size, cap = self._size(alias, feature, reads)
+            usd = self.purse.at_most(model, size, cap)
+            why = self.purse.why_not(alias, model, usd)
+            self._note(book, f"no {feature}", why)
+            if why:
+                continue
+            ident = f"{feature}/{alias}/{model}"
+            ident = f"{ident}/{1 + sum(i.startswith(ident + '/') for i in self.purse.rows())}"
+            self.purse.reserve(ident, alias, feature, model, usd)
+            command = [feature, "--book", alias, "--model", model, "--max-tokens", str(cap), "--yes-spend", *([] if feature == "tag" else ["--all"])]
+            went = self.do(book, feature, command, reads, halts=False)
+            sent = next(iter(sorted((home / folder).glob(f"{deep}batch.json"))), None)
+            if went and sent is not None:
+                store.write_json(sent, {**store.read_json(sent), "spend_id": ident})  # type: ignore[dict-item]
+                self.polled[sent] = time.time()
+                out.append(feature)
+                continue
+            # As for the outline: a refusal sends nothing, and after a crash the money stays counted.
+            if sent is None and self._failed(alias).get(feature, {}).get("refused"):
+                self.purse.release(ident)
+            book.waits = False
+        self._note(book, "sent to a model, no answer yet", ", ".join(out))
+
+    def _collect(self, book: Book, feature: str, sent: Path) -> bool:
+        """Ask about one batch, at most every few minutes; True when its answers are stored."""
+        if time.time() - self.polled.get(sent, 0.0) < self.poll_every:
+            return False
+        self.polled[sent] = time.time()
+        batch: dict = store.read_json(sent)  # type: ignore[assignment]
+        run = [] if feature == "tag" else ["--run", sent.parent.name]
+        stage = f"{feature}-collect"
+        if self.run(book.alias, stage, [feature, "--book", book.alias, "--model", str(batch.get("model", "")), *run, "--collect"]) == EXIT_OK:
+            self.purse.settle(str(batch.get("spend_id", "")), store.read_json(sent).get("usage"))  # type: ignore[union-attr]
+            self.say(f"{book.alias}: {feature} answered")
+            return True
+        why = self._why(book.alias, stage, EXIT_REFUSED)
+        if why.startswith("REFUSED"):
+            book.needs_you = why
+        return False
+
+    def sweep(self) -> None:
+        """Send and collect for every book, so that no batch waits for a long stage of another book."""
+        self.swept = time.time()
+        first = self.control.first
+        for book in sorted(self.books, key=lambda b: first.index(b.alias) if b.alias in first else len(first)):
+            if not book.alias or book.alias in self.control.skip or self.control.paused:
+                continue
+            try:
+                self._asks(book)
+            except Exception as error:  # one book's trouble is not the others'
+                book.needs_you = f"{type(error).__name__}: {str(error)[:200]}"
+        self._count()
+
+    def _count(self) -> None:
+        for feature, folder in (("outline", "outline"), ("tag", "tags"), ("parts", "parts"), ("ties", "ties")):
+            deep, got, out = "*/" if feature == "tag" else "*/*/", 0, 0
+            for book in self.books:
+                if book.alias:
+                    home = paths.book_dir(self.root, book.alias) / folder
+                    answered = any(home.glob(f"{deep}raw.jsonl"))
+                    got, out = got + answered, out + (not answered and any(home.glob(f"{deep}batch.json")))
+            self.answers[feature] = [got, out]
 
     def _outline(self, book: Book, reads: int) -> list[Path]:
         """Ask a model where the book's parts begin, or collect its answer.
@@ -573,7 +776,7 @@ class Service:
                 book.waits = False
                 return []
             cal = Calibration(store.load_blocks(self.root, book.alias), store.load_profile(self.root, book.alias))
-            usd = self.purse.at_most(model, tagger.estimate([outline.build_request(cal, (), ())], spec), OUTLINE_TOKENS) if model in self.settings.prices else 0.0
+            usd = self.purse.at_most(model, tagger.estimate([outline.build_request(cal, (), ())], spec), OUTLINE_TOKENS)
             why = self.purse.why_not(book.alias, model, usd)
             if why:
                 book.notes.append(f"no outline: {why}")
@@ -617,6 +820,7 @@ class Service:
                 books[alias] = Book(alias, pdf)
         self.books = list(books.values())
         self.write_status(self.books)
+        self.sweep()
         left = list(self.books)
         while left:
             book = self.control.take(left)
@@ -633,7 +837,10 @@ class Service:
                 self.control.finished(book.alias)
                 self.write_status(list(books.values()))
             self._send(book.alias)
+            if time.time() - self.swept > SWEEP:
+                self.sweep()
         self.retry = False
+        self._count()
         self.write_status(list(books.values()))
         self._send(None)
         return list(books.values())
@@ -697,7 +904,7 @@ class Service:
         os.replace(tmp, self.root / "index.html")
 
 
-ASKS_A_MODEL = ("outline", "outline-collect")
+ASKS_A_MODEL = tuple(f"{feature}{end}" for feature in FEATURES for end in ("", "-collect"))
 """The stages that are given the settings' API key."""
 
 OUTLINE_TOKENS = 8000

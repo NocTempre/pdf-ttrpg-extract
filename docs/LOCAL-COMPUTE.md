@@ -168,7 +168,9 @@ On a machine made another way (it needs Python 3.12 or later), put a checkout at
 
 ### The web page
 
-`http://ADDRESS:8080` shows what runs, every book's state, the money held and the disk left, and has buttons to pause, try again, do next, and leave a book out. A pause takes effect after the step that runs. The page shows no book text and cannot raise the limit on spend. It has no login, so keep it inside a home network. `port = 0` under `[panel]` in the settings turns it off.
+`http://ADDRESS:8080` shows what runs, every book's state, the money held and the disk left, and has buttons to pause, try again, do next, and leave a book out. A pause takes effect after the step that runs. The page shows no book text.
+
+Under "Models and spending" it sets which model is asked for what, and the limit in dollars. It can do so only with a password under `[panel]` in the settings; the installer makes one up and prints it, and any user name will do. What is set there goes before the settings file until that value is changed in the file. The page is plain HTTP, so keep it inside a home network. `port = 0` under `[panel]` in the settings turns it off.
 
 ### In and out on network drives
 
@@ -216,7 +218,7 @@ The service copies between those folders and its own disk, so it goes on when th
 Nothing is sent to a model until both are done, and the limit is the go-ahead on spend:
 
 1. Put the API key in `/etc/ttrpg-extract/settings.toml`, as `key` under `[api]`. Only root and the service can read that file. A key in `/etc/ttrpg-extract/anthropic-api-key.txt` is used when the settings hold none.
-2. In the same file name the outline's model, give its batch price, and set `limit_usd`. Then `systemctl restart ttrpg-extract`.
+2. On the web page, under "Models and spending", choose a model for each thing to be asked and set the limit. Or name them in the settings file under `[models]` and `[budget]`, then `systemctl restart ttrpg-extract`.
 
 A batch goes out only if the most it could cost fits under what is left of the limit, counting every batch still out at its most. What was spent is in `/srv/ttrpg/data/_service/spend.jsonl`. Books done without the model get their outline, and their document again, once there is room.
 

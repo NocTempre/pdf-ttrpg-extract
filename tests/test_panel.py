@@ -117,3 +117,45 @@ def test_the_page_answers_and_refuses_what_another_site_could_send(place):  # no
 @pytest.mark.parametrize("host,near", [("192.0.2.7:8080", True), ("[::1]:8080", True), ("localhost:8080", True), ("books.lan", True), ("evil.example.com:8080", False), ("", False)])
 def test_only_an_address_or_a_home_name_opens_the_page(host, near):
     assert panel._near(host) is near
+
+
+def test_money_and_models_are_changed_only_with_the_password(place):  # noqa: F811
+    import base64
+
+    body = json.dumps({"action": "set", "changes": {"limit_usd": 12, "tag_model": "claude-opus-5-5"}}).encode()
+    for password in ("", "a word"):
+        s, _ = two(place, panel_password=password)
+        s.control.ask("pause", "", set())
+        s.once()
+        server = panel.start(s, 0, "127.0.0.1")
+
+        def ask(path, body=None, word=None, **headers):
+            if word is not None:
+                headers["Authorization"] = "Basic " + base64.b64encode(f"me:{word}".encode()).decode()
+            try:
+                with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}{path}", body, headers), timeout=10) as r:
+                    return r.status, r.read().decode()
+            except urllib.error.HTTPError as error:
+                return error.code, error.read().decode()
+
+        try:
+            if not password:
+                assert ask("/state")[0] == 200 and ask("/ask", body, **{"X-Panel": "1"})[0] == 403 and s.settings.limit_usd == 0
+                continue
+            assert [ask(p)[0] for p in ("/", "/state")] == [401, 401] and ask("/state", word="wrong")[0] == 401
+            assert ask("/ask", body, **{"X-Panel": "1"})[0] == 401 and ask("/ask", body, word=password)[0] == 403 and s.settings.limit_usd == 0
+            code, text = ask("/ask", body, word=password, **{"X-Panel": "1"})
+            assert code == 200 and s.settings.limit_usd == 12 and s.settings.tag_model == "claude-opus-5-5" and password not in text
+            assert ask("/ask", b'{"action":"set","changes":{"api_key":"x"}}', word=password, **{"X-Panel": "1"})[0] == 400
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def test_the_graphics_card_is_shown_when_there_is_one(monkeypatch):
+    monkeypatch.setattr(panel, "_card", [0.0, None])
+    monkeypatch.setattr(panel.subprocess, "run", lambda *a, **k: type("R", (), {"stdout": "87, 1500, 4096, 64\n"}))
+    assert panel.card() == {"busy": 87, "used_mb": 1500, "total_mb": 4096, "celsius": 64}
+    monkeypatch.setattr(panel, "_card", [0.0, None])
+    monkeypatch.setattr(panel.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError()))
+    assert panel.card() is None

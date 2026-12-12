@@ -48,6 +48,10 @@ chown ttrpg:ttrpg "$data/inbox" "$data/data" || echo "could not take $data: on t
 for section in folders api panel; do
     grep -q "^\[$section\]" "$etc/settings.toml" || { echo; sed -n "/^\[$section\]/,/^$/p" "$home/deploy/settings.example.toml"; } >>"$etc/settings.toml"
 done
+# The web page can change the limit on spend, so it gets a password of its own.
+if grep -q '^\[panel\]' "$etc/settings.toml" && ! grep -qE '^password *=' "$etc/settings.toml"; then
+    sed -i "/^\[panel\]/a password = \"$(python3 -c 'import secrets; print(secrets.token_hex(6))')\"" "$etc/settings.toml"
+fi
 # The file may hold the API key: root writes it, the service reads it, nobody else.
 chown root:ttrpg "$etc/settings.toml"
 chmod 0640 "$etc/settings.toml"
@@ -71,4 +75,6 @@ systemctl enable --quiet ttrpg-extract
 systemctl restart ttrpg-extract
 
 echo "running. Put PDFs in $data/inbox; open $data/data/index.html to see where each book stands."
+port=$(sed -n 's/^port *= *\([0-9]*\).*/\1/p' "$etc/settings.toml" | head -1)
+[ "${port:-0}" = 0 ] || echo "web page: http://$(hostname -I | cut -d' ' -f1):$port    password: $(sed -n 's/^password *= *"\(.*\)".*/\1/p' "$etc/settings.toml" | head -1)    (any user name)"
 echo "log: journalctl -u ttrpg-extract -f    settings: $etc/settings.toml (then: systemctl restart ttrpg-extract)"

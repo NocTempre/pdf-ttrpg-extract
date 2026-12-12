@@ -1997,3 +1997,18 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - No stage starts with less than 2 GB free. A library copied to a machine filled its system disk.
 - Tested: 13 new tests, and the page in a browser on a running service with made-up books.
 - Cost: no model call.
+
+## 2026-12-12 — D122: The service tags books, and its web page sets the models and the limit on spend behind a password
+
+- The owner asked whether the page can "adjust the spend limits, model selection, features llm is doing", and said "It should be able to tag too". This changes D121, where no button changed a limit, and D112, where the settings file was the only go-ahead on spend.
+- Three more features beside the outline, each by the command that was there: `tag`, `parts`, `ties`. A feature is on when a model is named for it. A book answered before, by any run, is not asked again. The audience step stays out: it is a trial, and its list is not ruled.
+- Nothing waits for a batch. The books are gone over before the long stages and every ten minutes between them, to send and to collect, so OCR of one book holds up no other book's batch. `source` is made again when an answer comes.
+- The most a batch could cost is put aside before it goes, as before. A tag request is now capped at 10,000 tokens out and not 16,000, which lets more books out at one time under one limit. The runs so far took about 650 a page.
+- Batch prices of Haiku, Sonnet and Opus 5.5 are built in, as published on 2026-11-03. These three have answered this tool's requests. A price in the settings goes before them.
+- The page: with a password in the settings it asks for it on every request and can change models and limits; without one it shows them only. The installer makes a password up. The key can be neither seen nor set on the page. The page asks once more before a limit with a model is saved, and names the sum. It is plain HTTP, for a home network.
+- A choice made on the page is kept beside the service's records and goes before the settings file, until that value is changed in the file.
+- The page also shows how busy the graphics card is, since a container's own graphs do not.
+- Sized, nothing sent: 97 books of the library hold no tags, 3,920 requests and 41.9 million characters. At 650 to 2,000 tokens out a page that is about $1 to $3 with Haiku, $23 to $50 with Sonnet and $46 to $99 with Opus, at 4 characters a token.
+- Not done: no batch was sent by this code; the repair of flagged pages from extraction, OCR and page image together is not built.
+- Tested: 7 new tests, the page in a browser with made-up books, and the installer's part on two earlier settings files.
+- Cost: no model call.

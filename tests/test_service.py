@@ -368,3 +368,106 @@ def test_only_a_stage_that_asks_a_model_is_given_the_key(place, monkeypatch):
     for stage in ("extract", "ocr", "source", "outline", "outline-collect"):
         s.run("vorls", stage, [stage])
     assert given == {"extract": (None, False), "ocr": (None, False), "source": (None, False), "outline": ("not-a-key", False), "outline-collect": ("not-a-key", False)}
+
+
+class Asks(Commands):
+    """The stand-in with the steps that ask a model beyond the outline."""
+
+    def _home(self, book, kind):
+        from ttrpg_extract import modelparts, modelties, prompt
+
+        if kind == "tag":
+            return paths.tags_dir(self.root, book, prompt.PROMPT_VERSION)
+        module, folder = {"parts": (modelparts, paths.parts_dir), "ties": (modelties, paths.ties_dir)}[kind]
+        return folder(self.root, book, module.spec().version, MODEL)
+
+    def _requests(self, book):
+        from ttrpg_extract import prompt
+        from ttrpg_extract.calibration import Calibration
+
+        cal = Calibration(store.load_blocks(self.root, book), store.load_profile(self.root, book))
+        self._home(book, "tag").mkdir(parents=True, exist_ok=True)
+        store.write_jsonl(self._home(book, "tag") / "requests.jsonl", prompt.build_requests(cal))
+
+    def __getattr__(self, name):
+        kind = name.removeprefix("_").removesuffix("_collect")
+        if kind not in ("tag", "parts", "ties"):
+            raise AttributeError(name)
+
+        def send(book):
+            store.write_json(self._home(book, kind) / "batch.json", {"batch_id": "b2", "model": MODEL})
+
+        def collect(book):
+            home = self._home(book, kind)
+            (home / "raw.jsonl").write_text("{}")
+            store.write_json(home / "batch.json", {**store.read_json(home / "batch.json"), "usage": self.usage})
+
+        return collect if name.endswith("_collect") else send
+
+
+def asking(place, **settings):
+    commands = Asks(place / "data")
+    s, c = make(place, commands, prices={MODEL: (1.0, 5.0)}, **{"limit_usd": 5.0, **settings})
+    s.poll_every = 0
+    return s, c
+
+
+def test_a_book_is_tagged_within_the_limit_and_its_document_made_again(place):
+    put(place)
+    s, c = asking(place, tag_model=MODEL)
+    s.once()
+    alias = s.books[0].alias
+    assert stages(c).count("tag") == 1 and "sent to a model, no answer yet: tag" in s.books[0].notes and s.books[0].state == "done"
+    out = s.purse.held()
+    assert out > 0 and s.answers["tag"] == [0, 1]
+    c.calls.clear()
+    s.once()
+    assert stages(c) == ["tag-collect", "source"] and s.answers["tag"] == [1, 0]
+    assert s.purse.held(alias) == pytest.approx((1000 * 1.0 + 200 * 5.0) / 1e6) and s.purse.held() < out
+    c.calls.clear()
+    s.once()
+    assert not c.calls
+
+
+def test_nothing_is_sent_for_a_feature_that_is_off_or_without_a_limit_or_over_it(place):
+    put(place)
+    for settings, why in (({}, ""), ({"tag_model": MODEL, "limit_usd": 0.0}, "no limit is set"), ({"tag_model": MODEL, "limit_usd": 0.0001}, "limit is left")):
+        s, c = asking(place, **settings)
+        s.once()
+        assert "tag" not in stages(c) and s.purse.held() == 0 and why in " ".join(s.books[0].notes)
+
+
+def test_rule_parts_wait_for_the_outline(place):
+    put(place)
+    s, c = asking(place, parts_model=MODEL)
+    s.once()
+    assert "parts" not in stages(c) and "goes by the book's outline" in " ".join(s.books[0].notes)
+    (c._folder(s.books[0].alias) / "raw.jsonl").parent.mkdir(parents=True)
+    (c._folder(s.books[0].alias) / "raw.jsonl").write_text("{}")
+    s.once()
+    s.once()
+    assert stages(c).count("parts") == 1 and s.answers["parts"] == [1, 0]
+
+
+def test_a_refused_tag_step_gives_its_money_back_and_the_book_goes_on(place):
+    put(place)
+    s, c = asking(place, tag_model=MODEL)
+    c.fail["tag"] = (2, "REFUSED: a line repeats")
+    s.once()
+    s.once()
+    assert s.purse.held() == 0 and stages(c).count("tag") == 1 and "source" in stages(c)
+
+
+def test_choices_stand_after_a_restart_until_the_file_says_something_else(place):
+    put(place)
+    s, _ = asking(place, limit_usd=1.0)
+    s.choose({"limit_usd": 40, "tag_model": "claude-opus-5-5"})
+    assert (s.settings.limit_usd, s.purse.settings.limit_usd, s.settings.tag_model) == (40.0, 40.0, "claude-opus-5-5")
+    s, _ = asking(place, limit_usd=1.0)
+    assert s.settings.limit_usd == 40.0 and s.settings.tag_model == "claude-opus-5-5"
+    s, _ = asking(place, limit_usd=0.0)
+    assert s.settings.limit_usd == 0.0 and s.settings.tag_model == "claude-opus-5-5"
+    for bad in ({"limit_usd": -1}, {"limit_usd": "9"}, {"limit_usd": True}, {"limit_usd": float("nan")}, {"limit_usd": 1e9}, {"tag_model": "unknown"}, {"api_key": "x"}):
+        with pytest.raises(service.ServiceError):
+            s.choose({"book_limit_usd": 3, **bad})
+    assert s.settings.book_limit_usd == 0

@@ -20,12 +20,19 @@ ocr = true           # read every page by OCR as a second witness; about 7 s a p
 
 [panel]
 # The web page, http://ADDRESS:8080: what runs, pause, leave out, do next, try again. It shows no book text and
-# has no login, so keep it inside a home network. 0 turns it off.
+# is for a home network only. 0 turns it off. With a password it can also change the models and the limits
+# below; the installer makes one up. What is set on the page goes before this file until the file is changed.
 port = 8080
+# password = ""
 
 [models]
 # The model asked where a book's parts begin (one request a book: its headings and no text under them).
 # outline = "claude-haiku-5-5"
+# The model that says where each game mechanic is defined and used (one request a page, with the page's text).
+# tag = "claude-opus-5-5"
+# The same for the parts of each rule, and for each amount with what it is of. Both need the outline.
+# parts = "claude-sonnet-5-5"
+# ties = "claude-sonnet-5-5"
 
 [budget]
 # Dollars this service may spend in all, over every book, ever. THIS NUMBER IS THE GO-AHEAD ON SPEND:
@@ -34,7 +41,7 @@ limit_usd = 0
 # The same for any one book; 0 means only the limit above.
 book_limit_usd = 0
 
-# Dollars a million tokens at BATCH prices. A model with no price here cannot be used with a limit.
+# Dollars a million tokens at BATCH prices. Haiku, Sonnet and Opus 5.5 are known; a price here goes before that.
 # [prices."claude-haiku-5-5"]
 # input = 0.05
 # output = 0.25
