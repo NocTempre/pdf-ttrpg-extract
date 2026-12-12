@@ -159,3 +159,124 @@ def test_the_graphics_card_is_shown_when_there_is_one(monkeypatch):
     monkeypatch.setattr(panel, "_card", [0.0, None])
     monkeypatch.setattr(panel.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError()))
     assert panel.card() is None
+
+
+def test_each_book_has_its_steps_and_links_to_its_files(place):  # noqa: F811
+    s, c = two(place, panel_password="a word", tag_model="claude-opus-5-5")
+    s.control.ask("skip", "bbb", {"bbb"})
+    s.once()
+    s.once()
+    rows = {b["book"]: b for b in panel.state(s)["books"]}
+    a, b = rows["aaa"]["steps"], rows["bbb"]["steps"]
+    assert [a[k][0] for k in ("extracted", "images", "ocr", "corrected")] == ["done", "done", "done", "later"]
+    assert dict((n, v[0]) for n, v in a["tagged"]) == {"outline": "off", "mechanics": "waiting", "rule parts": "off", "amounts": "off"} and a["done"][0] == "waiting"
+    assert b["extracted"][0] == "waiting" and rows["bbb"]["links"] == []
+    assert ["Document", "/files/aaa/source/aaa.md"] in rows["aaa"]["links"] and ["Page images", "/files/aaa/source/audit/index.html"] in rows["aaa"]["links"]
+    s.choose({"tag_model": ""})
+    panel._steps[0] = 0.0
+    assert {b["book"]: b for b in panel.state(s)["books"]}["aaa"]["steps"]["done"][0] == "done"
+
+
+def test_a_step_that_failed_says_why(place):  # noqa: F811
+    s, c = two(place)
+    c.fail["ocr"] = (2, "REFUSED: no reader")
+    s.once()
+    assert panel.state(s)["books"][0]["steps"]["ocr"] == ["stopped", "REFUSED: no reader"]
+
+
+def test_only_the_files_meant_to_be_read_are_opened_and_only_with_a_password(place):  # noqa: F811
+    import base64
+
+    s, _ = two(place, panel_password="a word")
+    s.once()
+    good = ("/files/aaa/source/aaa.md", "/files/aaa/source/", "/files/aaa/source/audit/index.html", "/files/aaa/readings.json")
+    bad = ("/files/aaa/", "/files/aaa/blocks.json", "/files/aaa/source/../blocks.json", "/files/aaa/source/%2e%2e/blocks.json", "/files/aaa/source/..%5cblocks.json", "/files/_service/spend.jsonl",
+           "/files/../in/Aaa.pdf", "/files/aaa/source/C:/Windows/win.ini", "/files/aaa/source//etc/passwd", "/files/zzz/source/", "/files/", "/files/aaa/source/none")
+    assert all(panel.opened(s, p) for p in good) and not any(panel.opened(s, p) for p in bad)
+    server = panel.start(s, 0, "127.0.0.1")
+
+    def ask(path, word="a word"):
+        headers = {"Authorization": "Basic " + base64.b64encode(f"me:{word}".encode()).decode()} if word else {}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}{path}", None, headers), timeout=10) as r:
+                return r.status, r.headers, r.read()
+        except urllib.error.HTTPError as error:
+            return error.code, error.headers, b""
+
+    try:
+        code, headers, body = ask(good[0])
+        assert code == 200 and body == b"{}" and headers["Content-Type"].startswith("text/plain") and "sandbox" in headers["Content-Security-Policy"]
+        assert b'href="aaa.md"' in ask("/files/aaa/source/")[2] and ask("/files/aaa/source")[0] == 200
+        assert ask(good[0], word="")[0] == 401 and {ask(p)[0] for p in bad} <= {404}
+        s.settings = s.purse.settings = service.Settings()
+        assert ask(good[0], word="")[0] == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_the_queue_is_ordered_crossed_out_and_held(place):  # noqa: F811
+    s, c = two(place)
+    put(place, "Ccc.pdf", b"%PDF c")
+    known = {"aaa", "bbb", "ccc"}
+    s.control.ask("pause", [], known)
+    s.once()
+    s.control.ask("order", ["ccc", "aaa", "bbb"], known)
+    assert s.queue() == ["ccc", "aaa", "bbb"]
+    s.control.ask("skip", ["aaa"], known)
+    s.control.ask("hold", [], known)
+    put(place, "Ddd.pdf", b"%PDF d")
+    s.control.ask("resume", [], known)
+    s.once()
+    assert s.queue() == ["bbb", "ccc"] or s.queue() == ["ccc", "bbb"]
+    assert [b for b, stage in c.calls if stage == "extract"] == ["ccc", "bbb"] and s.control.skip == {"aaa", "ddd"}
+    s.control.ask("include", ["ddd", "aaa"], known | {"ddd"})
+    s.once()
+    assert {b for b, stage in c.calls if stage == "extract"} == {"aaa", "bbb", "ccc", "ddd"}
+    for bad in (("order", []), ("skip", ["zzz"]), ("skip", [None]), ("burn", ["aaa"])):
+        with pytest.raises(ValueError):
+            s.control.ask(*bad, known)
+
+
+def test_a_new_pdf_does_not_wait_for_all_the_others(place):  # noqa: F811
+    s, c = two(place)
+    real = s.run
+    s.run = lambda book, stage, arguments: ((book, stage) == ("aaa", "extract") and put(place, "Aab.pdf", b"%PDF n"), real(book, stage, arguments))[1]
+    s.once()
+    assert {b for b, _ in c.calls} == {"aaa"} and s.control.wake.is_set()
+    s.once()
+    assert {b for b, _ in c.calls} == {"aaa", "aab", "bbb"}
+
+
+def test_a_step_cut_short_is_no_failure_and_runs_again(place):  # noqa: F811
+    s, c = two(place)
+    real = s.run
+
+    def cut(book, stage, arguments):
+        if stage == "ocr" and book == "aaa":
+            s.cutting = True
+            return 1
+        return real(book, stage, arguments)
+
+    s.run = cut
+    s.once()
+    assert ("aaa", "source") not in c.calls and ("bbb", "source") in c.calls and not s._failed("aaa") and not s.cutting
+    s.run = real
+    s.once()
+    assert ("aaa", "source") in c.calls
+
+
+def test_a_pdf_is_added_from_the_page_once(place):  # noqa: F811
+    import io
+
+    s, _ = two(place)
+    s.once()
+    send = lambda name, data, size=None: panel.take_in(s, name, len(data) if size is None else size, io.BytesIO(data).read)  # noqa: E731
+    assert send("New one.pdf", b"%PDF-1.7 new") == "" and (place / "in" / "New one.pdf").read_bytes() == b"%PDF-1.7 new"
+    put(place, "Eee.pdf", b"%PDF-1.7 e")
+    s.once()
+    assert "the same file as Eee.pdf" in send("Other name.pdf", b"%PDF-1.7 e")
+    assert "there already" in send("New one.pdf", b"%PDF-1.7 x") and "not a PDF" in send("y.pdf", b"MZ") and "whole" in send("z.pdf", b"%PDF-1.7", 99)
+    for name in ("../up.pdf", "a/b.pdf", "x.exe", ".pdf", "c:x.pdf", "n\n.pdf", ""):
+        assert "cannot be used" in send(name, b"%PDF-1.7")
+    assert sorted(p.name for p in (place / "in").iterdir()) == ["Aaa.pdf", "Bbb.pdf", "Eee.pdf", "New one.pdf"]

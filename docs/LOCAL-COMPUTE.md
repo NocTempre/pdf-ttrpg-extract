@@ -168,7 +168,7 @@ On a machine made another way (it needs Python 3.12 or later), put a checkout at
 
 ### The web page
 
-`http://ADDRESS:8080` shows what runs, every book's state, the money held and the disk left, and has buttons to pause, try again, do next, and leave a book out. A pause takes effect after the step that runs. The page shows no book text.
+`http://ADDRESS:8080` shows what runs, every book's state, the money held and the disk left, and has buttons to pause, to stop the step that runs, to try again, and to change the queue: drag a book to another place, move it to the top, cross it out, put it back, or do this to several picked at once. "Add PDFs" sends files from the browser to the inbox. With "New books wait until I add them" a book not seen before is listed crossed out. What is out at the API stands beside what runs on the machine. A pause takes effect after the step that runs. It has one row for each book: whether its PDF is extracted, its pages drawn, read by OCR, tagged, and done, with links to its files. The files open only when the page has a password. The step in which a model corrects the extraction is not built, and its column says so.
 
 Under "Models and spending" it sets which model is asked for what, and the limit in dollars. It can do so only with a password under `[panel]` in the settings; the installer makes one up and prints it, and any user name will do. What is set there goes before the settings file until that value is changed in the file. The page is plain HTTP, so keep it inside a home network. `port = 0` under `[panel]` in the settings turns it off.
 
@@ -185,6 +185,8 @@ cat >/etc/samba/smb.conf <<'EOF'
    map to guest = never
    disable spoolss = yes
    load printers = no
+   smb2 leases = no
+   oplocks = no
 [books-in]
    path = /srv/ttrpg/inbox
    read only = no
@@ -202,6 +204,8 @@ testparm -s >/dev/null && systemctl restart smbd
 ```bash
 smbpasswd -a ttrpg
 ```
+
+The service writes these folders beside Samba, which does not see it do so. Without the two lines on leases and oplocks Windows goes on showing an old list of files.
 
 The drives are then `\\ADDRESS\books-in` and `\\ADDRESS\books-out`, for the user `ttrpg` and that password. Give the container a fixed address in the router.
 

@@ -363,7 +363,7 @@ def test_the_folders_may_not_hold_the_services_own(place):
 def test_only_a_stage_that_asks_a_model_is_given_the_key(place, monkeypatch):
     given = {}
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.setattr(service.subprocess, "run", lambda argv, env, **k: given.update({argv[-1]: (env.get("ANTHROPIC_API_KEY"), "not-a-key" in " ".join(argv))}) or type("R", (), {"returncode": 0}))
+    monkeypatch.setattr(service.subprocess, "Popen", lambda argv, env, **k: given.update({argv[-1]: (env.get("ANTHROPIC_API_KEY"), "not-a-key" in " ".join(argv))}) or type("R", (), {"wait": lambda self: 0})())
     s = service.Service(place / "data", place / "in", service.Settings(api_key="not-a-key"))
     for stage in ("extract", "ocr", "source", "outline", "outline-collect"):
         s.run("vorls", stage, [stage])
@@ -471,3 +471,35 @@ def test_choices_stand_after_a_restart_until_the_file_says_something_else(place)
         with pytest.raises(service.ServiceError):
             s.choose({"book_limit_usd": 3, **bad})
     assert s.settings.book_limit_usd == 0
+
+
+def test_a_finished_book_is_known_by_the_hash_of_its_pdf_whatever_the_name(place):
+    import hashlib
+
+    data = b"%PDF the very bytes"
+    low = int(hashlib.sha256(data).hexdigest(), 16) & 0xFFFFFFFFFFFFFFFF
+    s, c = make(place)
+    for alias, held in (("other", low + 1), ("vorls", low), ("vorls-again", low)):
+        b = BookBuilder(alias)
+        b.text("A vorl may tumble past a tarrow.")
+        store.save_extraction(s.root, alias, {"origin": {"filename": "Old name.pdf", "binary_hash": held}}, b.build())
+    put(place, "Old name.pdf", b"%PDF of another book")
+    put(place, "Renamed.pdf", data)
+    s.once()
+    assert {b.pdf.name: b.alias for b in s.books} == {"Old name.pdf": "old-name", "Renamed.pdf": "vorls"} and ("vorls", "extract") not in c.calls
+
+
+def test_a_second_copy_is_refused_and_said_and_hashed_once(place, monkeypatch):
+    put(place, "A.pdf", b"%PDF one")
+    put(place, "sub/B.pdf", b"%PDF one")
+    s, c = make(place)
+    s.once()
+    assert [b.alias for b in s.books] == ["a"] and s.twins == [("B.pdf", "a", "A.pdf")] and "B.pdf is the same file as A.pdf" in (s.root / "index.html").read_text(encoding="utf-8")
+    monkeypatch.setattr(service, "_sha", lambda path: 1 / 0)
+    s.once()
+    assert len(s.twins) == 1 and len(s.books) == 1
+    (place / "in" / "A.pdf").unlink()
+    monkeypatch.undo()
+    monkeypatch.setattr(extract, "fingerprint", lambda pdf: None)
+    s.once()
+    assert [(b.alias, b.pdf.name) for b in s.books] == [("a", "B.pdf")] and not s.twins

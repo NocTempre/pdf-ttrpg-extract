@@ -2012,3 +2012,15 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - Not done: no batch was sent by this code; the repair of flagged pages from extraction, OCR and page image together is not built.
 - Tested: 7 new tests, the page in a browser with made-up books, and the installer's part on two earlier settings files.
 - Cost: no model call.
+
+## 2026-12-12 — D123: The web page has a row of steps for each book, opens its files, and orders the queue; a book is known by its hash
+
+- The owner asked for "a horizontal row for each book" with each step and "links to the files to inspect for each", for "what's under work locally and on the api batches", for "controls for adding to queue, reordering the queue, redlining the queue", for a file hash in place of the name with duplicates refused, and for the cover.
+- The row: PDF extracted, page images, OCR, LLM corrections, tagged (four kinds), done. Each is read from the book's files, not from a record kept beside them. The LLM corrections step is not built, and its column says so; it does not hold up "done".
+- This changes D121, where the page served no file of a book. With a password it opens the document, the page images, the comparison with OCR, the abbreviations, the SRDs and the OCR pages. Nothing else of a book is opened, no path may leave those folders, and what is opened may run no script. Without a password it opens nothing.
+- The queue: an order that is kept, crossing out, putting back, and the same for several books. A book keeps its place until it is done. "Stop this step" ends a local step and is no failure; a step that sends or collects a batch is let finish, because its money is counted at its end. A new PDF, or a book asked for again, is taken after the book in work and not after all the others.
+- The hash: a book finished before the service came is found by the SHA-256 of its PDF, of which Docling stores 64 bits. All 99 PDFs of the library at hand were found by it. The name counts only where no hash is stored. A second file of the same bytes is refused, and the page and the log name both files.
+- A PDF sent from the page gets its name only when it is whole. One that is no PDF, has a name in use, or is a book already there is refused.
+- Not done: a batch cannot be called back from the page.
+- Tested: 9 new tests, and the page in a browser on four finished books, one renamed and one put in twice.
+- Cost: no model call.

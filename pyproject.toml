@@ -27,7 +27,7 @@ ttrpg-extract = "ttrpg_extract.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-ttrpg_extract = ["vocabulary.json"]
+ttrpg_extract = ["vocabulary.json", "panel.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

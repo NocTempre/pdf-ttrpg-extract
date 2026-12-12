@@ -19,9 +19,9 @@ ocr = true           # read every page by OCR as a second witness; about 7 s a p
 # key = ""
 
 [panel]
-# The web page, http://ADDRESS:8080: what runs, pause, leave out, do next, try again. It shows no book text and
-# is for a home network only. 0 turns it off. With a password it can also change the models and the limits
-# below; the installer makes one up. What is set on the page goes before this file until the file is changed.
+# The web page, http://ADDRESS:8080: each book's steps, the queue, what is out at the API. It is
+# for a home network only. 0 turns it off. With a password it also opens the books' files, takes PDFs, and changes
+# the models and the limits below; the installer makes one up. What is set on the page goes before this file until the file is changed.
 port = 8080
 # password = ""
 

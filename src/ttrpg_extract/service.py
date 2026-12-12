@@ -297,26 +297,40 @@ def _sha(path: Path) -> str:
 
 class Register:
     """Which PDF each book came from: file digest -> book. A book is its PDF's
-    bytes, so a file copied, renamed or put in twice is one book."""
+    bytes, so a file renamed is the same book, and a second copy is refused as one."""
 
     def __init__(self, root: Path) -> None:
         self.root, self.path = root, root / HOME / "books.json"
+        self.origins: dict[str, tuple] = {}
         self.books: dict[str, dict] = store.read_json(self.path) if self.path.exists() else {}  # type: ignore[assignment]
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         store.write_json(self.path, self.books)
 
-    def _adopted(self, pdf: Path, taken: set[str]) -> str | None:
-        """A book extracted before the service came, from a file of this name
-        with this many pages and this title."""
-        from . import extract, pictures
+    def _origin(self, folder: Path) -> tuple[str, int | None]:
+        """(file name, the low 64 bits of the file's SHA-256) as Docling stored them with a book's extraction."""
+        path = paths.docling_json_path(self.root, folder.name)
+        mark = path.stat().st_mtime_ns
+        if self.origins.get(folder.name, (0,))[0] != mark:
+            origin = store.read_json(path).get("origin") or {}  # type: ignore[union-attr]
+            self.origins[folder.name] = (mark, str(origin.get("filename") or ""), origin.get("binary_hash"))
+        return self.origins[folder.name][1:]
 
-        found = []
+    def _adopted(self, pdf: Path, digest: str, taken: set[str]) -> str | None:
+        """A book extracted before the service came: from a file of these very
+        bytes, whatever its name is now. Only an extraction that holds no hash
+        is known by its file's name with this many pages and this title."""
+        from . import extract
+
+        found, low = [], int(digest, 16) & 0xFFFFFFFFFFFFFFFF
         for folder in sorted(p for p in self.root.iterdir() if p.is_dir() and not p.name.startswith("_")) if self.root.is_dir() else ():
             if folder.name in taken or not paths.docling_json_path(self.root, folder.name).exists():
                 continue
-            if pictures.origin_name(paths.docling_json_path(self.root, folder.name)) == pdf.name:
+            name, held = self._origin(folder)
+            if held == low:
+                return folder.name
+            if held is None and name == pdf.name:
                 found.append(folder.name)
         if not found:
             return None
@@ -324,25 +338,35 @@ class Register:
         same = [a for a in found if store.load_blocks(self.root, a).fingerprint == mark]
         return same[0] if len(same) == 1 else None
 
+    def known(self) -> dict[tuple[str, int, int], str]:
+        """(path, size, time) of every file hashed so far -> its digest."""
+        return {tuple(m): d for d, b in self.books.items() for m in ([b["path"], b["size"], b["mtime"]], *b.get("also", ()))}
+
     def alias(self, pdf: Path, aliases: Mapping[str, str]) -> str:
         stat = pdf.stat()
-        seen = next((b for b in self.books.values() if b["path"] == str(pdf) and b["size"] == stat.st_size and b["mtime"] == stat.st_mtime_ns), None)
+        mark = (str(pdf), stat.st_size, stat.st_mtime_ns)
+        seen = self.known().get(mark)
         if seen is not None:
-            return seen["alias"]  # not hashed again on every pass
+            return self.books[seen]["alias"]  # not hashed again on every pass
         digest = _sha(pdf)
-        taken = {b["alias"] for d, b in self.books.items() if d != digest}
-        if digest in self.books:
-            alias = self.books[digest]["alias"]
-        else:
-            named = aliases.get(pdf.name)
-            known = None if named else self._adopted(pdf, taken)
-            alias = named or known or short_name(pdf.name)
-            # A folder of this name that was not recognised as this file's book is another book, whatever the file is called.
-            if named is None and alias != known and (alias in taken or paths.blocks_path(self.root, alias).exists()):
-                alias = f"{alias[:25].strip('-')}-{digest[:6]}"
-            if alias in taken:
-                raise ServiceError(f"the short name {alias!r} is given to two different files")
-        self.books[digest] = {"alias": alias, "path": str(pdf), "size": stat.st_size, "mtime": stat.st_mtime_ns}
+        before = self.books.get(digest)
+        if before is not None:
+            if Path(before["path"]).exists():
+                before["also"] = [m for m in before.get("also", ()) if m[0] != mark[0]] + [list(mark)]
+            else:
+                self.books[digest] = {"alias": before["alias"], "path": mark[0], "size": mark[1], "mtime": mark[2]}
+            self._save()
+            return before["alias"]
+        taken = {b["alias"] for b in self.books.values()}
+        named = aliases.get(pdf.name)
+        known = None if named else self._adopted(pdf, digest, taken)
+        alias = named or known or short_name(pdf.name)
+        # A folder of this name that was not recognised as this file's book is another book, whatever the file is called.
+        if named is None and alias != known and (alias in taken or paths.blocks_path(self.root, alias).exists()):
+            alias = f"{alias[:25].strip('-')}-{digest[:6]}"
+        if alias in taken:
+            raise ServiceError(f"the short name {alias!r} is given to two different files")
+        self.books[digest] = {"alias": alias, "path": mark[0], "size": mark[1], "mtime": mark[2]}
         self._save()
         return alias
 
@@ -356,6 +380,10 @@ def _mtime(*files: Path) -> int:
     return max((p.stat().st_mtime_ns for p in files if p.exists()), default=0)
 
 
+class CutShort(Exception):
+    """A person stopped the stage that ran. It is not a failure, and what it had stored is kept."""
+
+
 class Control:
     """What a person asked for on the web page. Kept in a file, so a restart keeps it."""
 
@@ -365,33 +393,50 @@ class Control:
         self.paused = bool(kept.get("paused"))
         self.skip: set[str] = set(kept.get("skip", ()))
         self.first: list[str] = list(kept.get("first", ()))
+        self.hold = bool(kept.get("hold"))  # a book not seen before waits until it is added to the queue
+        self.seen: set[str] = set(kept.get("seen", ()))
         self.again: set[str] = set()
 
-    def ask(self, action: str, book: str, known: set[str]) -> None:
-        """Take one request. `known`: the books there are."""
-        if action in ("pause", "resume"):
-            book = ""
-        elif not (book in known and book) and not (action == "retry" and not book):
+    def ask(self, action: str, books: str | Sequence[str], known: set[str]) -> None:
+        """Take one request, for one book or several. `known`: the books there are."""
+        wanted = list(dict.fromkeys([books] if isinstance(books, str) and books else books or ()))
+        if not all(isinstance(b, str) and b and b in known for b in wanted):
             raise ValueError("no such book")
+        if not wanted and action in ("first", "skip", "include", "order"):
+            raise ValueError("no book is named")
         with self.lock:
             if action in ("pause", "resume"):
                 self.paused = action == "pause"
+            elif action in ("hold", "flow"):
+                self.hold = action == "hold"
             elif action == "retry":
-                self.again |= {book} if book else known
+                self.again |= set(wanted) or known
             elif action == "first":
-                self.first = [book, *(b for b in self.first if b != book)]
+                self.first = [*wanted, *(b for b in self.first if b not in wanted)]
+            elif action == "order":
+                self.first = wanted
             elif action == "skip":
-                self.skip.add(book)
+                self.skip |= set(wanted)
             elif action == "include":
-                self.skip.discard(book)
+                self.skip -= set(wanted)
             else:
                 raise ValueError("no such action")
             self._save()
         self.wake.set()
 
+    def meet(self, books: Sequence[str]) -> None:
+        """Books found in the inbox. While new books are held, one not seen before is left out until it is added."""
+        with self.lock:
+            new = set(books) - self.seen
+            if new:
+                self.seen |= new
+                if self.hold:
+                    self.skip |= new
+                self._save()
+
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        store.write_json(self.path, {"paused": self.paused, "skip": sorted(self.skip), "first": self.first})
+        store.write_json(self.path, {"paused": self.paused, "hold": self.hold, "skip": sorted(self.skip), "first": self.first, "seen": sorted(self.seen)})
 
     def take(self, left: list[Book]) -> Book:
         """The book to do next, out of those left."""
@@ -399,10 +444,11 @@ class Control:
             at = {b.alias: i for i, b in enumerate(left)}
             return left.pop(next((at[a] for a in self.first if a in at), 0))
 
-    def finished(self, book: str) -> None:
+    def finished(self, book: str, done: bool) -> None:
+        """The book had its turn. Only a book that is done gives up its place."""
         with self.lock:
             self.again.discard(book)
-            if book in self.first:
+            if done and book in self.first:
                 self.first.remove(book)
                 self._save()
 
@@ -431,6 +477,9 @@ class Service:
         self.lines: deque[tuple[float, str]] = deque(maxlen=200)
         self.control = Control(root / HOME / "control.json")
         self.now: dict = {}  # the stage that runs: book, stage, since
+        self.process: subprocess.Popen | None = None
+        self.cutting = False
+        self.twins: list[tuple[str, str, str]] = []  # files refused: name, the book they are, the file that came first
         self.books: list[Book] = []
         self.before: dict[str, str] = {}  # how far each book was on the pass before
         self.needs: dict[str, str] = {}
@@ -497,6 +546,9 @@ class Service:
 
     # -- the inbox -------------------------------------------------------
 
+    def _inbox(self) -> set[str]:
+        return {str(p) for p in self.inbox.rglob("*") if p.suffix.lower() == ".pdf"}
+
     def pdfs(self) -> list[Path]:
         """Every PDF under the inbox that is not still being copied there: its
         size and time are the same after a pause. Files already known by size
@@ -504,7 +556,7 @@ class Service:
         if not self.inbox.is_dir():
             raise ServiceError(f"the inbox is not a folder: {self.inbox}")
         found = sorted(p for p in self.inbox.rglob("*") if p.suffix.lower() == ".pdf" and p.is_file())
-        known = {(b["path"], b["size"], b["mtime"]) for b in self.register.books.values()}
+        known = self.register.known()
         mark = lambda p: (str(p), p.stat().st_size, p.stat().st_mtime_ns)  # noqa: E731
         before = {p: mark(p) for p in found}
         if any(m not in known for m in before.values()):
@@ -523,10 +575,32 @@ class Service:
         if self.settings.api_key and stage in ASKS_A_MODEL:
             env["ANTHROPIC_API_KEY"] = self.settings.api_key
         with open(log, "w", encoding="utf-8") as fh:
-            return subprocess.run(
+            self.process = subprocess.Popen(
                 [sys.executable, "-X", "utf8", "-m", "ttrpg_extract.cli", "--data-dir", str(self.root), *arguments],
-                stdout=fh, stderr=subprocess.STDOUT, check=False, env=env,
-            ).returncode
+                stdout=fh, stderr=subprocess.STDOUT, env=env,
+            )
+            try:
+                return self.process.wait()
+            except BaseException:
+                self.process.kill()
+                raise
+            finally:
+                self.process = None
+
+    def cut(self) -> bool:
+        """End the stage that runs. One that sends or collects a batch is let finish: its money is counted by its end."""
+        process, now = self.process, self.now
+        if process is None or not now or now["stage"] in ASKS_A_MODEL:
+            return False
+        self.cutting = True
+        process.terminate()
+        return True
+
+    def queue(self) -> list[str]:
+        """The books in the order they are worked on, those left out apart."""
+        first, skip = self.control.first, self.control.skip
+        there = [b.alias for b in self.books if b.alias and b.alias not in skip]
+        return [*(a for a in first if a in there), *(a for a in there if a not in first)]
 
     def _why(self, book: str, stage: str, code: int) -> str:
         """The line a stage ended on: its refusal, or the last it printed."""
@@ -581,6 +655,10 @@ class Service:
             code = self.run(book.alias, stage, arguments)
         finally:
             self.now = {}
+            cut, self.cutting = self.cutting, False
+        if cut and code not in fine:
+            self.say(f"{book.alias}: {stage} stopped by you")
+            raise CutShort
         if code in fine:
             if failed.pop(stage, None) is not None:
                 store.write_json(path, failed)
@@ -741,6 +819,8 @@ class Service:
                 continue
             try:
                 self._asks(book)
+            except CutShort:
+                continue
             except Exception as error:  # one book's trouble is not the others'
                 book.needs_you = f"{type(error).__name__}: {str(error)[:200]}"
         self._count()
@@ -808,6 +888,7 @@ class Service:
     def once(self) -> list[Book]:
         """One pass: every PDF in the inbox, as far as each goes."""
         books: dict[str, Book] = {}
+        twins: list[tuple[str, str, str]] = []
         if self.inward is not None:
             self._moved("in", *self.inward.take())
         for pdf in self.pdfs():
@@ -818,7 +899,15 @@ class Service:
                 continue
             if alias not in books:
                 books[alias] = Book(alias, pdf)
+            else:
+                twins.append((pdf.name, alias, books[alias].pdf.name))
+        for name, alias, first in twins:
+            if (name, alias, first) not in self.twins:
+                self.say(f"refused {name}: the same file as {first} ({alias})")
+        self.twins = twins
         self.books = list(books.values())
+        self.control.meet([b.alias for b in self.books if b.alias])
+        there = self._inbox()
         self.write_status(self.books)
         self.sweep()
         left = list(self.books)
@@ -831,14 +920,19 @@ class Service:
             if not book.waits:
                 try:
                     self.advance(book)
+                except CutShort:
+                    book.waits, book.state = True, "waiting its turn"
                 except Exception as error:  # one book's trouble is not the others'
                     book.waits, book.state, book.needs_you = True, "stopped", f"{type(error).__name__}: {str(error)[:200]}"
                 self.before[book.alias], self.needs[book.alias] = book.state, book.needs_you
-                self.control.finished(book.alias)
+                self.control.finished(book.alias, book.state == "done" and not any(n.startswith("no ") and "name no model" not in n for n in book.notes))
                 self.write_status(list(books.values()))
             self._send(book.alias)
             if time.time() - self.swept > SWEEP:
                 self.sweep()
+            if left and (self.control.again & {b.alias for b in books.values() if b.waits or b.state} or self._inbox() - there):
+                self.control.wake.set()  # a new PDF, or a book asked for again: do not make it wait for all the others
+                break
         self.retry = False
         self._count()
         self.write_status(list(books.values()))
@@ -894,6 +988,7 @@ class Service:
             f"{f'${limit:.2f}' if limit else 'no limit set, so nothing is sent to a model'}. "
             f"Written {time.strftime('%Y-%m-%d %H:%M')}.</p>"
             + "".join(f'<p class="look">{html.escape(why)}</p>' for why in self.away.values() if why)
+            + "".join(f'<p class="look">Refused: {html.escape(name)} is the same file as {html.escape(first)} ({html.escape(alias)}).</p>' for name, alias, first in self.twins)
             + ('<p><a href="abbreviations.csv">Every book\'s abbreviations</a></p>' if (self.root / "abbreviations.csv").exists() else "")
             + "<table><tr><th>book</th><th>file</th><th>state</th><th>why</th><th>output</th></tr>" + "".join(rows) + "</table></body></html>\n"
         )

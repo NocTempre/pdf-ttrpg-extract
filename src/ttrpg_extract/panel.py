@@ -1,31 +1,123 @@
 """The service's web page: what runs, what waits, and a few buttons (D121).
 
 Served by the service itself from the standard library. It shows structure
-only: names, states, counts, and the line a stage ended on. No book text, no
-file of a book, and no key is served. With a password in the settings the page
-asks for it, and can then change the models and the limit on spend; without
-one it cannot. It is plain HTTP, for a home network and not for the internet.
+only: names, states, counts, and the line a stage ended on. No key is served.
+With a password in the settings the page asks for it, and can then open a
+book's files and change the models and the limit on spend; without one it can
+do neither. It is plain HTTP, for a home network and not for the internet.
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
+import html
 import ipaddress
 import json
+import mimetypes
+import os
 import shutil
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import quote, unquote
 
-from . import paths, service, store
+from . import folders, ocr, paths, service, store
 
 if TYPE_CHECKING:
     from .service import Service
 
 LOCAL = (".local", ".lan", ".home", ".home.arpa", ".internal")
+
+
+OPEN = ("source", "srd", "ocr")
+"""The folders of a book whose files the page opens, beside the files named in `folders.OF_A_BOOK`."""
+
+PLAIN = (".md", ".csv", ".jsonl", ".txt", ".log")
+
+_steps: list = [0.0, None, {}]  # when the books' files were last looked at, for which service, and what was there
+
+
+def steps(worker: Service, alias: str, now: dict) -> tuple[dict, list[list[str]]]:
+    """(how far each step of a book is, the links to its files). A step is
+    [state, detail]: done, running, sent, stopped, waiting, off, or later for
+    the one that is not built."""
+    root, at = worker.root, f"/files/{alias}/"
+    home, source, read = paths.book_dir(root, alias), paths.source_dir(root, alias), paths.ocr_dir(root, alias)
+    stage = now.get("stage", "") if now and now.get("book") == alias else ""
+    failed = worker._failed(alias)
+
+    def step(done: bool, stages: tuple[str, ...], detail: str = "", on: bool = True) -> list[str]:
+        if stage in stages:
+            return ["running", detail]
+        if any(s in failed for s in stages):
+            return ["stopped", next(failed[s]["why"] for s in stages if s in failed)[:160]]
+        return ["done", ""] if done else ["waiting", detail] if on else ["off", ""]
+
+    pages = ocr.finished(read, ())
+    got = 0 if pages or not read.is_dir() else sum(1 for _ in read.glob("page-*.json"))
+    tagged = []
+    for feature, folder, name in (("outline", "outline", "outline"), ("tag", "tags", "mechanics"), ("parts", "parts", "rule parts"), ("ties", "ties", "amounts")):
+        deep = "*/" if feature == "tag" else "*/*/"
+        one = step(any((home / folder).glob(f"{deep}raw.jsonl")), (feature, f"{feature}-collect"), on=bool(worker.settings.model(feature)))
+        if one[0] in ("waiting", "off") and any((home / folder).glob(f"{deep}batch.json")):
+            one = ["sent", ""]
+        tagged.append([name, one])
+    drawn = paths.source_audit_dir(root, alias) / "index.html"
+    table = {
+        "extracted": step(paths.blocks_path(root, alias).exists(), ("extract", "profile")),
+        "images": step(drawn.exists(), ("source",)),
+        "ocr": step(pages, ("ocr", "readings"), f"{got} pages" if got else "", on=worker.settings.ocr),
+        "corrected": ["later", ""],
+        "tagged": tagged,
+    }
+    ready = (source / f"{alias}.md").exists() and all(x[0] in ("done", "off") for x in (table["extracted"], table["images"], table["ocr"], *(t[1] for t in tagged)))
+    table["done"] = ["done", ""] if ready else ["waiting", ""]
+    links = [[name, at + path] for name, path, there in (
+        ("Document", f"source/{quote(alias)}.md", source / f"{alias}.md"),
+        ("Page images", "source/audit/index.html", drawn),
+        ("OCR comparison", "readings.json", paths.readings_path(root, alias)),
+        ("Abbreviations", "abbreviations.json", paths.abbreviations_path(root, alias)),
+        ("SRDs", "srd/", home / "srd"),
+        ("All files", "source/", source),
+    ) if there.exists()] if worker.settings.panel_password else []
+    return table, links
+
+
+def _all_steps(worker: Service) -> dict[str, tuple[dict, list[list[str]]]]:
+    """Every book's steps, looked up at most every few seconds."""
+    if _steps[1] is not worker or time.time() - _steps[0] > 4:
+        now = worker.now
+        _steps[:] = [time.time(), worker, {b.alias: steps(worker, b.alias, now) for b in list(worker.books) if b.alias}]
+    return _steps[2]
+
+
+def opened(worker: Service, path: str) -> Path | None:
+    """The file or folder of a book that `/files/...` names, or None."""
+    book, *rest = [x for x in unquote(path.split("?")[0]).split("/")[2:] if x] or [""]
+    if not rest or book not in {b.alias for b in list(worker.books)}:
+        return None
+    if rest[0] not in OPEN and not (len(rest) == 1 and rest[0] in folders.OF_A_BOOK):
+        return None
+    top = (paths.book_dir(worker.root, book) / rest[0]).resolve()
+    try:
+        found = top.joinpath(*rest[1:]).resolve()
+    except (OSError, ValueError):
+        return None
+    return found if found.is_relative_to(top) and found.exists() else None
+
+
+def listing(folder: Path, at: str) -> str:
+    """A folder as a page of links."""
+    rows = [(not p.is_dir(), p.name) for p in folder.iterdir()]
+    links = "".join(f'<li><a href="{quote(name)}{"" if is_file else "/"}">{html.escape(name)}{"" if is_file else "/"}</a></li>' for is_file, name in sorted(rows))
+    return (f'<!doctype html><html lang="en"><meta charset="utf-8"><title>{html.escape(at)}</title><style>:root{{color-scheme:light dark}}body{{font:15px/1.6 system-ui,sans-serif;margin:24px}}'
+            f'ul{{list-style:none;padding:0;columns:260px}}</style><h1 style="font-size:18px">{html.escape(at)}</h1><ul>{links}</ul></html>')
 
 
 _card: list = [0.0, None]  # when the graphics card was last asked, and what it said
@@ -45,6 +137,58 @@ def card() -> dict | None:
     return _card[1]
 
 
+def batches(worker: Service) -> dict:
+    """What is out at the API, and the last answers that came back with what each cost."""
+    out, back = [], []
+    for ident, row in worker.purse.rows().items():
+        feature, book = str(row.get("stage", "")), str(row.get("book", ""))
+        one = {"book": book, "feature": feature, "model": row.get("model", "")}
+        if "usd" in row:
+            if row["usd"]:
+                back.append({**one, "usd": row["usd"]})
+            continue
+        home = paths.book_dir(worker.root, book) / {"tag": "tags"}.get(feature, feature)
+        sent = next((p for p in home.glob("*/batch.json" if feature == "tag" else "*/*/batch.json") if store.read_json(p).get("spend_id") == ident), None)
+        log, said = worker._log(book, f"{feature}-collect"), ""
+        if log.exists():
+            said = next((x.split(": ", 1)[1] for x in log.read_text(encoding="utf-8", errors="replace").splitlines() if x.startswith("batch ") and ": " in x), "")[:120]
+        out.append({**one, "at_most_usd": row["at_most_usd"], "requests": store.read_json(sent).get("requests") if sent else None,
+                    "seconds": round(time.time() - sent.stat().st_mtime) if sent else None, "said": said})
+    return {"out": out, "back": back[-8:][::-1]}
+
+
+def take_in(worker: Service, name: str, size: int, read: Callable[[int], bytes]) -> str:
+    """Store one PDF sent from the page in the inbox; '' or why it is refused.
+    It gets its name only when it is whole, and no file is written over."""
+    if Path(name).name != name or not name.lower().endswith(".pdf") or len(name) > 180 or any(c in '<>:"/\\|?*' or ord(c) < 32 for c in name) or name.startswith("."):
+        return "the file's name cannot be used, or it is not a .pdf"
+    if size <= 0 or shutil.disk_usage(worker.root).free - size < service.ROOM:
+        return "there is not enough room on the disk for it"
+    if (worker.inbox / name).exists():
+        return f"a file named {name} is there already"
+    part, digest, left = worker.inbox / f"{name}.{threading.get_ident()}.part", hashlib.sha256(), size
+    try:
+        with open(part, "wb") as fh:
+            while left:
+                piece = read(min(left, 1 << 20))
+                if not piece:
+                    return "it did not arrive whole"
+                if left == size and not piece.startswith(b"%PDF-"):
+                    return "it is not a PDF"
+                digest.update(piece)
+                fh.write(piece)
+                left -= len(piece)
+        twin = worker.register.books.get(digest.hexdigest())
+        if twin is not None and Path(twin["path"]).exists():
+            return f"it is the same file as {Path(twin['path']).name} ({twin['alias']})"
+        os.replace(part, worker.inbox / name)
+    finally:
+        part.unlink(missing_ok=True)
+    worker.say(f"{name} was added on the web page")
+    worker.control.wake.set()
+    return ""
+
+
 def _pages(worker: Service, now: dict) -> tuple[int, int] | None:
     """(pages read, pages in the book) while OCR runs."""
     if now.get("stage") != "ocr":
@@ -56,24 +200,30 @@ def _pages(worker: Service, now: dict) -> tuple[int, int] | None:
 
 def state(worker: Service) -> dict:
     now, control, disk = worker.now, worker.control, shutil.disk_usage(worker.root)
-    books = []
+    books, place = [], {a: i for i, a in enumerate(worker.queue())}
+    digests = {b["alias"]: d for d, b in list(worker.register.books.items())}
     for b in list(worker.books):
         skipped = b.alias in control.skip
         shown = "running" if now and now["book"] == b.alias else "left out" if skipped else worker.shown(b)
         books.append({
             "book": b.alias, "pdf": b.pdf.name, "state": shown, "needs_you": b.needs_you or worker.needs.get(b.alias, ""), "notes": "; ".join(b.notes),
-            "skipped": skipped, "next": b.alias in control.first,
+            "skipped": skipped, "place": place.get(b.alias), "sha256": digests.get(b.alias, ""),
         })
     try:
         pages = _pages(worker, now)
     except (OSError, ValueError, KeyError):
         pages = None
-    chosen = worker.settings
+    chosen, looked = worker.settings, _all_steps(worker)
+    for b in books:
+        b["steps"], b["links"] = looked.get(b["book"], (None, []))
+        page = next((h for n, h in b["links"] if n == "Page images"), "")
+        b["cover"] = page.replace("index.html", "page-0001.jpg")
     models = {**service.PRICES, **chosen.prices}
     return {
         "card": card(), "can_set": bool(chosen.panel_password), "book_limit_usd": chosen.book_limit_usd,
         "models": [{"model": m, "in": i, "out": o} for m, (i, o) in models.items()],
         "features": [{"name": f, "label": label, "model": chosen.model(f), "answered": worker.answers[f][0], "out": worker.answers[f][1]} for f, label in service.FEATURES.items()],
+        "api": batches(worker), "hold": control.hold, "twins": [{"pdf": n, "book": a, "first": f} for n, a, f in worker.twins],
         "paused": control.paused, "halt": worker.halt(), "away": [w for w in worker.away.values() if w],
         "now": {"book": now["book"], "stage": now["stage"], "seconds": round(time.time() - now["since"]), "pages": pages} if now else None,
         "books": books, "held_usd": round(worker.purse.held(), 4), "limit_usd": worker.settings.limit_usd,
@@ -104,6 +254,35 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                 self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
+
+        def _open(self) -> None:
+            """One file of a book, or a folder as links. What a book's file holds can run nothing and reach nothing here."""
+            found = opened(worker, self.path) if worker.settings.panel_password else None
+            if found is None:
+                self._json(404, {"error": "no such file"})
+                return
+            if found.is_dir() and not self.path.split("?")[0].endswith("/"):
+                self.send_response(301)
+                self.send_header("Location", quote(unquote(self.path.split("?")[0])) + "/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = listing(found, unquote(self.path)[7:]).encode() if found.is_dir() else None
+            ending = found.suffix.lower()
+            kind = "text/html; charset=utf-8" if body is not None or ending == ".html" else "text/plain; charset=utf-8" if ending in PLAIN else mimetypes.guess_type(found.name)[0] or "application/octet-stream"
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body) if body is not None else found.stat().st_size))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-cache")
+            if ending != ".pdf":  # a browser shows no PDF in a sandbox
+                self.send_header("Content-Security-Policy", "sandbox allow-popups; default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'")
+            self.end_headers()
+            if body is not None:
+                self.wfile.write(body)
+            else:
+                with open(found, "rb") as fh:
+                    shutil.copyfileobj(fh, self.wfile)
 
         def _json(self, code: int, value: object) -> None:
             self._send(code, "application/json", json.dumps(value).encode())
@@ -137,6 +316,8 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                 self._send(200, "text/html; charset=utf-8", PAGE.encode())
             elif self.path == "/state":
                 self._json(200, state(worker))
+            elif self.path.startswith("/files/"):
+                self._open()
             else:
                 self._json(404, {"error": "no such page"})
 
@@ -147,8 +328,15 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                 return
             if not self._known():
                 return
+            if self.path.startswith("/upload?name="):
+                if not worker.settings.panel_password:
+                    self._json(403, {"error": "PDFs can be added here only when the settings give the page a password"})
+                    return
+                why = take_in(worker, unquote(self.path[len("/upload?name="):]), int(self.headers.get("Content-Length", "0") or 0), self.rfile.read)
+                self._json(409 if why else 200, {"error": why})
+                return
             try:
-                asked = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", "0")), 10_000)))
+                asked = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", "0")), 200_000)))
                 if asked["action"] == "set":
                     if not worker.settings.panel_password:
                         self._json(403, {"error": "the page can change this only when the settings give it a password"})
@@ -156,7 +344,13 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                     worker.choose(asked["changes"])
                     self._json(200, state(worker))
                     return
-                worker.control.ask(str(asked["action"]), str(asked.get("book", "")), {b.alias for b in list(worker.books)})
+                books = asked.get("books", [])
+                if asked["action"] == "cut":
+                    worker.cut()
+                else:
+                    worker.control.ask(str(asked["action"]), books if isinstance(books, list) else [None], {b.alias for b in list(worker.books) if b.alias})
+                    if asked["action"] == "skip" and worker.now.get("book") in books:
+                        worker.cut()
             except (ValueError, KeyError, TypeError, AttributeError) as error:
                 self._json(400, {"error": str(error)[:200]})
                 return
@@ -171,56 +365,4 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
     return server
 
 
-PAGE = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Books</title>
-<style>
-:root{color-scheme:light dark;--line:light-dark(#d8d8d4,#3a3a38);--soft:light-dark(#f4f4f1,#242423);--quiet:light-dark(#62625c,#a3a39b);--go:light-dark(#1f6f54,#5fc09c);--look:light-dark(#a3480f,#f0a070)}
-*{box-sizing:border-box}body{font:15px/1.45 system-ui,sans-serif;margin:0 auto;max-width:1150px;padding:20px}
-h1{font-size:21px;margin:0}header,.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}header{justify-content:space-between}
-.box{border:1px solid var(--line);border-radius:8px;padding:14px 16px;margin:14px 0}.quiet{color:var(--quiet)}.look{color:var(--look)}
-.bar{height:8px;background:var(--soft);border-radius:4px;overflow:hidden;margin:8px 0}.bar i{display:block;height:100%;background:var(--go);transition:width .4s}
-button,input,select{font:inherit;padding:5px 11px;border:1px solid var(--line);border-radius:6px;background:var(--soft);color:inherit}button{cursor:pointer}button:hover{border-color:var(--go)}
-table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}td{overflow-wrap:anywhere}td:last-child{white-space:nowrap}td button{padding:2px 8px;font-size:13px;margin-right:4px}
-.box select,.box input{margin-right:6px}.feat{display:grid;grid-template-columns:minmax(220px,1fr) auto minmax(150px,auto);gap:8px 14px;align-items:center;margin:12px 0}@media(max-width:640px){.feat{grid-template-columns:1fr}}
-pre{margin:0;max-height:220px;overflow:auto;font-size:13px;white-space:pre-wrap}.wide{overflow-x:auto}
-</style></head><body>
-<header><h1>Books</h1><div class="row"><button id="pause"></button><button id="again">Try all stopped again</button></div></header>
-<div class="box"><div id="now"></div><div class="bar"><i id="nowbar"></i></div><div id="sum" class="quiet"></div><div class="bar"><i id="allbar"></i></div><div id="warn" class="look"></div></div>
-<details class="box" id="money"><summary><b>Models and spending</b> <span id="brief" class="quiet"></span></summary>
-<div id="feat" class="feat"></div>
-<div class="row"><label>Limit in all, $ <input id="limit" type="number" min="0" max="10000" step="1" style="width:100px"></label><label>For one book, $ (0: none) <input id="each" type="number" min="0" max="10000" step="1" style="width:100px"></label><button id="save">Save</button><span id="said" class="quiet"></span></div></details>
-<div class="row"><input id="find" placeholder="Find a book" aria-label="Find a book"><select id="which" aria-label="Which books"><option value="">All</option><option value="look">Needs you</option><option value="open">Not done</option><option value="done">Done</option><option value="out">Left out</option></select><span id="count" class="quiet"></span></div>
-<div class="wide"><table><thead><tr><th>Book</th><th>File</th><th>State</th><th></th></tr></thead><tbody id="rows"></tbody></table></div>
-<div class="box"><b>Log</b><pre id="log"></pre></div>
-<script>
-const $=id=>document.getElementById(id);let last=null;
-const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;return e};
-const time=s=>s<60?s+" s":s<3600?Math.floor(s/60)+" min":Math.floor(s/3600)+" h "+Math.floor(s%3600/60)+" min";
-let dirty=false;const short=m=>m.replace("claude-","");
-function money(s){$("brief").textContent=s.limit_usd?`$${s.held_usd.toFixed(2)} of $${s.limit_usd.toFixed(2)}. On: ${s.features.filter(f=>f.model).map(f=>f.name).join(", ")||"nothing"}`:"no limit set, so nothing is sent";
-if(!dirty){$("limit").value=s.limit_usd;$("each").value=s.book_limit_usd;$("feat").replaceChildren(...s.features.flatMap(f=>{const pick=el("select");pick.dataset.f=f.name;pick.setAttribute("aria-label",f.label);pick.append(new Option("Off",""),...s.models.map(m=>new Option(`${short(m.model)} ($${m.in} in, $${m.out} out)`,m.model)));pick.value=f.model;pick.onchange=()=>dirty=true;pick.disabled=!s.can_set;return[el("span",f.label),pick,el("span",`${f.answered} of ${s.books.length} books answered${f.out?`, ${f.out} sent`:""}`,"quiet")]}))}
-for(const i of["limit","each","save"])$(i).disabled=!s.can_set;if(!s.can_set)$("said").textContent="Give the page a password in the settings file to change these."}
-async function save(){const limit=Number($("limit").value),each=Number($("each").value),c={limit_usd:limit,book_limit_usd:each},on=[];document.querySelectorAll("#feat select").forEach(p=>{c[p.dataset.f+"_model"]=p.value;if(p.value)on.push(p.dataset.f+" with "+short(p.value))});
-if(limit&&on.length&&!confirm(`Book text will be sent to Anthropic for: ${on.join(", ")}. It may spend up to $${limit.toFixed(2)} in all, counting what is spent already. Go on?`))return;
-try{const r=await fetch("/ask",{method:"POST",headers:{"X-Panel":"1","Content-Type":"application/json"},body:JSON.stringify({action:"set",changes:c})}),d=await r.json();if(r.ok){dirty=false;$("said").textContent="Saved";draw(d)}else $("said").textContent=d.error}catch{lost()}}
-async function ask(action,book=""){try{const r=await fetch("/ask",{method:"POST",headers:{"X-Panel":"1","Content-Type":"application/json"},body:JSON.stringify({action,book})});if(r.ok)draw(await r.json())}catch{lost()}}
-function lost(){$("warn").textContent="The service does not answer. It may be stopped or restarting."}
-function draw(s){last=s;money(s);const done=s.books.filter(b=>b.state=="done").length,out=s.books.filter(b=>b.skipped).length,look=s.books.filter(b=>b.needs_you).length,n=s.now;
-$("pause").textContent=s.paused?"Resume":"Pause";
-$("now").textContent=n?`${n.book}: ${n.stage}, ${time(n.seconds)}${n.pages?`, page ${n.pages[0]} of ${n.pages[1]}`:""}${s.paused?" (pauses after this step)":""}`:s.paused?"Paused":"Nothing is running";
-$("nowbar").style.width=n&&n.pages?100*n.pages[0]/Math.max(1,n.pages[1])+"%":"0";
-$("sum").textContent=`${done} of ${s.books.length-out} done, ${look} need you, ${out} left out. Spent or out: $${s.held_usd.toFixed(2)} of $${s.limit_usd.toFixed(2)}. Disk: ${s.free_gb} of ${s.disk_gb} GB free.${s.card?` Graphics card: ${s.card.busy}% busy, ${(s.card.used_mb/1024).toFixed(1)} of ${(s.card.total_mb/1024).toFixed(1)} GB, ${s.card.celsius} °C.`:""}`;
-$("allbar").style.width=100*done/Math.max(1,s.books.length-out)+"%";
-$("warn").textContent=[s.paused?"":s.halt,...s.away].filter(Boolean).join(" ");
-const f=$("find").value.toLowerCase(),w=$("which").value,rank=b=>b.state=="running"?0:b.needs_you?1:b.next?2:b.state=="done"?4:b.skipped?5:3;
-const show=s.books.filter(b=>(b.book+" "+b.pdf).toLowerCase().includes(f)&&(!w||(w=="look"?b.needs_you:w=="done"?b.state=="done":w=="out"?b.skipped:b.state!="done"&&!b.skipped))).sort((a,b)=>rank(a)-rank(b)||a.book.localeCompare(b.book));
-$("count").textContent=show.length+" shown";
-$("rows").replaceChildren(...show.map(b=>{const r=el("tr"),st=el("td",b.state),act=el("td");if(b.needs_you)st.append(el("div",b.needs_you,"look"));if(b.notes)st.append(el("div",b.notes,"quiet"));
-const add=(t,a)=>{const x=el("button",t);x.onclick=()=>ask(a,b.book);act.append(x)};
-if(b.book){if(b.skipped)add("Include","include");else{if(b.needs_you)add("Try again","retry");if(b.state!="done"&&b.state!="running")add(b.next?"Is next":"Do next","first");if(b.state!="done")add("Leave out","skip")}}
-r.append(el("td",b.book||"-"),el("td",b.pdf,"quiet"),st,act);return r}));
-const log=$("log"),end=log.scrollTop+log.clientHeight>=log.scrollHeight-8;log.textContent=s.lines.map(l=>l.join("  ")).join("\\n");if(end)log.scrollTop=log.scrollHeight}
-async function tick(){try{const r=await fetch("/state");if(!r.ok)throw 0;draw(await r.json())}catch{lost()}setTimeout(tick,3000)}
-$("save").onclick=save;$("limit").oninput=$("each").oninput=()=>{dirty=true;$("said").textContent=""};$("pause").onclick=()=>ask(last&&last.paused?"resume":"pause");$("again").onclick=()=>ask("retry");$("find").oninput=$("which").onchange=()=>last&&draw(last);tick();
-</script></body></html>
-"""
+PAGE = (Path(__file__).parent / "panel.html").read_text(encoding="utf-8")

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Books</title>
+<style>
+:root{color-scheme:light dark;--line:light-dark(#d8d8d4,#3a3a38);--soft:light-dark(#f4f4f1,#242423);--quiet:light-dark(#62625c,#a3a39b);--go:light-dark(#1f6f54,#5fc09c);--look:light-dark(#a3480f,#f0a070);--out:light-dark(#1d5fa8,#7ab8f5)}
+*{box-sizing:border-box}[hidden]{display:none!important}body{font:15px/1.45 system-ui,sans-serif;margin:0 auto;max-width:1600px;padding:20px}
+h1{font-size:21px;margin:0}h2{font-size:15px;margin:0 0 6px}header,.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}header{justify-content:space-between}
+.box{border:1px solid var(--line);border-radius:8px;padding:14px 16px;margin:14px 0}.two{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:14px 0}.two .box{margin:0}@media(max-width:900px){.two{grid-template-columns:1fr}}
+.quiet{color:var(--quiet)}.look{color:var(--look)}.bar{height:8px;background:var(--soft);border-radius:4px;overflow:hidden;margin:8px 0}.bar i{display:block;height:100%;background:var(--go);transition:width .4s}
+button,input,select{font:inherit;padding:5px 11px;border:1px solid var(--line);border-radius:6px;background:var(--soft);color:inherit}button{cursor:pointer}button:hover:enabled{border-color:var(--go)}button:disabled,input:disabled,select:disabled{opacity:.5;cursor:default}
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}.grid thead th{position:sticky;top:0;background:Canvas;z-index:1}
+td.name{min-width:220px;max-width:330px;overflow-wrap:anywhere}td.act{white-space:nowrap}td.act button{padding:2px 8px;font-size:13px;margin-right:4px}td.name .cover{float:left;width:58px;margin:0 10px 4px 0;border:1px solid var(--line);border-radius:3px;background:var(--soft)}td.files a{display:block;white-space:nowrap}td.place{white-space:nowrap;cursor:grab;user-select:none}
+tr.cut td.name b,tr.cut td.name .pdf{text-decoration:line-through}tr.cut{opacity:.65}tr.over td{border-top:2px solid var(--go)}code{font-size:12px}
+.st{white-space:nowrap}.done{color:var(--go)}.running,.sent{color:var(--out)}.stopped{color:var(--look)}.waiting,.off,.later{color:var(--quiet)}
+.feat{display:grid;grid-template-columns:minmax(220px,1fr) auto minmax(150px,auto);gap:8px 14px;align-items:center;margin:12px 0}@media(max-width:640px){.feat{grid-template-columns:1fr}}
+pre{margin:0;max-height:220px;overflow:auto;font-size:13px;white-space:pre-wrap}.wide{overflow-x:auto}.small td,.small th{padding:3px 8px 3px 0;font-size:14px}
+</style></head><body>
+<header><h1>Books</h1><div class="row"><button id="pause"></button><button id="cut" title="Ends the step that runs. Pages already read are kept.">Stop this step</button><button id="again">Try all stopped again</button></div></header>
+<div id="warn" class="look"></div><div id="sum" class="quiet"></div><div class="bar"><i id="allbar"></i></div>
+<div class="two">
+<div class="box"><h2>On this machine</h2><div id="now"></div><div class="bar"><i id="nowbar"></i></div><div id="then" class="quiet"></div><div id="card" class="quiet"></div></div>
+<div class="box"><h2>At the API</h2><div id="api"></div></div></div>
+<details class="box" id="money"><summary><b>Models and spending</b> <span id="brief" class="quiet"></span></summary>
+<div id="feat" class="feat"></div>
+<div class="row"><label>Limit in all, $ <input id="limit" type="number" min="0" max="10000" step="1" style="width:100px"></label><label>For one book, $ (0: none) <input id="each" type="number" min="0" max="10000" step="1" style="width:100px"></label><button id="save">Save</button><span id="said" class="quiet"></span></div></details>
+<div class="box row"><b>Queue</b><button id="add">Add PDFs</button><input id="file" type="file" accept=".pdf" multiple hidden><label><input id="hold" type="checkbox"> New books wait until I add them</label><span id="sent" class="quiet" role="status"></span></div>
+<div class="row"><input id="find" placeholder="Find a book" aria-label="Find a book"><select id="which" aria-label="Which books"><option value="">All</option><option value="look">Needs you</option><option value="open">In the queue</option><option value="done">Done</option><option value="out">Crossed out</option></select><span id="count" class="quiet"></span>
+<span id="bulk" class="row" hidden><b id="picked"></b><button data-a="first">To the top</button><button data-a="include">Put in the queue</button><button data-a="skip">Cross out</button><button data-a="retry">Try again</button><button id="none">Clear</button></span></div>
+<div class="wide"><table class="grid"><thead><tr><th><input id="every" type="checkbox" aria-label="Pick all shown"></th><th>#</th><th>Book</th><th>PDF extracted</th><th>Page images</th><th>OCR</th><th>LLM corrections</th><th>Tagged</th><th>Done</th><th>Files</th><th></th></tr></thead><tbody id="rows"></tbody></table></div>
+<div class="box"><h2>Log</h2><pre id="log"></pre></div>
+<script>
+const $=id=>document.getElementById(id);let last=null,dirty=false,drag=null;const picked=new Set();
+const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;return e};
+const short=m=>m.replace("claude-",""),usd=n=>"$"+Number(n).toFixed(2),time=s=>s<60?s+" s":s<3600?Math.floor(s/60)+" min":Math.floor(s/3600)+" h "+Math.floor(s%3600/60)+" min";
+const words={done:"\u2713 yes",running:"\u25b6 running",sent:"\u2192 at the API",stopped:"\u2717 stopped",waiting:"\u00b7 waiting",off:"\u2013 off",later:"not built yet"},names={outline:"outline",tag:"mechanics",parts:"rule parts",ties:"amounts"};
+const mark=([s,d])=>{const e=el("span",words[s]+(d&&s!="stopped"?", "+d:""),"st "+s);if(d)e.title=d;return e};
+const lost=()=>{$("warn").textContent="The service does not answer. It may be stopped or restarting."};
+async function post(path,body){return fetch(path,{method:"POST",headers:{"X-Panel":"1","Content-Type":"application/json"},body})}
+async function ask(action,books=[]){try{const r=await post("/ask",JSON.stringify({action,books})),d=await r.json();if(r.ok)draw(d);else $("sent").textContent=d.error}catch{lost()}}
+const queue=()=>last.books.filter(b=>b.place!=null&&!isDone(b)&&!(last.now&&last.now.book==b.book)).sort((a,b)=>a.place-b.place).map(b=>b.book);
+const isDone=b=>b.steps&&b.steps.done[0]=="done";
+function move(book,to){const q=queue().filter(x=>x!=book);q.splice(Math.max(0,to),0,book);ask("order",q)}
+function money(s){$("brief").textContent=s.limit_usd?`${usd(s.held_usd)} of ${usd(s.limit_usd)}. On: ${s.features.filter(f=>f.model).map(f=>names[f.name]).join(", ")||"nothing"}`:"no limit set, so nothing is sent";
+if(!dirty){$("limit").value=s.limit_usd;$("each").value=s.book_limit_usd;$("feat").replaceChildren(...s.features.flatMap(f=>{const pick=el("select");pick.dataset.f=f.name;pick.setAttribute("aria-label",f.label);pick.append(new Option("Off",""),...s.models.map(m=>new Option(`${short(m.model)} ($${m.in} in, $${m.out} out)`,m.model)));pick.value=f.model;pick.onchange=()=>dirty=true;pick.disabled=!s.can_set;return[el("span",f.label),pick,el("span",`${f.answered} of ${s.books.length} books answered${f.out?`, ${f.out} sent`:""}`,"quiet")]}))}
+for(const i of["limit","each","save","add"])$(i).disabled=!s.can_set;if(!s.can_set)$("said").textContent="Give the page a password in the settings file to change these."}
+async function save(){const limit=Number($("limit").value),each=Number($("each").value),c={limit_usd:limit,book_limit_usd:each},on=[];document.querySelectorAll("#feat select").forEach(p=>{c[p.dataset.f+"_model"]=p.value;if(p.value)on.push(names[p.dataset.f]+" with "+short(p.value))});
+if(limit&&on.length&&!confirm(`Book text will be sent to Anthropic for: ${on.join(", ")}. It may spend up to $${limit.toFixed(2)} in all, counting what is spent already. Go on?`))return;
+try{const r=await post("/ask",JSON.stringify({action:"set",changes:c})),d=await r.json();if(r.ok){dirty=false;$("said").textContent="Saved";draw(d)}else $("said").textContent=d.error}catch{lost()}}
+async function upload(files){const said=[];for(const f of files){$("sent").textContent=`Sending ${f.name}`;try{const r=await post("/upload?name="+encodeURIComponent(f.name),f),d=await r.json();said.push(r.ok?`${f.name} added.`:`${f.name} refused: ${d.error}.`)}catch{said.push(`${f.name} did not arrive.`)}}$("sent").textContent=said.join(" ")}
+function table(head,rows){const t=el("table","","small"),h=el("tr");h.append(...head.map(x=>el("th",x)));t.append(h,...rows.map(r=>{const x=el("tr");x.append(...r.map(c=>el("td",String(c))));return x}));return t}
+function draw(s){last=s;money(s);const n=s.now,live=s.books.filter(b=>!b.skipped),done=live.filter(isDone).length,look=s.books.filter(b=>b.needs_you).length,q=queue();
+$("pause").textContent=s.paused?"Resume":"Pause";$("cut").disabled=!n;$("hold").checked=s.hold;
+$("now").textContent=n?`${n.book}: ${n.stage}, ${time(n.seconds)}${n.pages?`, page ${n.pages[0]} of ${n.pages[1]}`:""}${s.paused?" (pauses after this step)":""}`:s.paused?"Paused":"Nothing is running";
+$("nowbar").style.width=n&&n.pages?100*n.pages[0]/Math.max(1,n.pages[1])+"%":"0";const then=q.filter(b=>!n||b!=n.book);$("then").textContent=then.length?`Then: ${then.slice(0,4).join(", ")}${then.length>4?` and ${then.length-4} more`:""}`:"The queue is empty";
+$("card").textContent=s.card?`Graphics card: ${s.card.busy}% busy, ${(s.card.used_mb/1024).toFixed(1)} of ${(s.card.total_mb/1024).toFixed(1)} GB, ${s.card.celsius} \u00b0C`:"";
+$("sum").textContent=`${done} of ${live.length} done, ${look} need you, ${s.books.length-live.length} crossed out. Spent or out: ${usd(s.held_usd)} of ${usd(s.limit_usd)}. Disk: ${s.free_gb} of ${s.disk_gb} GB free.`;
+$("allbar").style.width=100*done/Math.max(1,live.length)+"%";
+$("warn").replaceChildren(...[s.paused?"":s.halt,...s.away,...s.twins.map(t=>`Refused: ${t.pdf} is the same file as ${t.first} (${t.book}).`)].filter(Boolean).map(t=>el("div",t)));
+const o=s.api.out,k=s.api.back;$("api").replaceChildren(...(o.length?[table(["Book","Asked for","Model","Pages","Out for","At most","Last answer"],o.map(b=>[b.book,names[b.feature],short(b.model),b.requests??"",b.seconds!=null?time(b.seconds):"",usd(b.at_most_usd),b.said||"not asked yet"]))]:[el("div","No batch is out")]),...(k.length?[el("div","Came back","quiet"),table(["Book","Asked for","Model","Cost"],k.map(b=>[b.book,names[b.feature],short(b.model),"$"+Number(b.usd).toFixed(4)]))]:[]));
+if(!drag)rows(s,q);
+const log=$("log"),end=log.scrollTop+log.clientHeight>=log.scrollHeight-8;log.textContent=s.lines.map(l=>l.join("  ")).join("\n");if(end)log.scrollTop=log.scrollHeight}
+function rows(s,q){const f=$("find").value.toLowerCase(),w=$("which").value,rank=b=>b.skipped?3:isDone(b)?2:b.state=="running"?0:1;
+const show=s.books.filter(b=>(b.book+" "+b.pdf+" "+b.sha256).toLowerCase().includes(f)&&(!w||(w=="look"?b.needs_you:w=="done"?isDone(b):w=="out"?b.skipped:!isDone(b)&&!b.skipped))).sort((a,b)=>rank(a)-rank(b)||(a.place??0)-(b.place??0)||a.book.localeCompare(b.book));
+$("count").textContent=show.length+" shown";for(const b of[...picked])if(!s.books.some(x=>x.book==b))picked.delete(b);$("bulk").hidden=!picked.size;$("picked").textContent=picked.size+" picked";$("every").checked=show.length&&show.every(b=>picked.has(b.book));
+$("every").onchange=e=>{show.forEach(b=>b.book&&(e.target.checked?picked.add(b.book):picked.delete(b.book)));draw(last)};
+$("rows").replaceChildren(...show.map(b=>{const r=el("tr"),k=b.steps,at=q.indexOf(b.book),box=el("input"),c=el("td"),place=el("td",at>=0?"\u2807 "+(at+1):s.now&&s.now.book==b.book?"now":"","place"),name=el("td","","name"),tags=el("td"),files=el("td","","files"),act=el("td","","act");
+if(b.skipped)r.className="cut";box.type="checkbox";box.checked=picked.has(b.book);box.disabled=!b.book;box.setAttribute("aria-label","Pick "+b.book);box.onchange=()=>{box.checked?picked.add(b.book):picked.delete(b.book);draw(last)};c.append(box);
+if(at>=0){place.draggable=true;place.title="Drag to another place";place.ondragstart=e=>{drag=b.book;e.dataTransfer.setData("text/plain",b.book);e.dataTransfer.effectAllowed="move"};place.ondragend=()=>{drag=null;draw(last)};
+r.ondragover=e=>{if(drag){e.preventDefault();r.classList.add("over")}};r.ondragleave=()=>r.classList.remove("over");r.ondrop=e=>{e.preventDefault();const from=drag;drag=null;if(from&&from!=b.book){const rest=q.filter(x=>x!=from);move(from,rest.indexOf(b.book))}}}
+if(b.cover){const i=el("img","","cover");i.src=b.cover;i.alt="";i.loading="lazy";i.width=58;i.onerror=()=>i.remove();name.append(i)}name.append(el("b",b.book||"-"),el("div",b.pdf,"quiet pdf"));if(b.sha256){const h=el("code",b.sha256.slice(0,12),"quiet");h.title="SHA-256 "+b.sha256;name.append(h)}
+if(b.needs_you)name.append(el("div",b.needs_you,"look"));if(b.notes)name.append(el("div",b.notes,"quiet"));
+const add=(t,fn,say)=>{const x=el("button",t);x.onclick=fn;if(say){x.title=say;x.setAttribute("aria-label",say+": "+b.book)}act.append(x)};
+if(b.book){if(b.skipped)add("Put in the queue",()=>ask("include",[b.book]));else{if(at>0){add("\u2912",()=>move(b.book,0),"To the top");add("\u2191",()=>move(b.book,at-1),"Up")}if(at>=0&&at<q.length-1)add("\u2193",()=>move(b.book,at+1),"Down");if(b.needs_you)add("Try again",()=>ask("retry",[b.book]));if(at>=0||(s.now&&s.now.book==b.book))add("Cross out",()=>ask("skip",[b.book]))}}
+const cell=x=>{const t=el("td");t.append(mark(x));return t};
+if(!k){r.append(c,place,name,...Array.from({length:7},()=>el("td")),act);return r}
+for(const[n,v]of k.tagged){const d=el("div");d.append(mark(v),el("span"," "+n,"quiet"));tags.append(d)}
+for(const[t,h]of b.links){const a=el("a",t);a.href=h;a.target="_blank";a.rel="noopener";files.append(a)}if(!s.can_set)files.append(el("span","needs a password","quiet"));
+r.append(c,place,name,cell(k.extracted),cell(k.images),cell(k.ocr),cell(k.corrected),tags,cell(k.done),files,act);return r}))}
+async function tick(){try{const r=await fetch("/state");if(!r.ok)throw 0;draw(await r.json())}catch{lost()}setTimeout(tick,3000)}
+$("save").onclick=save;$("limit").oninput=$("each").oninput=()=>{dirty=true;$("said").textContent=""};
+$("pause").onclick=()=>ask(last&&last.paused?"resume":"pause");$("cut").onclick=()=>ask("cut");$("again").onclick=()=>ask("retry");$("hold").onchange=e=>ask(e.target.checked?"hold":"flow");
+$("add").onclick=()=>$("file").click();$("file").onchange=e=>{upload([...e.target.files]);e.target.value=""};
+document.querySelectorAll("#bulk button[data-a]").forEach(x=>x.onclick=()=>{const b=last.books.map(y=>y.book).filter(y=>picked.has(y));picked.clear();ask(x.dataset.a,b)});$("none").onclick=()=>{picked.clear();draw(last)};
+$("find").oninput=$("which").onchange=()=>last&&draw(last);tick();
+</script></body></html>
