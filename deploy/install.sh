@@ -38,7 +38,9 @@ if [ -e /dev/nvidia0 ]; then
     fi
 fi
 if "$home/.venv/bin/pip" show -q "$other" 2>/dev/null; then "$home/.venv/bin/pip" uninstall -q -y onnxruntime onnxruntime-gpu; fi
-"$home/.venv/bin/pip" install -q -c "$home/deploy/constraints.txt" -e "$home[extract,tag,export,$reader]"
+"$home/.venv/bin/pip" install -q -c "$home/deploy/constraints.txt" -e "$home[extract,tag,$reader]"
+# PyMuPDF asks for the processor's build of ONNX Runtime, for a part this tool does not use. Taken along, it would overwrite the card's.
+"$home/.venv/bin/pip" install -q --no-deps -c "$home/deploy/constraints.txt" pymupdf
 
 mkdir -p "$data/inbox" "$data/data" "$etc"
 # Only the folders themselves: what is in a bind-mounted folder keeps its owner.
@@ -61,7 +63,7 @@ if [ "$card" = yes ]; then
         sed -i 's/^# *ocr_device = "cuda".*/ocr_device = "cuda"/' "$etc/settings.toml"
         grep -q '^ocr_device = "cuda"' "$etc/settings.toml" || echo "OCR stays off the card: set ocr_device = \"cuda\" in $etc/settings.toml to use it" >&2
     else
-        echo "The card did not pass its check, so OCR stays on the processor. Run the check again: $home/.venv/bin/python $home/deploy/check_card.py" >&2
+        echo "The card did not pass its check. Where the settings already say ocr_device = \"cuda\", OCR refuses until it does. Run the check again: $home/.venv/bin/python $home/deploy/check_card.py" >&2
     fi
 fi
 if [ -f "$etc/anthropic-api-key.txt" ]; then

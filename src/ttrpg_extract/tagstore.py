@@ -27,6 +27,11 @@ adapter, and each gives its tags the check that store can stand behind:
   words it is an amount of and the words it holds under (family
   `tie-model`: `amount`, and `of` and `under` each pointing at its amount's
   span). One model run.
+- **The newest sorting run** (`sort/<version>/<run>/`): what a block or a
+  sentence is (family `passage`), and `reader` where not everyone may read
+  it: `judge`, or `spoiler`. A block with a `passage` tag and no `reader` tag
+  was read and is for anyone. It is the run the shorter versions are cut
+  from; a block that reads otherwise today has no tag.
 - **The local reader** (`ruleparts.find`, no model): the parts of a rule
   read from notation, from the keywords the book registers by count, and
   from the terms the rule-part runs located (family `rule`), on a span of a
@@ -74,14 +79,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from . import audience, marking, modelparts, modelties, outline, paths, ruleparts, store, textnorm, verify
+from . import audience, marking, modelparts, modelties, outline, paths, ruleparts, sorting, store, textnorm, verify
 from .calibration import Calibration
 from .models import Model, PageRequest, RawTagResult, SrdReading
 
 VOCABULARY = Path(__file__).with_name("vocabulary.json")
 _TOKEN = re.compile(r"[A-Za-z0-9._-]+")
 
-Source = Literal["tag", "outline", "reading", "audience", "parts", "ties", "code"]
+Source = Literal["tag", "outline", "reading", "audience", "parts", "ties", "sort", "code"]
 Check = Literal["run", "reader", "code", "count", "located"]
 
 WITHDRAWN = "withdrawn"
@@ -93,6 +98,8 @@ AUDIENCE = "audience"
 RULE = "rule"  # the local reader's rule parts
 RULE_MODEL = "rule-model"  # a rule-part run's located parts
 TIE_MODEL = "tie-model"  # a tie run's amounts and their ends
+PASSAGE = "passage"  # the sorting run: what a block or a sentence is
+READER = "reader"  # the same run: who alone may read it
 SPAN_FAMILIES = (RULE, RULE_MODEL, TIE_MODEL)
 LOCAL = "code/ruleparts"  # the run name of the local reading
 
@@ -392,6 +399,26 @@ def registry_record(cal: Calibration, reg: Registry) -> dict:
     }
 
 
+def from_sort_run(cal: Calibration, run: str, model: str, found: "sorting.Sorted") -> tuple[Run, tuple[Tag, ...]]:
+    """A sorting run as its answers were read (`sorting.verify_all`)."""
+    book, at = cal.book.book, cal.book.extraction_id
+    tags: list[Tag] = []
+    for block_id in found.still_reads(cal):
+        by: dict[tuple[str, str], list[int]] = defaultdict(list)
+        for n, (kind, reader) in found.parts.get(block_id, {}).items():
+            by[(PASSAGE, kind)].append(n)
+            by[(READER, reader)].append(n)
+        if block_id in found.whole:
+            kind, reader = found.whole[block_id]
+            by = {(PASSAGE, kind): [], (READER, reader): []}  # type: ignore[assignment]
+        tags.extend(
+            Tag(book=book, extraction=at, run=run, family=family, value=value, anchor=block_id, blocks=(block_id,), sentences=tuple(sorted(ns)), check="run")
+            for (family, value), ns in sorted(by.items())
+            if value != "anyone"
+        )
+    return Run(run=run, source="sort", model=model, extraction=at, shown=tuple(found.shown)), tuple(tags)
+
+
 @dataclass
 class Gathered:
     """Every run of a book that could be read, its tags, and what was refused."""
@@ -514,6 +541,13 @@ def gather(root: Path, cal: Calibration) -> Gathered:
                     refuse(store_name, "the responses were not collected for the requests on disk")
                 else:
                     keep(*adapter(cal, f"{store_name}/{vdir.name}/{run_home.name}", str(batch.get("model", "")), requests, raws))
+    # The sorting run the shorter versions are cut from.
+    if (home / "sort").is_dir():
+        answers, name = sorting.stored(root, cal)
+        if answers is None:
+            refuse("sort", "not collected, or made from another extraction")
+        else:
+            keep(*from_sort_run(cal, f"sort/{name}", str(store.read_json(home / "sort" / name / "batch.json").get("model", "")), answers))  # type: ignore[union-attr]
     # The local reader, with the terms the rule-part runs located.
     parts_runs = [r.run for r in found.runs if r.source == "parts"]
     run, tags, found.registry = local_reading(cal, (t for t in found.tags if t.family == RULE_MODEL), parts_runs)
@@ -628,6 +662,10 @@ def items(found: Gathered) -> tuple[Item, ...]:
             check = "readers2" if k == n >= 2 else "reader"
             sentences = () if len(ss) == count else tuple(ss)
             out.append(Item("srd", cls, block, sentences, check, k, n, giving, tuple(sorted({runs[g].model for g in giving}))))
+    # The one sorting run: per block and sentences, as it answered.
+    for tag in found.tags:
+        if tag.family in (PASSAGE, READER):
+            out.append(Item(tag.family, tag.value, tag.anchor, tag.sentences, tag.check, 1, 1, (tag.run,), (runs[tag.run].model,)))
     # Span families: per span of a block, among the runs of the same store
     # shown the block. The local reading is one run; its check is the tag's.
     by_span: dict[tuple[str, str, str, tuple[int, int] | None, tuple[int, int] | None, str], set[str]] = defaultdict(set)

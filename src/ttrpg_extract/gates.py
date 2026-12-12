@@ -69,6 +69,7 @@ GATE_ORDER: tuple[str, ...] = (
     "repeats",
     "labels",
     "list_lines",
+    "strays",
     "splits",
     "names",
     "folios",
@@ -1342,6 +1343,55 @@ def gate_list_lines(cal: Calibration) -> GateReport:
     return _report("list_lines", checked, checked, findings, note)
 
 
+STRAY = "lies over a paragraph that breaks off"
+"""The snippet of a `strays` finding: its shape, no word of the book."""
+
+
+def gate_strays(cal: Calibration) -> GateReport:
+    """No block of text lies over a whole paragraph that breaks off.
+
+    Where the layout model laid one region over several paragraphs, Docling
+    can give that region the last line of each, so the paragraphs break off
+    and their ends stand together in a block of their own, often behind the
+    heading above them (D125). `extract` now leaves such a region out; a book
+    extracted before that keeps the fault until it is extracted again.
+
+    A block of prose is a finding when another one of the same left edge, of
+    twenty letters or more, lies wholly within its height, ends above its
+    end, and does not end as a sentence does. Keyed by the block's id.
+
+    It cannot see paragraphs that were run together into one block; the note
+    says so."""
+    per: dict[int, list[Block]] = {}
+    for block in cal.flow:
+        if cal.kind(block) == "body" and block.label != "table" and block.text.strip():
+            per.setdefault(block.page, []).append(block)
+    findings = []
+    for here in per.values():
+        for over in here:
+            a = over.bbox
+            for block in here:
+                b, text = block.bbox, textnorm.clean(block.text).rstrip()
+                if (
+                    block is not over
+                    and len(text) >= 20
+                    and text[-1] not in ".!?:;)]\"'\u201d\u2019"
+                    and abs(a.x0 - b.x0) < 6
+                    and a.top <= b.bottom - 0.9 * (b.bottom - b.top)
+                    and b.bottom < a.bottom - 4
+                ):
+                    findings.append(Finding(gate="strays", key=over.id, page=over.page, block_id=over.id, snippet=STRAY))
+                    break
+    checked = sum(map(len, per.values()))
+    if checked == 0:
+        return _report("strays", 0, 0, (), "no prose in the flow, so there was nothing to check")
+    note = (
+        f"checked {checked} of {checked} blocks of prose; {len(findings)} lie over a paragraph that breaks off and may hold its last line; "
+        "not checkable: paragraphs the layout ran together into one block"
+    )
+    return _report("strays", checked, checked, findings, note)
+
+
 def _table_rows(block: Block) -> list[str]:
     """The rows of a table block's text that hold anything."""
     return [row for row in block.text.splitlines() if row.strip()]
@@ -1496,6 +1546,7 @@ def run_gates(
         gate_repeats(cal),
         gate_labels(cal),
         gate_list_lines(cal),
+        gate_strays(cal),
         gate_splits(cal),
         gate_names(cal),
         gate_folios(cal),

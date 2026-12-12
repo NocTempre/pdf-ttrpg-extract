@@ -30,8 +30,10 @@ The shape read here is what docling 2.150.1 / docling-core 2.107.0 export
 from __future__ import annotations
 
 import json
+import sys
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from os import PathLike
 from pathlib import Path
 from typing import Any
@@ -412,6 +414,64 @@ device that moves a box or reorders a block yields another extraction; the
 device used is recorded beside the extraction (`store.save_extraction`)."""
 
 
+_TEXT_REGIONS = frozenset({"text", "list_item", "section_header", "title", "caption", "footnote"})
+Region = tuple[str, float, tuple[float, float, float, float]]
+"""What the layout model proposes: (label, how sure it is, (left, top, right, bottom))."""
+
+
+def doubled_regions(regions: Sequence[Region]) -> list[int]:
+    """The places in `regions` of text regions that lie over ground the layout
+    model also read as two or more separate text regions, and read at least as
+    surely.
+
+    Docling gives each line of the PDF to the region that covers most of it.
+    The model's boxes can stand a few points high, so a paragraph's last line
+    lies partly outside its own box and wholly inside a region laid over the
+    column: that region then takes the last line of every paragraph, and the
+    heading above them, as one block."""
+
+    def area(b: tuple[float, float, float, float]) -> float:
+        return max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+
+    def shared(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+        return area((max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])))
+
+    size = [area(box) if label in _TEXT_REGIONS else 0.0 for label, _, box in regions]
+    over: list[int] = []
+    for i in sorted(range(len(regions)), key=size.__getitem__):  # the small first, so that what is left out counts for nothing in a larger one
+        _, sure, box = regions[i]
+        inside = [j for j, (_, _, other) in enumerate(regions) if j != i and j not in over and 0 < size[j] <= 0.9 * size[i] and shared(other, box) >= 0.9 * size[j]]
+        apart: list[int] = []
+        for j in sorted(inside, key=lambda j: -size[j] * regions[j][1]):  # a paragraph before a heading read inside it
+            if all(shared(regions[j][2], regions[k][2]) < 0.3 * min(size[j], size[k]) for k in apart):
+                apart.append(j)
+        ground = sum(size[j] for j in apart)
+        if len(apart) >= 2 and ground > 0.6 * size[i] and sum(size[j] * regions[j][1] for j in apart) >= sure * ground:
+            over.append(i)
+    return sorted(over)
+
+
+@contextmanager
+def _without_doubled_regions() -> Iterator[dict[int, int]]:
+    """While it is open, Docling's layout leaves out the regions
+    `doubled_regions` names. Gives page -> how many, for every page it saw."""
+    from docling.utils.layout_postprocessor import LayoutPostprocessor
+
+    seen: dict[int, int] = {}
+    real = LayoutPostprocessor.__init__
+
+    def init(self: Any, page: Any, clusters: Any, *args: Any, **kwargs: Any) -> None:
+        over = set(doubled_regions([(c.label.value, c.confidence, (c.bbox.l, c.bbox.t, c.bbox.r, c.bbox.b)) for c in clusters]))
+        seen[page.page_no] = len(over)
+        real(self, page, [c for i, c in enumerate(clusters) if i not in over], *args, **kwargs)
+
+    LayoutPostprocessor.__init__ = init  # type: ignore[method-assign]
+    try:
+        yield seen
+    finally:
+        LayoutPostprocessor.__init__ = real  # type: ignore[method-assign]
+
+
 def convert(
     pdf_path: str | PathLike[str], *, pages: tuple[int, int] | None = None, device: str = "auto"
 ) -> dict:
@@ -458,9 +518,14 @@ def convert(
         allowed_formats=[InputFormat.PDF],
         format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=options)},
     )
-    result = converter.convert(Path(pdf_path), raises_on_error=True, **kwargs)
+    with _without_doubled_regions() as seen:
+        result = converter.convert(Path(pdf_path), raises_on_error=True, **kwargs)
     if result.status != ConversionStatus.SUCCESS:
         raise ExtractionError(f"Docling conversion ended as {result.status.value}, not success")
+    if not seen:
+        raise ExtractionError("this Docling's layout does not pass through the step that leaves doubled regions out; nothing was saved")
+    if any(seen.values()):
+        print(f"layout    {sum(seen.values())} region(s) laid over separate paragraphs left out, on {sum(map(bool, seen.values()))} of {len(seen)} page(s)", file=sys.stderr)
     return json.loads(json.dumps(result.document.export_to_dict()))
 
 

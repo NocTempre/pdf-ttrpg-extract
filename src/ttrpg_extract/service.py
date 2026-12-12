@@ -66,7 +66,7 @@ FEATURES = {
     "tag": "Game mechanics: where each is defined and used",
     "parts": "The parts of each rule",
     "ties": "Amounts: what each is of, and when it holds",
-    "sort": "What each passage is, and whether only the judge may read it (the Build tab needs this)",
+    "sort": "What each passage is, and who may read it: anyone, the judge, or nobody before play, a spoiler (the Build tab needs this)",
 }
 """What a model is asked, each by the command of that name, and said for a person."""
 
@@ -81,6 +81,15 @@ TAG_TOKENS = 10_000
 
 SWEEP, POLL = 600.0, 300.0
 """Seconds between looks at what to send and collect while books are worked on, and between two questions about one batch."""
+
+
+REDO: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "all": (("",), ()),
+    "images": (("source/{book}.manifest.json",), ("source",)),
+    "ocr": (("ocr", "readings.json"), ("ocr", "readings")),
+    **{feature: ((folder,), (feature, f"{feature}-collect", *(("requests",) if feature == "tag" else ()))) for feature, folder in KEPT},
+}
+"""A step a person can have done again -> (what of the book's folder is set aside, the stages whose failures are forgotten). "all" is the whole folder and every failure."""
 
 
 class ServiceError(ValueError):
@@ -401,13 +410,14 @@ class Control:
         self.hold = bool(kept.get("hold"))  # a book not seen before waits until it is added to the queue
         self.seen: set[str] = set(kept.get("seen", ()))
         self.again: set[str] = set()
+        self.redo: dict[str, list[str]] = dict(kept.get("redo", {}))  # book -> the steps to be done again from nothing
 
-    def ask(self, action: str, books: str | Sequence[str], known: set[str]) -> None:
+    def ask(self, action: str, books: str | Sequence[str], known: set[str], step: str = "") -> None:
         """Take one request, for one book or several. `known`: the books there are."""
         wanted = list(dict.fromkeys([books] if isinstance(books, str) and books else books or ()))
         if not all(isinstance(b, str) and b and b in known for b in wanted):
             raise ValueError("no such book")
-        if not wanted and action in ("first", "skip", "include", "order"):
+        if not wanted and action in ("first", "skip", "include", "order", "redo"):
             raise ValueError("no book is named")
         with self.lock:
             if action in ("pause", "resume"):
@@ -416,6 +426,12 @@ class Control:
                 self.hold = action == "hold"
             elif action == "retry":
                 self.again |= set(wanted) or known
+            elif action == "redo":
+                if step not in REDO:
+                    raise ValueError("no such step")
+                for book in wanted:
+                    self.redo[book] = sorted({*self.redo.get(book, ()), step})
+                self.again |= set(wanted)
             elif action == "first":
                 self.first = [*wanted, *(b for b in self.first if b not in wanted)]
             elif action == "order":
@@ -441,13 +457,18 @@ class Control:
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        store.write_json(self.path, {"paused": self.paused, "hold": self.hold, "skip": sorted(self.skip), "first": self.first, "seen": sorted(self.seen)})
+        store.write_json(self.path, {"paused": self.paused, "hold": self.hold, "skip": sorted(self.skip), "first": self.first, "seen": sorted(self.seen), "redo": self.redo})
 
     def take(self, left: list[Book]) -> Book:
         """The book to do next, out of those left."""
         with self.lock:
             at = {b.alias: i for i, b in enumerate(left)}
             return left.pop(next((at[a] for a in self.first if a in at), 0))
+
+    def cleared(self, book: str) -> None:
+        with self.lock:
+            self.redo.pop(book, None)
+            self._save()
 
     def finished(self, book: str, done: bool) -> None:
         """The book had its turn. Only a book that is done gives up its place."""
@@ -602,6 +623,46 @@ class Service:
         self.cutting = True
         process.terminate()
         return True
+
+    def again(self, step: str, books: Sequence[str]) -> None:
+        """Ask for one step of one or several books to be done again from nothing."""
+        if step not in REDO:
+            raise ValueError("no such step")
+        books = list(books) if isinstance(books, (list, tuple)) else []
+        if step in FEATURES and not self.settings.model(step):
+            raise ValueError("no model is picked for this step (Models and spending), so nothing would be asked again")
+        for book in books if all(isinstance(b, str) and b for b in books) else ():
+            for feature, folder in KEPT:
+                home, deep = paths.book_dir(self.root, book) / folder, "*/" if feature == "tag" else "*/*/"
+                if step in ("all", feature) and any(home.glob(f"{deep}batch.json")) and not any(home.glob(f"{deep}raw.jsonl")):
+                    raise ValueError(f"{book}: an answer is still out at the API; try again when it is back")
+        self.control.ask("redo", books, {b.alias for b in self.books if b.alias}, step)
+        now = self.now
+        if now and now["book"] in books and (step == "all" or now["stage"] in REDO[step][1]):
+            self.cut()
+
+    def _set_aside(self) -> None:
+        """Clear what a person asked to have done again. Called between
+        stages only. What a step had made is moved, since an answer may have
+        been paid for; the last one of each step is kept."""
+        for book, asked in list(self.control.redo.items()):
+            home, failed = paths.book_dir(self.root, book), self._failed(book)
+            for step in ["all"] if "all" in asked else asked:
+                names, forgotten = REDO[step]
+                aside = self.root / HOME / "cleared" / book / step
+                shutil.rmtree(aside, ignore_errors=True)
+                for name in names:
+                    old = home / name.format(book=book) if name else home
+                    if old.exists():
+                        aside.mkdir(parents=True, exist_ok=True)
+                        os.replace(old, aside / (old.name if name else "book"))
+                failed = {} if step == "all" else {k: v for k, v in failed.items() if k not in forgotten}
+                self.say(f"{book}: {'the whole book' if step == 'all' else step} set aside, to be done again")
+            if self._failures(book).exists():
+                store.write_json(self._failures(book), failed)
+            self.before.pop(book, None)
+            self.needs.pop(book, None)
+            self.control.cleared(book)
 
     def build(self, kind: str, books: Sequence[str], name: str = "") -> None:
         """Ask for one version of one or several books. A book whose passages
@@ -772,7 +833,7 @@ class Service:
     def _stored_tags(self, alias: str) -> list[Path]:
         """Collected answers of runs made by hand or by a later stage: `source` reads them all."""
         home = paths.book_dir(self.root, alias)
-        return [p for folder in ("tags", "audience", "parts", "ties", "srd") for p in (home / folder).rglob("*.json*") if p.name not in ("requests.jsonl", "batch.json")] if home.is_dir() else []
+        return [p for folder in ("tags", "audience", "parts", "ties", "sort", "srd") for p in (home / folder).rglob("*.json*") if p.name not in ("requests.jsonl", "batch.json")] if home.is_dir() else []
 
     # -- what a model is asked beyond the outline ------------------------
 
@@ -974,6 +1035,7 @@ class Service:
         self.sweep()
         left = list(self.books)
         while left:
+            self._set_aside()
             book = self.control.take(left)
             if book.alias in self.control.skip:
                 book.waits, book.state = True, "left out"

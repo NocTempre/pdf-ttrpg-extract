@@ -16,8 +16,9 @@ tag = ["anthropic"]
 ocr = ["rapidocr", "onnxruntime", "pypdfium2", "pillow", "numpy"]
 # The same on an NVIDIA card. Never both: the two builds of ONNX Runtime install into one folder.
 ocr-cuda = ["rapidocr", "onnxruntime-gpu[cuda,cudnn]", "pypdfium2", "pillow", "numpy"]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "playwright"]
 # Runs real Docling on a generated PDF: pytest -m docling
+# Not together with ocr-cuda: PyMuPDF brings the other ONNX Runtime. deploy/install.sh takes it without what it asks for.
 export = ["pymupdf"]
 integration = ["docling", "pymupdf"]
 

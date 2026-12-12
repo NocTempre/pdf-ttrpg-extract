@@ -81,6 +81,9 @@ class Rapid:
         import rapidocr
 
         params = {"Global.log_level": "error"}
+        if not threads and hasattr(os, "sched_getaffinity") and len(os.sched_getaffinity(0)) < (os.cpu_count() or 1):
+            # A container given some of the machine's cores: ONNX Runtime would ask for the others too, and print an error for each.
+            threads = len(os.sched_getaffinity(0))
         if threads:
             params["EngineConfig.onnxruntime.intra_op_num_threads"] = threads
             params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1

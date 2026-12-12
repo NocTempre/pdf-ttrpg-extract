@@ -53,9 +53,11 @@ def steps(worker: Service, alias: str, now: dict) -> tuple[dict, list[list[str]]
     root, at = worker.root, f"/files/{alias}/"
     home, source, read = paths.book_dir(root, alias), paths.source_dir(root, alias), paths.ocr_dir(root, alias)
     stage = now.get("stage", "") if now and now.get("book") == alias else ""
-    failed = worker._failed(alias)
+    failed, again = worker._failed(alias), worker.control.redo.get(alias, ())
 
     def step(done: bool, stages: tuple[str, ...], detail: str = "", on: bool = True) -> list[str]:
+        if "all" in again or any(stages[0] in service.REDO[s][1] for s in again):
+            return ["waiting", "to be done again"]
         if stage in stages:
             return ["running", detail]
         if any(s in failed for s in stages):
@@ -397,6 +399,11 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                 books = asked.get("books", [])
                 if asked["action"] == "cut":
                     worker.cut()
+                elif asked["action"] == "redo":
+                    if not worker.settings.panel_password:
+                        raise ValueError("a step can be done again from here only when the settings give the page a password")
+                    worker.again(str(asked.get("step", "")), books)
+                    _steps[1] = None  # looked at again at once
                 elif asked["action"] == "build":
                     worker.build(str(asked.get("kind", "")), books, str(asked.get("name", "")))
                 else:

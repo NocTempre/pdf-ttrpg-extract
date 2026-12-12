@@ -44,6 +44,24 @@
     "novel": "an entry for a thing that is the game's own invention, taken out whole"
    }
   },
+  "passage": {
+   "made_by": "a sorting run: what a model called a block or a sentence it was shown by number",
+   "values": {
+    "rule": "anything that says how the game is played",
+    "lore": "the world and its people, and what a player's choices are like in it, with no rule",
+    "example": "a worked example of play or of a rule",
+    "note": "the author's advice, reasons, or explanation, with no rule",
+    "content": "ready-made things to pick or roll",
+    "front": "names of the makers, licence, contents, index, advertising"
+   }
+  },
+  "reader": {
+   "made_by": "a sorting run: who alone may read a block or a sentence; a block with a passage tag and none of these is for anyone",
+   "values": {
+    "judge": "what only the person who runs the game uses",
+    "spoiler": "what would spoil play for a player who read it beforehand"
+   }
+  },
   "rule": {
    "made_by": "the local reader (ruleparts.find, no model), on a span of a block; its check says what it needed",
    "values": {

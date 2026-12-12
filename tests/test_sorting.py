@@ -24,11 +24,11 @@ def book(alias="vorls"):
 def answered(request, ids, extra=()):
     number = {i: n for n, i in sorting.numbered(request).items()}
     groups = [
-        {"ids": [ids["rule"]], "sentences": [], "kind": "rule", "judge": False},
-        {"ids": [ids["lore"]], "sentences": [], "kind": "lore", "judge": False},
-        {"ids": [ids["secret"]], "sentences": [], "kind": "lore", "judge": True},
-        {"ids": [ids["both"]], "sentences": [1], "kind": "lore", "judge": False},
-        {"ids": [ids["both"]], "sentences": [2], "kind": "rule", "judge": False},
+        {"ids": [ids["rule"]], "sentences": [], "kind": "rule", "reader": "anyone"},
+        {"ids": [ids["lore"]], "sentences": [], "kind": "lore", "reader": "anyone"},
+        {"ids": [ids["secret"]], "sentences": [], "kind": "lore", "reader": "spoiler"},
+        {"ids": [ids["both"]], "sentences": [1], "kind": "lore", "reader": "anyone"},
+        {"ids": [ids["both"]], "sentences": [2], "kind": "rule", "reader": "anyone"},
         *extra,
     ]
     groups = [{("passages" if k == "ids" else k): ([number.get(i, 999) for i in v] if k == "ids" else v) for k, v in g.items()} if isinstance(g, dict) else g for g in groups]
@@ -60,17 +60,17 @@ def test_an_answer_for_what_was_not_shown_is_dropped_and_counted():
     heading = next(iter(request.cues))
     assert heading not in sorting.numbered(request).values() and "# heading | p" in sorting.render(request)
     wrong = [
-        {"ids": ["#/texts/999"], "sentences": [], "kind": "rule", "judge": False},
-        {"ids": [ids["silent"]], "sentences": [], "kind": "poem", "judge": False},
-        {"ids": [ids["silent"]], "sentences": [9], "kind": "rule", "judge": False},
-        {"ids": [ids["silent"], ids["rule"]], "sentences": [1], "kind": "rule", "judge": False},
+        {"ids": ["#/texts/999"], "sentences": [], "kind": "rule", "reader": "anyone"},
+        {"ids": [ids["silent"]], "sentences": [], "kind": "poem", "reader": "anyone"},
+        {"ids": [ids["silent"]], "sentences": [9], "kind": "rule", "reader": "anyone"},
+        {"ids": [ids["silent"], ids["rule"]], "sentences": [1], "kind": "rule", "reader": "anyone"},
         {"ids": [ids["silent"]], "sentences": [], "kind": "rule"},
-        {"ids": [heading], "sentences": [], "kind": "rule", "judge": False},
-        {"ids": [ids["secret"]], "sentences": [], "kind": "lore", "judge": False},
+        {"ids": [heading], "sentences": [], "kind": "rule", "reader": "anyone"},
+        {"ids": [ids["secret"]], "sentences": [], "kind": "lore", "reader": "anyone"},
         "no answer",
     ]
     found = sorting.verify_all([request], [answered(request, ids, wrong)])
-    assert ids["silent"] not in found.whole and found.whole[ids["secret"]] == ("lore", True) and sum(found.dropped.values()) == len(wrong)
+    assert ids["silent"] not in found.whole and found.whole[ids["secret"]] == ("lore", "spoiler") and sum(found.dropped.values()) == len(wrong)
     assert sorting.verify_all([request], []).failed == 1
 
 
@@ -119,10 +119,32 @@ def test_a_sentence_labelled_an_example_goes_and_a_heading_over_nothing_is_no_pa
     cal = Calibration(built, profile_for(built))
     (request,) = sorting.build_requests(cal)
     number = {i: n for n, i in sorting.numbered(request).items()}
-    group = lambda x, kind, judge: {"passages": [number[getattr(x, "id", x)]], "sentences": [], "kind": kind, "judge": judge}  # noqa: E731
+    group = lambda x, kind, judge: {"passages": [number[getattr(x, "id", x)]], "sentences": [], "kind": kind, "reader": "judge" if judge else "anyone"}  # noqa: E731
     raw = RawTagResult(request_id=request.request_id, model="m", prompt_version="v", payload={"groups": [group(rule, "rule", False), group(one, "lore", True), group(two, "lore", True), group(lore, "lore", False)]})
     found = sorting.verify_all([request], [raw])
     rules, player, primer = (printed(cal, found, v) for v in sorting.VERSIONS)
     assert "adds 1" in rules and "Examples" not in rules and "Examples" in player
     assert "THIRD WALL" not in player and "KEEPER" not in player and "VAULTING" in player
     assert primer.split(" ", 1)[0] == "FOLK" and "VAULTING" not in primer and LORE in primer
+
+
+def test_a_spoiler_is_told_from_the_judges_work_and_both_are_tags(tmp_path):
+    from ttrpg_extract import tagstore
+
+    built, ids = book()
+    cal = Calibration(built, profile_for(built))
+    (request,) = sorting.build_requests(cal)
+    number = {i: n for n, i in sorting.numbered(request).items()}
+    found = sorting.verify_all([request], [answered(request, ids, [{"ids": [ids["silent"]], "sentences": [], "kind": "note", "reader": "judge"}])])
+    assert "1 for the judge only, 1 a spoiler" in sorting.render_summary(found)
+    out = sorting.cut(cal, found, "player").cut.blocks
+    assert out[ids["secret"]] == sorting.SPOILER and out[ids["silent"]] == sorting.JUDGE_ONLY
+    run, tags = tagstore.from_sort_run(cal, "sort/v/m", "m", found)
+    got = {(t.family, t.value, t.anchor, t.sentences) for t in tags}
+    assert {("reader", "spoiler", ids["secret"], ()), ("reader", "judge", ids["silent"], ()), ("passage", "lore", ids["both"], (1,)), ("passage", "rule", ids["both"], (2,))} <= got
+    assert not any(value == "anyone" for _, value, _, _ in got) and set(sorting.KINDS) == tagstore.vocabulary()["passage"]
+    held = tagstore.Gathered(runs=[run], tags=list(tags))
+    assert "reader:spoiler~run" in {i.text() for i in tagstore.items(held)} and not tagstore.unplaced(held, tagstore.items(held))
+    # An answer to the request before, which asked for the judge alone, is still read.
+    old = RawTagResult(request_id=request.request_id, model="m", prompt_version="v", payload={"groups": [{"passages": [number[ids["secret"]]], "sentences": [], "kind": "lore", "judge": True}]})
+    assert sorting.verify_all([request], [old]).whole == {ids["secret"]: ("lore", "judge")}

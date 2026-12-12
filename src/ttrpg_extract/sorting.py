@@ -1,9 +1,10 @@
-"""What each passage is and whether only the judge may read it, and the three
+"""What each passage is and who may read it, and the three
 shorter versions of a book made from that (D124).
 
 One request shows a model some pages as `srdcut.ask` would show them to a
-reader, each sentence numbered, and asks for a kind of each passage and
-whether it is for the judge only. It points at passages and sentences by
+reader, each sentence numbered, and asks for a kind of each passage and who
+may read it (`READERS`): anyone, the judge alone because it is the judge's
+work, or the judge alone because it would spoil play (D125). It points at passages and sentences by
 number and writes no text. Passages are numbered within a request because a
 model asked for block ids shortened four in ten of them. A number the request
 did not show, a word the list does not hold, and a number the passage does not have are dropped and counted.
@@ -13,8 +14,8 @@ The versions (`VERSIONS`) are cuts of one text, printed by `srd`:
 - `srd`: the rules. What is read as lore, an example, a note, ready-made
   content or front matter is left out, with what the book's stored SRD
   readings and labels leave out already.
-- `player`: everything but what is for the judge.
-- `primer`: the lore that is not for the judge, and no rule.
+- `player`: everything but what is for the judge and what is a spoiler.
+- `primer`: the lore anyone may read, and no rule.
 
 The last two keep only what was read: a passage or a sentence no answer
 covers is left out and counted, since it may hold a secret.
@@ -34,7 +35,7 @@ from .audience import _JUDGE, _example_block
 from .calibration import Calibration
 from .models import Block, PageRequest, RawTagResult, SrdReading
 
-VERSION_PREFIX = "sort2"
+VERSION_PREFIX = "sort3"
 TOOL_NAME = "record_sorting"
 DEFAULT_MAX_TOKENS = 16_000
 REQUEST_CHARS = 9_000
@@ -48,13 +49,20 @@ KINDS: Mapping[str, str] = {
     "content": "ready-made things to pick or roll: random tables, lists of names, templates, sample characters.",
     "front": "names of the makers, licence, contents, index, advertising.",
 }
+READERS: Mapping[str, str] = {
+    "anyone": "what a player may read.",
+    "judge": _JUDGE,
+    "spoiler": "what would spoil play for a player who read it beforehand: a secret of an adventure or of the world, what a numbered room, an encounter or a hiding place holds, what a creature, a person or a place hides, how a trap or a riddle is undone, what is going to happen. Where `judge` fits too, it is a spoiler.",
+}
 VERSIONS: Mapping[str, str] = {
     "srd": "SRD: the rules only, with no examples and no lore",
-    "player": "Player version: everything but what only the judge may read",
-    "primer": "Primer: the lore and what the players' choices are like, with no rules and nothing for the judge",
+    "player": "Player version: no spoilers, and nothing for the judge only",
+    "primer": "Primer: the lore and what the players' choices are like, with no rules, no spoilers and nothing for the judge",
 }
 
 JUDGE_ONLY = "for the judge only"
+SPOILER = "a spoiler"
+_WITHHELD = {"judge": JUDGE_ONLY, "spoiler": SPOILER}
 NOT_READ = "not read, so it may be for the judge"
 FRONT = "read as front matter"
 HEADINGS = ("heading", "section_heading")
@@ -67,7 +75,8 @@ The user message shows passages of the book in reading order. Each passage is he
 Give every passage one kind:
 {chr(10).join(f"- {kind}: {means}" for kind, means in KINDS.items())}
 
-`judge` is true for {_JUDGE} It is also true for the secrets of an adventure or of the world, and for what a creature or a place hides. It is false for what a player may read.
+Give every passage one reader:
+{chr(10).join(f"- {reader}: {means}" for reader, means in READERS.items())}
 
 Put all passages with the same answer together in one group, with `sentences` empty. Where the sentences of one passage differ in kind or in who may read them, give that passage groups of its own, one passage each, with the numbers of the sentences, and cover every sentence.
 
@@ -126,9 +135,9 @@ def tool_definition() -> dict:
             "passages": {"type": "array", "items": {"type": "integer"}, "description": "The numbers of the passages this answer is for."},
             "sentences": {"type": "array", "items": {"type": "integer"}, "description": "Empty for whole passages; else the numbers of the sentences of the one passage given."},
             "kind": {"type": "string", "enum": list(KINDS)},
-            "judge": {"type": "boolean", "description": "Whether only the person who runs the game may read it."},
+            "reader": {"type": "string", "enum": list(READERS), "description": "Who may read it."},
         },
-        "required": ["passages", "sentences", "kind", "judge"],
+        "required": ["passages", "sentences", "kind", "reader"],
         "additionalProperties": False,
     }
     schema = {"type": "object", "properties": {"groups": {"type": "array", "items": group}}, "required": ["groups"], "additionalProperties": False}
@@ -153,7 +162,7 @@ def spec():
 # The answers, read against what was shown
 # --------------------------------------------------------------------------
 
-Answer = tuple[str, bool]  # (kind, whether it is for the judge only)
+Answer = tuple[str, str]  # (kind, who may read it)
 
 
 @dataclass
@@ -165,6 +174,10 @@ class Sorted:
     parts: dict[str, dict[int, Answer]] = field(default_factory=dict)
     dropped: Counter[str] = field(default_factory=Counter)
     failed: int = 0  # requests with no usable answer
+
+    def still_reads(self, cal: Calibration) -> list[str]:
+        """The answered blocks whose text is what was shown, in reading order."""
+        return [b.id for b in cal.flow if (b.id in self.whole or b.id in self.parts) and (now := srdcut._shown(cal, b)) is not None and now[0] == self.shown.get(b.id)]
 
 
 def verify_all(requests: Sequence[PageRequest], raws: Sequence[RawTagResult]) -> Sorted:
@@ -181,8 +194,10 @@ def verify_all(requests: Sequence[PageRequest], raws: Sequence[RawTagResult]) ->
             out.failed += bool(mine)
             continue
         for group in groups:
-            given, numbers, kind, judge = (group.get(k) for k in ("passages", "sentences", "kind", "judge")) if isinstance(group, dict) else (None,) * 4
-            if not isinstance(judge, bool) or not all(isinstance(x, list) and all(type(n) is int for n in x) for x in (given, numbers)):
+            given, numbers, kind, reader = (group.get(k) for k in ("passages", "sentences", "kind", "reader")) if isinstance(group, dict) else (None,) * 4
+            if reader is None and isinstance(group, dict) and isinstance(group.get("judge"), bool):
+                reader = "judge" if group["judge"] else "anyone"  # the request before `sort3` asked for the judge alone
+            if reader not in READERS or not all(isinstance(x, list) and all(type(n) is int for n in x) for x in (given, numbers)):
                 out.dropped["not an answer"] += 1
                 continue
             if kind not in KINDS:
@@ -198,12 +213,12 @@ def verify_all(requests: Sequence[PageRequest], raws: Sequence[RawTagResult]) ->
                     if i in out.whole:
                         out.dropped["answered twice"] += 1
                     else:
-                        out.whole[i] = (kind, judge)
+                        out.whole[i] = (kind, reader)
                 else:
                     for n in numbers:
                         if f"[{n}] " not in mine[i]:
                             out.dropped["a sentence number the passage does not have"] += 1
-                        elif out.parts.setdefault(i, {}).setdefault(n, (kind, judge)) != (kind, judge):
+                        elif out.parts.setdefault(i, {}).setdefault(n, (kind, reader)) != (kind, reader):
                             out.dropped["answered twice"] += 1
     for i in [i for i in out.parts if i in out.whole]:
         out.dropped["sentences of a passage also answered whole"] += 1
@@ -213,10 +228,10 @@ def verify_all(requests: Sequence[PageRequest], raws: Sequence[RawTagResult]) ->
 
 def render_summary(found: Sorted) -> str:
     kinds = Counter(kind for kind, _ in found.whole.values())
-    judge = sum(j for _, j in found.whole.values())
+    readers = Counter(reader for _, reader in found.whole.values())
     unread = len(found.shown) - len(found.whole) - len(found.parts)
     return (
-        f"sorted    {len(found.whole)} passage(s) whole: {', '.join(f'{n} {k}' for k, n in kinds.most_common()) or 'none'}; {judge} for the judge only\n"
+        f"sorted    {len(found.whole)} passage(s) whole: {', '.join(f'{n} {k}' for k, n in kinds.most_common()) or 'none'}; {readers['judge']} for the judge only, {readers['spoiler']} a spoiler\n"
         f"          {len(found.parts)} by sentence; {unread} of {len(found.shown)} shown got no answer; {found.failed} request(s) with none\n"
         f"dropped   {', '.join(f'{n} {why}' for why, n in found.dropped.most_common()) or 'nothing'}"
     )
@@ -237,12 +252,12 @@ def stored(root: Path, cal: Calibration) -> tuple[Sorted | None, str]:
 # --------------------------------------------------------------------------
 
 
-def _why_out(kind: str, judge: bool, which: str) -> str | None:
+def _why_out(kind: str, reader: str, which: str) -> str | None:
     """Why a version leaves out what got this answer, or None when it keeps it."""
     if which == "srd":
         return None if kind == "rule" else FRONT if kind == "front" else srdcut.READ_AS[kind]
-    if judge:
-        return JUDGE_ONLY
+    if reader in _WITHHELD:
+        return _WITHHELD[reader]
     if kind == "front":
         return FRONT
     return None if which == "player" or kind == "lore" else f"read as {kind}, and a primer holds lore only"
@@ -254,15 +269,15 @@ def _headings_out(cal: Calibration, out: Mapping[str, str], which: str) -> dict[
     line read as a heading. A primer keeps only headings with a passage of it
     under them, by three ranks: as tall as the book's titles, display,
     body-size. The player version leaves out one that stands between two
-    passages for the judge, since its words may tell what they hold."""
+    passages kept from players, since its words may tell what they hold."""
     tall, gone, under = srd.tall_headings(cal), {}, [False] * 3
     after: str | None = None  # why the next passage is out; None when it is printed
     waiting: list[str] = []  # headings since that passage
     for block in reversed(cal.flow):
         kind = cal.kind(block)
         if kind not in HEADINGS:
-            if which == "player" and after == out.get(block.id) == JUDGE_ONLY:
-                gone.update(dict.fromkeys(waiting, JUDGE_ONLY))
+            if which == "player" and {after, out.get(block.id)} <= set(_WITHHELD.values()):
+                gone.update(dict.fromkeys(waiting, out[block.id]))
             after, waiting = out.get(block.id), []
             under = under if block.id in out else [True] * 3
             continue

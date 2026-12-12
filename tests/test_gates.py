@@ -647,11 +647,11 @@ def test_run_gates_returns_every_gate_in_a_fixed_order():
     cal, entries, instances = _messy()
     reports = gates.run_gates(cal, tagged(cal), entries, instances)
     assert tuple(r.gate for r in reports) == gates.GATE_ORDER
-    assert gates.GATE_ORDER == ("start", "stop", "residue", "overlap", "coherence", "tables", "glyphs", "repeats", "labels", "list_lines", "splits", "names", "folios", "openings")
+    assert gates.GATE_ORDER == ("start", "stop", "residue", "overlap", "coherence", "tables", "glyphs", "repeats", "labels", "list_lines", "strays", "splits", "names", "folios", "openings")
     # The openings gate reports and has no findings; every other gate fails here.
     # The fixture has no running line, so the repeats gate has nothing to check; it has tests of its own.
     # It has no list of labelled fields, no list's line read as a heading, no table or picture at a page turn, and no name drawn into a table; those gates have tests of their own.
-    assert all(r.status == "fail" and r.findings for r in reports if r.gate not in ("openings", "repeats", "labels", "list_lines", "splits", "names", "folios"))
+    assert all(r.status == "fail" and r.findings for r in reports if r.gate not in ("openings", "repeats", "labels", "list_lines", "strays", "splits", "names", "folios"))
     assert reports[-1].status == "pass" and not reports[-1].findings
     assert all(f.gate == r.gate for r in reports for f in r.findings)
     assert all(r.checked <= r.total for r in reports)
@@ -1530,3 +1530,16 @@ def test_folios_says_nothing_where_few_pages_print_a_number_or_they_disagree():
     assert gates.printed_offset(split.build()) == (None, 4, 6)
     one_wrong = numbered(1, pages=6, strays={2: 77})
     assert gates.printed_offset(one_wrong.build()) == (0, 5, 6)
+
+
+def test_a_block_over_a_paragraph_that_breaks_off_is_listed():
+    def page(end, left=72.0):
+        b = BookBuilder()
+        b.add("A roller who vaults a gribble wall lands on the far side unless the" + end, bbox=BBox(x0=72, top=100, x1=540, bottom=140))
+        over = b.add("VAULTING wall is higher than the roller.", bbox=BBox(x0=left, top=84, x1=300, bottom=153))
+        return over, gates.gate_strays(cal_for(b))
+
+    over, report = page("")
+    assert report.status == "fail" and keys(report) == [over.id] and report.findings[0].snippet == gates.STRAY
+    assert page(" wall is wet.")[1].status == "pass"
+    assert page("", left=200.0)[1].status == "pass"

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -301,3 +302,51 @@ def test_a_page_is_inspected_with_what_each_version_made_of_it(place):  # noqa: 
     (made / "other.md").write_text("x")
     s.builds = [{"id": "x-player", "kind": "player", "books": ["aaa"], "state": "done", "why": "", "files": ["x-player.md"]}]
     assert panel.opened(s, "/files/_exports/x-player.md") and not panel.opened(s, "/files/_exports/other.md") and not panel.opened(s, "/files/_exports/../_service/spend.jsonl")
+
+
+def test_a_step_is_done_again_from_nothing_and_the_rest_is_left_alone(place):  # noqa: F811
+    s, c = two(place)
+    c.fail["ocr"] = (2, "REFUSED: no card")
+    s.once()
+    assert {b["steps"]["ocr"][0] for b in panel.state(s)["books"]} == {"stopped"}
+    c.fail.clear()
+    c.calls.clear()
+    s.again("ocr", ["aaa"])
+    panel._steps[1] = None
+    assert [b["steps"]["ocr"] for b in panel.state(s)["books"] if b["book"] == "aaa"] == [["waiting", "to be done again"]]
+    s.once()
+    assert ("aaa", "ocr") in c.calls and not {("bbb", "ocr"), ("aaa", "extract"), ("aaa", "profile")} & set(c.calls)
+    c.calls.clear()
+    (paths.ocr_dir(s.root, "aaa") / "mine.txt").write_text("read before")
+    s.again("ocr", ["aaa"])
+    s.once()
+    assert ("aaa", "ocr") in c.calls and not (paths.ocr_dir(s.root, "aaa") / "mine.txt").exists()
+    assert (s.root / service.HOME / "cleared" / "aaa" / "ocr" / "ocr" / "mine.txt").exists()
+    c.calls.clear()
+    s.again("all", ["bbb"])
+    s.once()
+    assert [stage for book, stage in c.calls if book == "bbb"][:3] == ["extract", "profile", "ocr"] and not s.control.redo
+    assert not [stage for book, stage in c.calls if book == "aaa"]
+    for step, books in (("nothing", ["aaa"]), ("ocr", ["../aaa"]), ("ocr", []), ("sort", ["aaa"])):
+        with pytest.raises(ValueError):
+            s.again(step, books)
+
+
+def test_a_step_whose_answer_is_out_is_not_asked_again(place):  # noqa: F811
+    s, c = two(place, parts_model="m", prices={"m": (0.05, 0.25)})
+    s.once()
+    sent = paths.parts_dir(s.root, "aaa", "v", "m")
+    sent.mkdir(parents=True)
+    (sent / "batch.json").write_text("{}")
+    with pytest.raises(ValueError, match="still out"):
+        s.again("parts", ["aaa"])
+    (sent / "raw.jsonl").write_text("")
+    s.again("parts", ["aaa"])
+    s._set_aside()
+    assert not sent.exists() and (s.root / service.HOME / "cleared" / "aaa" / "parts").is_dir()
+
+
+def test_the_installer_keeps_the_processors_onnx_runtime_away_from_the_cards():
+    script = (Path(__file__).resolve().parents[1] / "deploy" / "install.sh").read_text(encoding="utf-8")
+    lines = [x for x in script.splitlines() if "pip\" install" in x and not x.lstrip().startswith("#")]
+    assert any("--no-deps" in x and "pymupdf" in x for x in lines) and not any("export" in x for x in lines)

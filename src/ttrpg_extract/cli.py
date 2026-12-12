@@ -2145,7 +2145,7 @@ def _parser() -> argparse.ArgumentParser:
     for name, func, text in (
         ("parts", cmd_parts, "ask a model to locate rule parts in running text, or collect a finished batch"),
         ("ties", cmd_ties, "ask a model to locate each amount with what it is of and what it holds under, or collect a finished batch"),
-        ("sort", cmd_sort, "ask a model what each passage is and whether only the judge may read it, or collect a finished batch"),
+        ("sort", cmd_sort, "ask a model what each passage is and who may read it (anyone, the judge, or a spoiler), or collect a finished batch"),
         (
             "audience",
             cmd_audience,

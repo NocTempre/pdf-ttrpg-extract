@@ -877,3 +877,19 @@ def test_a_device_pytorch_does_not_have_is_refused_rather_than_run_on_the_cpu(tm
         pytest.skip("this machine has CUDA")
     with pytest.raises(ExtractionError, match="device cuda is not available"):
         extract.convert(tmp_path / "missing.pdf", device="cuda")
+
+
+def test_a_region_over_separate_paragraphs_is_left_out_and_others_stay():
+    paragraphs = [("text", 0.76, (36, 129, 576, 224)), ("text", 0.73, (36, 237, 577, 332)), ("section_header", 0.62, (36, 113, 100, 124))]
+    over = ("text", 0.68, (36, 112, 577, 340))
+    assert extract.doubled_regions([*paragraphs, over]) == [3]
+    assert extract.doubled_regions(paragraphs) == []
+    # Surer than what lies in it, over one paragraph only, mostly over empty ground, or no text at all: it stays.
+    assert extract.doubled_regions([*paragraphs, ("text", 0.9, over[2])]) == []
+    assert extract.doubled_regions([paragraphs[0], over]) == []
+    assert extract.doubled_regions([*paragraphs, ("text", 0.5, (36, 112, 577, 700))]) == []
+    assert extract.doubled_regions([*paragraphs, ("table", 0.5, over[2])]) == []
+    # A heading read inside a paragraph, and surer, does not stand in the paragraph's place.
+    assert extract.doubled_regions([*paragraphs, over, ("section_header", 0.9, (36, 237, 300, 249))]) == [3]
+    # Of two such regions, one inside the other, both go.
+    assert extract.doubled_regions([*paragraphs, over, ("text", 0.6, (36, 112, 577, 400))]) == [3, 4]
