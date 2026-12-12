@@ -11,7 +11,9 @@ import argparse
 import json
 import os
 import platform
+import re
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Sequence
 
@@ -714,6 +716,89 @@ def cmd_ties(args: argparse.Namespace, root: Path) -> int:
     return _locate(args, root, modelties, paths.ties_dir, "ties", "tie", "ties")
 
 
+def cmd_sort(args: argparse.Namespace, root: Path) -> int:
+    from . import sorting
+
+    return _locate(args, root, sorting, paths.sort_dir, "sort", "sorting", "kinds")
+
+
+def cmd_export(args: argparse.Namespace, root: Path) -> int:
+    """One version of one or several books (`sorting.VERSIONS`), as Markdown
+    and, with PyMuPDF, as a PDF. Each book's own file is checked as `srd`
+    checks one; several are then put one after the other under one name."""
+    import shutil
+
+    from . import sorting, srd
+
+    try:
+        import pymupdf
+    except ImportError:
+        pymupdf = None
+    books = list(dict.fromkeys([args.book, *(args.more or ())]))
+    ready = []
+    for book in books:  # all of them are looked at before anything is written
+        if book not in paths.stored_books(root):
+            _say(f"REFUSED: {book} has no extraction and profile")
+            return EXIT_REFUSED
+        cal = _calibration(root, book)
+        found, run = sorting.stored(root, cal)
+        readings, why = _srd_readings(root, book, cal) if args.kind == "srd" else ([], "")
+        inks, no_inks = _symbol_inks(root, book, cal)
+        if readings is None or inks is None:
+            _say(f"REFUSED: {book}: {why if readings is None else no_inks}; nothing was written")
+            return EXIT_REFUSED
+        if found is None and not readings:
+            _say(f"REFUSED: {book}: {run}; nothing was written")
+            return EXIT_REFUSED
+        ready.append((book, cal, found, run, readings, inks))
+    out, name = paths.exports_dir(root), args.name or f"{'-'.join(books)[:60]}-{args.kind}"
+    if name != Path(name).name or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
+        _say("REFUSED: a name holds small letters, figures and hyphens only")
+        return EXIT_REFUSED
+    out.mkdir(parents=True, exist_ok=True)
+    counted, worst, texts, sheets = {}, EXIT_OK, [], []
+    for book, cal, found, run, readings, inks in ready:
+        _say(f"-- {book}: {args.kind}, by {run if found is not None else 'stored readings only'}")
+        unread, _note = _outline_unread(root, book, cal, None)
+        made = sorting.cut(cal, found, args.kind, readings)
+        comp = srd.compose(cal, unread or {}, made.cut, inks)
+        _say(srd.render_composition(comp))
+        printed, mended = len(comp.nodes), srd.mend(cal, comp)
+        comp, one = mended.comp, argparse.Namespace(**{**vars(args), "book": book, "columns": 1, "examples_stay": args.kind == "player"})
+        counted[book] = {"run": run if found is not None else None, "flow": comp.flow, "printed": printed, "left_out": dict(Counter(comp.left_out.values()).most_common()), "stale": made.stale}
+        if not comp.nodes:
+            _say(f"{book}: nothing is left to print in this version")
+            continue
+        folios, title, file = {p: cal.folio(p) for p in {n.page for n in comp.nodes}}, f"{book}: {sorting.VERSIONS[args.kind]}", f"{book}-{args.kind}"
+        codes = [_srd_markdown(one, root, cal, comp, mended, made, printed, file, title, folios)]
+        texts.append(paths.srd_dir(root, book) / f"{file}.md")
+        if pymupdf is not None:
+            codes.append(_srd_pdf(one, root, cal, comp, mended, made, printed, file, title, folios))
+            sheets.append((book, paths.srd_dir(root, book) / f"{file}.pdf"))
+        counted[book]["checks_clean"] = max(codes) == EXIT_OK
+        worst = max(worst, *codes)
+    if not texts:
+        _say("REFUSED: no book has anything to print in this version")
+        return EXIT_REFUSED
+    (out / f"{name}.md").write_text("\n\n".join(p.read_text(encoding="utf-8").strip() for p in texts) + "\n", encoding="utf-8")
+    files = [f"{name}.md"]
+    if len(sheets) == 1:
+        shutil.copyfile(sheets[0][1], out / f"{name}.pdf")
+    elif sheets:
+        with pymupdf.open() as whole:
+            marks = []
+            for book, path in sheets:
+                with pymupdf.open(path) as part:
+                    marks.append([1, book, whole.page_count + 1])
+                    whole.insert_pdf(part)
+            whole.set_toc(marks)
+            whole.save(out / f"{name}.pdf", garbage=3, deflate=True)
+    files += [f"{name}.pdf"] if sheets else []
+    store.write_json(out / f"{name}.json", {"kind": args.kind, "books": counted, "files": files, "checks_clean": worst == EXIT_OK})
+    _say(f"export written: {', '.join(str(out / f) for f in files)}")
+    return worst
+
+
 def cmd_audience(args: argparse.Namespace, root: Path) -> int:
     from . import audience
 
@@ -1259,7 +1344,7 @@ def _srd_pdf(args, root: Path, cal: Calibration, comp, mended, made, printed: in
         and back.text_found == back.text_nodes
         and back.cells_found == back.cells
         and not repeating
-        and (checked is None or (not checked.found and not checked.labels))
+        and (checked is None or (not checked.found and (not checked.labels or getattr(args, "examples_stay", False))))
     )
     return EXIT_OK if clean else EXIT_GATE
 
@@ -1352,7 +1437,7 @@ def _srd_markdown(
         },
     )
     _say(f"srd written: {out}")
-    clean = back.same == back.nodes == back.blocks and not repeating and (checked is None or (not checked.found and not checked.labels))
+    clean = back.same == back.nodes == back.blocks and not repeating and (checked is None or (not checked.found and (not checked.labels or getattr(args, "examples_stay", False))))
     if applied is not None:
         clean = clean and not applied.stale and not applied.names_left and notes_same == len(applied.notes) and not notes_named
     return EXIT_OK if clean else EXIT_GATE
@@ -2060,6 +2145,7 @@ def _parser() -> argparse.ArgumentParser:
     for name, func, text in (
         ("parts", cmd_parts, "ask a model to locate rule parts in running text, or collect a finished batch"),
         ("ties", cmd_ties, "ask a model to locate each amount with what it is of and what it holds under, or collect a finished batch"),
+        ("sort", cmd_sort, "ask a model what each passage is and whether only the judge may read it, or collect a finished batch"),
         (
             "audience",
             cmd_audience,
@@ -2096,6 +2182,13 @@ def _parser() -> argparse.ArgumentParser:
                 help="the list of audiences the run is made with (trialled, holder, holder-some, holder-all); each is proposed, "
                 "none is ruled, and each keeps its runs apart; give the same one to --collect",
             )
+
+    from .sorting import VERSIONS
+
+    sp = add("export", cmd_export, "build one version of one or several books: " + "; ".join(VERSIONS.values()))
+    sp.add_argument("--with", dest="more", nargs="+", help="further books, put after the first in this order")
+    sp.add_argument("--kind", required=True, choices=tuple(VERSIONS))
+    sp.add_argument("--name", help="the file's name, without an ending; by default the books' names and the kind")
 
     sp = add("audience-compare", cmd_audience_compare, "count where two collected audience runs of a book agree on the headings both were shown; sends nothing")
     sp.add_argument("--run", required=True, help="the first run's name: its --run, or its model's name")

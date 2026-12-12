@@ -157,6 +157,16 @@ def ties_dir(root: Path, book: str, prompt_version: str, run: str) -> Path:
     return book_dir(root, book) / "ties" / prompt_version / re.sub(r"[^A-Za-z0-9._-]", "_", run)
 
 
+def sort_dir(root: Path, book: str, prompt_version: str, run: str) -> Path:
+    """Where one run that sorts passages is kept. Named like a rule-parts run."""
+    return book_dir(root, book) / "sort" / prompt_version / re.sub(r"[^A-Za-z0-9._-]", "_", run)
+
+
+def exports_dir(root: Path) -> Path:
+    """The versions built of one or several books (`export`)."""
+    return root / "_exports"
+
+
 def outline_dir(root: Path, book: str, prompt_version: str, run: str) -> Path:
     """Where one outline run is kept: the request of a book's headings, its
     batch, and the response. Named like a rule-parts run."""

@@ -86,7 +86,8 @@ Signatures are fixed; a stage that needs a different one records the change in [
 | `pipeline.py` | `build(cal, requests, raws, prompt_version, *, out_dir=None, ledger=None, allow_shrink=False) -> BuildResult`, `summary(result) -> dict`, `render_summary(result) -> str` |
 | `canon.py` | `load(path) -> tuple[CanonPage, ...]`, `pdf_pages(canon, cal) -> tuple[int, ...]`, `random_draw(cal, count, seed, exclude=()) -> tuple[int, ...]` |
 | `abbreviations.py` | `defined_in(text)`, the definitions in a text; `read(cal) -> Read` and `record(cal, read)`, one book's; `merge(records)`, `rows(library)`, `render(library)`, the library's (D116) |
-| `panel.py` | `state(worker)`, what the service's web page shows; `start(worker, port)`, serves the page and takes its requests to `service.Control`; `opened(worker, path)`, the files of a book it may open, behind a password (D123); `take_in`, a PDF sent from the browser. The page itself is `panel.html` |
+| `panel.py` | `state(worker)`, what the service's web page shows; `start(worker, port)`, serves the page and takes its requests to `service.Control`; `opened(worker, path)`, the files of a book it may open, behind a password (D123); `take_in`, a PDF sent from the browser; `page_of(worker, book, page)`, a page's entries and what each version made of them. The page itself is `panel.html` |
+| `sorting.py` | `build_requests`, `render`, `spec`, `verify_all(requests, raws) -> Sorted`, `stored(root, cal) -> (Sorted or None, why)`, `cut(cal, found, which, readings=()) -> srdcut.Made`, `VERSIONS` (srd, player, primer). `cli.cmd_export` prints them with `srd` and puts several books in one file (D124) |
 | `folders.py` | `Inward(folder, inbox).take()`, PDFs from the settings' `in` folder to the inbox; `Outward(root, folder, record).send(book)`, what is made to be read to the `out` folder; both return what was copied and what is wrong, and delete nothing (D120) |
 
 ## Contracts

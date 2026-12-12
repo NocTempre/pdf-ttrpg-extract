@@ -38,7 +38,7 @@ if [ -e /dev/nvidia0 ]; then
     fi
 fi
 if "$home/.venv/bin/pip" show -q "$other" 2>/dev/null; then "$home/.venv/bin/pip" uninstall -q -y onnxruntime onnxruntime-gpu; fi
-"$home/.venv/bin/pip" install -q -c "$home/deploy/constraints.txt" -e "$home[extract,tag,$reader]"
+"$home/.venv/bin/pip" install -q -c "$home/deploy/constraints.txt" -e "$home[extract,tag,export,$reader]"
 
 mkdir -p "$data/inbox" "$data/data" "$etc"
 # Only the folders themselves: what is in a bind-mounted folder keeps its owner.

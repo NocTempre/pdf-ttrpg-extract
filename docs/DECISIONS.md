@@ -2024,3 +2024,21 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - Not done: a batch cannot be called back from the page.
 - Tested: 9 new tests, and the page in a browser on four finished books, one renamed and one put in twice.
 - Cost: no model call.
+
+## 2026-12-12 — D124: Three versions of a book from one sorting of its passages: SRD, player version, primer; a Build tab and an Inspect tab
+
+- The owner asked for "SRD version (mechanics only, examples and lore free), player version (no judge only content), and primer (lore, including player options, but no mechanics or judge/secret content)", for a tab "that can build these outputs from single or combinations of fully processed inputs (or allow adding them to top of the queue if selecting inputs not yet processed)", and for an inspector of the PDF beside the outputs and the highlighted tags.
+- Ruling: one new request, `sort`, shows a model the passages with their sentences numbered, as a reader of the SRD is shown them, and asks one of six kinds (rule, lore, example, note, content, front) and whether it is for the judge only. The three versions are cuts of the book's own text by those answers. Nothing is reworded.
+- Rejected: the audience step of D92 to D104. It tags a section by its heading, and a secret stands in one paragraph, or one sentence, of a section. Its list is still not ruled.
+- The player version and the primer leave out what no answer covers and what changed since it was read, because it may be a secret. The SRD prints it, as before. Each left-out text is searched for in the written file.
+- A sentence that holds a rule and a description is a rule: it is in the SRD and not in the primer.
+- The SRD also leaves out what the stored readings and the labels name, where a book has them.
+- Several books become one file, one after the other. Their texts are not merged, and the same rule in two books is printed twice.
+- What this cannot do: whether a passage is for the judge is the model's reading and no check confirms it. A heading is printed when anything under it is, so a heading's own words can give something away. Pictures are in none of the three.
+- Not done: the answers are not in the tag store, and the highlighted pages do not show them; the Inspect tab shows what each version kept.
+- The installer now also installs PyMuPDF, which lays out the PDFs.
+- Sized, nothing sent for it: the library of 101 books is 2,214 requests and 23 million characters.
+- The first run, one rulebook of another game with Sonnet 5.5: 1,040 of its answers named ids that were not shown, the ids with their front cut off, and 1,031 of 2,675 passages were left with no answer. The answers were dropped as the rule is, and the request now numbers its passages (`sort2`).
+- The second run, on two rulebooks of that game, 4,824 passages: one in each book was left with no answer and one answer was dropped. 15 and 432 passages were read as the judge's. About 70 were read against the text: the judge's were advice to the one who runs the game, traps, treasure, and awards. All versions of both books, alone and as one file, passed the checks of the written file.
+- Changed from reading those: a sentence that opens with an example label is left out of the SRD and the primer whatever was read; a primer prints a heading only with a passage under it; the player version leaves out a heading that holds nothing and stands between two passages for the judge.
+- Cost: about $1.50 for three sorting runs with Sonnet 5.5 at batch prices; tagging the two books with Opus 5.5 cost about $4.60 for 242 pages.

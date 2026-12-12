@@ -374,11 +374,11 @@ class Asks(Commands):
     """The stand-in with the steps that ask a model beyond the outline."""
 
     def _home(self, book, kind):
-        from ttrpg_extract import modelparts, modelties, prompt
+        from ttrpg_extract import modelparts, modelties, prompt, sorting
 
         if kind == "tag":
             return paths.tags_dir(self.root, book, prompt.PROMPT_VERSION)
-        module, folder = {"parts": (modelparts, paths.parts_dir), "ties": (modelties, paths.ties_dir)}[kind]
+        module, folder = {"parts": (modelparts, paths.parts_dir), "ties": (modelties, paths.ties_dir), "sort": (sorting, paths.sort_dir)}[kind]
         return folder(self.root, book, module.spec().version, MODEL)
 
     def _requests(self, book):
@@ -391,7 +391,7 @@ class Asks(Commands):
 
     def __getattr__(self, name):
         kind = name.removeprefix("_").removesuffix("_collect")
-        if kind not in ("tag", "parts", "ties"):
+        if kind not in ("tag", "parts", "ties", "sort"):
             raise AttributeError(name)
 
         def send(book):
@@ -503,3 +503,31 @@ def test_a_second_copy_is_refused_and_said_and_hashed_once(place, monkeypatch):
     monkeypatch.setattr(extract, "fingerprint", lambda pdf: None)
     s.once()
     assert [(b.alias, b.pdf.name) for b in s.books] == [("a", "B.pdf")] and not s.twins
+
+
+def test_a_build_waits_for_its_books_and_puts_them_first(place):
+    put(place, "Aaa.pdf", b"%PDF a")
+    put(place, "Bbb.pdf", b"%PDF b")
+    s, c = asking(place, outline_model=MODEL)
+    s.once()
+    s.control.ask("skip", "bbb", {"bbb"})
+    s.build("player", ["bbb"], "For Us!")
+    assert s.queue()[0] == "bbb" and s.builds[0]["id"] == "for-us-player"
+    s.once()
+    assert s.builds[0]["state"] == "waiting" and "no model is picked" in s.builds[0]["why"]
+    s.choose({"sort_model": MODEL})
+    c.ended = True
+    made = []
+
+    def export(book):
+        made.append(book)
+        store.write_json(paths.exports_dir(s.root) / "for-us-player.json", {"files": ["for-us-player.md"], "books": {}, "checks_clean": True})
+
+    c._export = export
+    for _ in range(4):
+        s.once()
+    assert made == ["_exports"] and s.builds[0]["state"] == "done" and s.builds[0]["files"] == ["for-us-player.md"]
+    assert service.Service(s.root, place / "in", s.settings).builds == s.builds
+    for kind, books in (("novel", ["bbb"]), ("srd", []), ("srd", ["zzz"]), ("srd", "bbb")):
+        with pytest.raises(ValueError):
+            s.build(kind, books)

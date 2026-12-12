@@ -12,11 +12,11 @@ td.name{min-width:220px;max-width:330px;overflow-wrap:anywhere}td.act{white-spac
 tr.cut td.name b,tr.cut td.name .pdf{text-decoration:line-through}tr.cut{opacity:.65}tr.over td{border-top:2px solid var(--go)}code{font-size:12px}
 .st{white-space:nowrap}.done{color:var(--go)}.running,.sent{color:var(--out)}.stopped{color:var(--look)}.waiting,.off,.later{color:var(--quiet)}
 .feat{display:grid;grid-template-columns:minmax(220px,1fr) auto minmax(150px,auto);gap:8px 14px;align-items:center;margin:12px 0}@media(max-width:640px){.feat{grid-template-columns:1fr}}
-pre{margin:0;max-height:220px;overflow:auto;font-size:13px;white-space:pre-wrap}.wide{overflow-x:auto}.small td,.small th{padding:3px 8px 3px 0;font-size:14px}
+.tabs button[aria-selected=true]{border-color:var(--go);color:var(--go)}.pick{columns:300px;margin:10px 0;max-height:420px;overflow:auto}.pick label{display:block;break-inside:avoid;padding:2px 0}.panes{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:10px}@media(max-width:900px){.panes{grid-template-columns:1fr}}.pane{border:1px solid var(--line);border-radius:8px;height:82vh;overflow:auto;background:var(--soft)}.pane iframe{width:100%;height:100%;border:0;background:#fff}.pane img{display:block;width:100%}.entry{padding:9px 12px;border-bottom:1px solid var(--line);white-space:pre-wrap;overflow-wrap:anywhere}.chip{display:inline-block;font-size:12px;border:1px solid var(--line);border-radius:10px;padding:0 8px;margin:4px 4px 0 0}.chip.out{color:var(--look);text-decoration:line-through}.chip.part{color:var(--look)}.chip.kept{color:var(--go)}pre{margin:0;max-height:220px;overflow:auto;font-size:13px;white-space:pre-wrap}.wide{overflow-x:auto}.small td,.small th{padding:3px 8px 3px 0;font-size:14px}
 </style></head><body>
-<header><h1>Books</h1><div class="row"><button id="pause"></button><button id="cut" title="Ends the step that runs. Pages already read are kept.">Stop this step</button><button id="again">Try all stopped again</button></div></header>
+<header><div class="row"><h1>Books</h1><span class="row tabs" role="tablist"><button role="tab" data-t="queue">Queue</button><button role="tab" data-t="build">Build</button><button role="tab" data-t="inspect">Inspect</button></span></div><div class="row"><button id="pause"></button><button id="cut" title="Ends the step that runs. Pages already read are kept.">Stop this step</button><button id="again">Try all stopped again</button></div></header>
 <div id="warn" class="look"></div><div id="sum" class="quiet"></div><div class="bar"><i id="allbar"></i></div>
-<div class="two">
+<section id="t-queue"><div class="two">
 <div class="box"><h2>On this machine</h2><div id="now"></div><div class="bar"><i id="nowbar"></i></div><div id="then" class="quiet"></div><div id="card" class="quiet"></div></div>
 <div class="box"><h2>At the API</h2><div id="api"></div></div></div>
 <details class="box" id="money"><summary><b>Models and spending</b> <span id="brief" class="quiet"></span></summary>
@@ -26,12 +26,19 @@ pre{margin:0;max-height:220px;overflow:auto;font-size:13px;white-space:pre-wrap}
 <div class="row"><input id="find" placeholder="Find a book" aria-label="Find a book"><select id="which" aria-label="Which books"><option value="">All</option><option value="look">Needs you</option><option value="open">In the queue</option><option value="done">Done</option><option value="out">Crossed out</option></select><span id="count" class="quiet"></span>
 <span id="bulk" class="row" hidden><b id="picked"></b><button data-a="first">To the top</button><button data-a="include">Put in the queue</button><button data-a="skip">Cross out</button><button data-a="retry">Try again</button><button id="none">Clear</button></span></div>
 <div class="wide"><table class="grid"><thead><tr><th><input id="every" type="checkbox" aria-label="Pick all shown"></th><th>#</th><th>Book</th><th>PDF extracted</th><th>Page images</th><th>OCR</th><th>LLM corrections</th><th>Tagged</th><th>Done</th><th>Files</th><th></th></tr></thead><tbody id="rows"></tbody></table></div>
-<div class="box"><h2>Log</h2><pre id="log"></pre></div>
+<div class="box"><h2>Log</h2><pre id="log"></pre></div></section>
+<section id="t-build" hidden><div class="box"><h2>Build a version</h2><div id="kinds"></div>
+<div class="row" style="margin-top:10px"><input id="bfind" placeholder="Find a book" aria-label="Find a book to build from"><span id="bpicked" class="quiet"></span></div><div id="bbooks" class="pick"></div>
+<div class="row"><label>Name <input id="bname" placeholder="made from the books' names"></label><button id="bgo">Build</button><span id="bsaid" class="quiet" role="status"></span></div></div>
+<div class="box wide"><h2>Built and waiting</h2><div id="builds"></div></div></section>
+<section id="t-inspect" hidden><div class="row" style="margin-top:14px"><select id="ibook" aria-label="Book"></select><button id="iprev" aria-label="Page before">&larr;</button><label>Page <input id="ipage" type="number" min="1" value="1" style="width:80px"></label><button id="inext" aria-label="Next page">&rarr;</button><span id="iof" class="quiet"></span>
+<label>Left <select id="ileft"><option value="image">Page as printed</option><option value="pdf">The PDF itself</option></select></label><label>Right <select id="iright"><option value="tags">Highlighted tags</option><option value="text">Document and versions</option></select></label></div>
+<div class="panes"><div class="pane" id="pleft"></div><div class="pane" id="pright"></div></div></section>
 <script>
 const $=id=>document.getElementById(id);let last=null,dirty=false,drag=null;const picked=new Set();
 const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;return e};
 const short=m=>m.replace("claude-",""),usd=n=>"$"+Number(n).toFixed(2),time=s=>s<60?s+" s":s<3600?Math.floor(s/60)+" min":Math.floor(s/3600)+" h "+Math.floor(s%3600/60)+" min";
-const words={done:"\u2713 yes",running:"\u25b6 running",sent:"\u2192 at the API",stopped:"\u2717 stopped",waiting:"\u00b7 waiting",off:"\u2013 off",later:"not built yet"},names={outline:"outline",tag:"mechanics",parts:"rule parts",ties:"amounts"};
+const words={done:"\u2713 yes",running:"\u25b6 running",sent:"\u2192 at the API",stopped:"\u2717 stopped",waiting:"\u00b7 waiting",off:"\u2013 off",later:"not built yet"},names={outline:"outline",tag:"mechanics",parts:"rule parts",ties:"amounts",sort:"passages"};
 const mark=([s,d])=>{const e=el("span",words[s]+(d&&s!="stopped"?", "+d:""),"st "+s);if(d)e.title=d;return e};
 const lost=()=>{$("warn").textContent="The service does not answer. It may be stopped or restarting."};
 async function post(path,body){return fetch(path,{method:"POST",headers:{"X-Panel":"1","Content-Type":"application/json"},body})}
@@ -51,7 +58,7 @@ function draw(s){last=s;money(s);const n=s.now,live=s.books.filter(b=>!b.skipped
 $("pause").textContent=s.paused?"Resume":"Pause";$("cut").disabled=!n;$("hold").checked=s.hold;
 $("now").textContent=n?`${n.book}: ${n.stage}, ${time(n.seconds)}${n.pages?`, page ${n.pages[0]} of ${n.pages[1]}`:""}${s.paused?" (pauses after this step)":""}`:s.paused?"Paused":"Nothing is running";
 $("nowbar").style.width=n&&n.pages?100*n.pages[0]/Math.max(1,n.pages[1])+"%":"0";const then=q.filter(b=>!n||b!=n.book);$("then").textContent=then.length?`Then: ${then.slice(0,4).join(", ")}${then.length>4?` and ${then.length-4} more`:""}`:"The queue is empty";
-$("card").textContent=s.card?`Graphics card: ${s.card.busy}% busy, ${(s.card.used_mb/1024).toFixed(1)} of ${(s.card.total_mb/1024).toFixed(1)} GB, ${s.card.celsius} \u00b0C`:"";
+builds(s);$("card").textContent=s.card?`Graphics card: ${s.card.busy}% busy, ${(s.card.used_mb/1024).toFixed(1)} of ${(s.card.total_mb/1024).toFixed(1)} GB, ${s.card.celsius} \u00b0C`:"";
 $("sum").textContent=`${done} of ${live.length} done, ${look} need you, ${s.books.length-live.length} crossed out. Spent or out: ${usd(s.held_usd)} of ${usd(s.limit_usd)}. Disk: ${s.free_gb} of ${s.disk_gb} GB free.`;
 $("allbar").style.width=100*done/Math.max(1,live.length)+"%";
 $("warn").replaceChildren(...[s.paused?"":s.halt,...s.away,...s.twins.map(t=>`Refused: ${t.pdf} is the same file as ${t.first} (${t.book}).`)].filter(Boolean).map(t=>el("div",t)));
@@ -73,12 +80,34 @@ if(b.book){if(b.skipped)add("Put in the queue",()=>ask("include",[b.book]));else
 const cell=x=>{const t=el("td");t.append(mark(x));return t};
 if(!k){r.append(c,place,name,...Array.from({length:7},()=>el("td")),act);return r}
 for(const[n,v]of k.tagged){const d=el("div");d.append(mark(v),el("span"," "+n,"quiet"));tags.append(d)}
-for(const[t,h]of b.links){const a=el("a",t);a.href=h;a.target="_blank";a.rel="noopener";files.append(a)}if(!s.can_set)files.append(el("span","needs a password","quiet"));
+for(const[t,h]of b.links){const a=el("a",t);a.href=h;a.target="_blank";a.rel="noopener";files.append(a)}if(!s.can_set)files.append(el("span","needs a password","quiet"));else if(k.images[0]=="done"){const a=el("a","Inspect");a.href=`#inspect/${b.book}/1`;files.prepend(a)}
 r.append(c,place,name,cell(k.extracted),cell(k.images),cell(k.ocr),cell(k.corrected),tags,cell(k.done),files,act);return r}))}
-async function tick(){try{const r=await fetch("/state");if(!r.ok)throw 0;draw(await r.json())}catch{lost()}setTimeout(tick,3000)}
+const want=new Set();let kind="player";
+function builds(s){if($("t-build").hidden)return;
+if(!$("kinds").children.length)$("kinds").replaceChildren(...Object.entries(s.versions).map(([v,t])=>{const l=el("label"),r=el("input"),d=el("div");r.type="radio";r.name="kind";r.value=v;r.checked=v==kind;r.onchange=()=>{kind=v;draw(last)};l.append(r," "+t);d.append(l);return d}));
+const f=$("bfind").value.toLowerCase(),box=$("bbooks"),top=box.scrollTop,ready=b=>{const x=b.steps&&b.steps.tagged.find(t=>t[0]=="passages");return x&&x[1][0]=="done"};
+box.replaceChildren(...s.books.filter(b=>b.book&&(b.book+" "+b.pdf).toLowerCase().includes(f)).sort((a,b)=>ready(b)-ready(a)||a.book.localeCompare(b.book)).map(b=>{const l=el("label"),c=el("input");c.type="checkbox";c.checked=want.has(b.book);c.onchange=()=>{c.checked?want.add(b.book):want.delete(b.book);draw(last)};l.append(c," ",el("b",b.book)," ",el("span",ready(b)?"\u2713 ready":"not ready: goes to the top of the queue",ready(b)?"done":"quiet"));l.title=b.pdf;return l}));box.scrollTop=top;
+$("bpicked").textContent=want.size?`Picked, in this order: ${[...want].join(", ")}`:"Pick one book, or several to put in one file";$("bgo").disabled=!want.size;
+const t=el("table");t.append(...s.builds.map(b=>{const r=el("tr"),n=el("td"),st=el("td"),fl=el("td","","files"),a=el("td"),x=el("button","Build again");n.append(el("b",b.id),el("div",b.books.join(", "),"quiet"));st.append(mark([b.state,""]));if(b.why)st.append(el("div",b.why,b.state=="stopped"?"look":"quiet"));
+for(const f of b.files){if(!s.can_set)break;const h=el("a",f.endsWith(".pdf")?"PDF":"Markdown");h.href="/files/_exports/"+encodeURIComponent(f);h.target="_blank";h.rel="noopener";fl.append(h)}x.onclick=()=>make(b.kind,b.books,b.id.slice(0,-b.kind.length-1));a.append(x);r.append(n,st,fl,a);return r}));
+$("builds").replaceChildren(s.builds.length?t:el("div","Nothing yet","quiet"))}
+async function make(k,books,name){try{const r=await post("/ask",JSON.stringify({action:"build",kind:k,books,name})),d=await r.json();$("bsaid").textContent=r.ok?"Asked for. It is built after the step that runs now.":d.error;if(r.ok)draw(d)}catch{lost()}}
+$("bgo").onclick=()=>make(kind,[...want],$("bname").value);$("bfind").oninput=()=>draw(last);
+let seen="";async function inspect(){if(!last||$("t-inspect").hidden)return;const list=last.books.filter(b=>b.cover),s=$("ibook");
+if(!last.can_set||!list.length){$("pleft").replaceChildren(el("div",last.can_set?"No book has its pages drawn yet.":"Needs a password in the settings.","entry"));return}
+if(s.options.length!=list.length){const v=s.value;s.replaceChildren(...list.map(b=>new Option(b.book,b.book)));if(v)s.value=v}
+const[,book,page]=location.hash.slice(1).split("/");if(book&&list.some(b=>b.book==book))s.value=book;const b=s.value,n=Math.max(1,parseInt(page||"1")||1),L=$("ileft").value,R=$("iright").value,at=[b,n,L,R].join("/");if(at==seen)return;seen=at;$("ipage").value=n;
+const p=String(n).padStart(4,"0"),base=`/files/${encodeURIComponent(b)}/`,frame=u=>{const f=el("iframe");f.src=u;f.title=b+" page "+n;return f};
+if(L=="pdf")$("pleft").replaceChildren(frame(`${base}pdf?at=${n}#page=${n}`));else{const i=el("img");i.alt=`${b}, page ${n}`;i.src=`${base}source/audit/page-${p}.jpg`;i.onerror=()=>$("pleft").replaceChildren(el("div","There is no picture of this page.","entry"));$("pleft").replaceChildren(i)}
+let d=null;try{const r=await fetch(`/page/${encodeURIComponent(b)}/${n}`);if(r.ok)d=await r.json()}catch{}if(at!=seen)return;$("iof").textContent=d&&d.pages?`of ${d.pages}`:"";
+if(R=="tags")$("pright").replaceChildren(frame(`${base}source/audit/page-${p}.html`));else $("pright").replaceChildren(...(d&&d.entries.length?d.entries.map(e=>{const x=el("div",e.text,"entry"),c=el("div");for(const t of[e.kind,...e.tags])c.append(el("span",t,"chip quiet"));for(const[v,[st,why]]of Object.entries(e.versions)){const k=el("span",v,"chip "+st);k.title=st=="kept"?"printed in this version":(st=="part"?"partly left out: ":"left out: ")+why;c.append(k)}x.append(c);return x}):[el("div","The document has nothing on this page.","entry")]))}
+const go=n=>{location.hash=`inspect/${$("ibook").value}/${Math.max(1,n)}`};$("iprev").onclick=()=>go(+$("ipage").value-1);$("inext").onclick=()=>go(+$("ipage").value+1);$("ipage").onchange=()=>go(+$("ipage").value);$("ibook").onchange=()=>go(1);$("ileft").onchange=$("iright").onchange=()=>inspect();
+function tab(){const t=(location.hash.slice(1)||"queue").split("/")[0],on=["queue","build","inspect"].includes(t)?t:"queue";for(const x of["queue","build","inspect"])$("t-"+x).hidden=x!=on;document.querySelectorAll(".tabs button").forEach(b=>b.setAttribute("aria-selected",b.dataset.t==on));if(last){draw(last);inspect()}}
+document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>{location.hash=b.dataset.t});onhashchange=tab;
+async function tick(){try{const r=await fetch("/state");if(!r.ok)throw 0;draw(await r.json());inspect()}catch{lost()}setTimeout(tick,3000)}
 $("save").onclick=save;$("limit").oninput=$("each").oninput=()=>{dirty=true;$("said").textContent=""};
 $("pause").onclick=()=>ask(last&&last.paused?"resume":"pause");$("cut").onclick=()=>ask("cut");$("again").onclick=()=>ask("retry");$("hold").onchange=e=>ask(e.target.checked?"hold":"flow");
 $("add").onclick=()=>$("file").click();$("file").onchange=e=>{upload([...e.target.files]);e.target.value=""};
 document.querySelectorAll("#bulk button[data-a]").forEach(x=>x.onclick=()=>{const b=last.books.map(y=>y.book).filter(y=>picked.has(y));picked.clear();ask(x.dataset.a,b)});$("none").onclick=()=>{picked.clear();draw(last)};
-$("find").oninput=$("which").onchange=()=>last&&draw(last);tick();
+$("find").oninput=$("which").onchange=()=>last&&draw(last);tab();tick();
 </script></body></html>

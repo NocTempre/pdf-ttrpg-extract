@@ -66,8 +66,12 @@ FEATURES = {
     "tag": "Game mechanics: where each is defined and used",
     "parts": "The parts of each rule",
     "ties": "Amounts: what each is of, and when it holds",
+    "sort": "What each passage is, and whether only the judge may read it (the Build tab needs this)",
 }
 """What a model is asked, each by the command of that name, and said for a person."""
+
+KEPT = (("outline", "outline"), ("tag", "tags"), ("parts", "parts"), ("ties", "ties"), ("sort", "sort"))
+"""Each feature and the folder of a book its runs are kept in."""
 
 PRICES = {"claude-haiku-5-5": (0.05, 0.25), "claude-sonnet-5-5": (1.0, 5.0), "claude-opus-5-5": (2.0, 10.0)}
 """Dollars a million tokens in and out at batch prices, as published on 2026-11-03. The settings' prices go before these."""
@@ -100,6 +104,7 @@ class Settings:
     tag_model: str = ""
     parts_model: str = ""
     ties_model: str = ""
+    sort_model: str = ""
     limit_usd: float = 0.0  # all spending, ever, of this data directory
     book_limit_usd: float = 0.0  # of one book; 0: only the limit above
     prices: Mapping[str, tuple[float, float]] = field(default_factory=dict)  # model -> dollars a million tokens, in and out
@@ -477,6 +482,8 @@ class Service:
         self.lines: deque[tuple[float, str]] = deque(maxlen=200)
         self.control = Control(root / HOME / "control.json")
         self.now: dict = {}  # the stage that runs: book, stage, since
+        self.builds_path = self.root / "_service" / "builds.json"
+        self.builds: list[dict] = store.read_json(self.builds_path) if self.builds_path.exists() else []  # type: ignore[assignment]
         self.process: subprocess.Popen | None = None
         self.cutting = False
         self.twins: list[tuple[str, str, str]] = []  # files refused: name, the book they are, the file that came first
@@ -595,6 +602,61 @@ class Service:
         self.cutting = True
         process.terminate()
         return True
+
+    def build(self, kind: str, books: Sequence[str], name: str = "") -> None:
+        """Ask for one version of one or several books. A book whose passages
+        are not sorted goes to the top of the queue, and the build waits."""
+        from .sorting import VERSIONS
+
+        known = {b.alias for b in self.books if b.alias}
+        books = list(dict.fromkeys(books)) if isinstance(books, list) else []
+        if kind not in VERSIONS:
+            raise ValueError("no such version")
+        if not books or not all(isinstance(b, str) and b in known for b in books):
+            raise ValueError("no book is picked, or one is not known")
+        ident = (re.sub(r"[^a-z0-9]+", "-", (str(name) or "-".join(books)).lower()).strip("-")[:60].strip("-") or "build") + f"-{kind}"
+        self.builds = [*(b for b in self.builds if b["id"] != ident), {"id": ident, "kind": kind, "books": books, "state": "waiting", "why": "", "files": []}]
+        store.write_json(self.builds_path, self.builds)
+        late = [b for b in books if self.unsorted(b, kind)]
+        if late:
+            self.control.ask("include", late, known)
+            self.control.ask("first", late, known)
+        self.control.wake.set()
+
+    def unsorted(self, book: str, kind: str) -> str:
+        """Why a version of the book cannot be built yet, or ''."""
+        home = paths.book_dir(self.root, book)
+        if any((home / "sort").glob("*/*/raw.jsonl")) or (kind == "srd" and any(paths.srd_readings_dir(self.root, book).glob("*.json"))):
+            return ""
+        if any((home / "sort").glob("*/*/batch.json")):
+            return "its passages are being sorted at the API"
+        if not self.settings.sort_model:
+            return "no model is picked to sort its passages (Models and spending)"
+        said = next((n for b in self.books if b.alias == book for n in b.notes if n.startswith("no sort: ")), "")
+        return said.removeprefix("no sort: ") or "it is in the queue"
+
+    def _build(self) -> None:
+        """Make each version asked for whose books are ready."""
+        for one in [b for b in self.builds if b["state"] == "waiting"]:
+            if self.control.paused:
+                return
+            one["why"] = self.halt() or "; ".join(f"{b}: {why}" for b in one["books"] if (why := self.unsorted(b, one["kind"])))
+            if one["why"]:
+                continue
+            first, *more = one["books"]
+            try:
+                code = self.run("_exports", "export", ["export", "--book", first, *(["--with", *more] if more else []), "--kind", one["kind"], "--name", one["id"]])
+            except CutShort:
+                one["why"] = "stopped by you; build it again when you want it"
+                code = None
+            made = paths.exports_dir(self.root) / f"{one['id']}.json"
+            if code in (EXIT_OK, EXIT_GATE) and made.exists():
+                found: dict = store.read_json(made)  # type: ignore[assignment]
+                one.update(state="done", files=found["files"], books_made=found["books"], why="" if found["checks_clean"] else "a check found something to look at; the log says what")
+                self.say(f"built {one['id']}")
+            else:
+                one.update(state="stopped", why=one["why"] or self._why("_exports", "export", EXIT_REFUSED if code is None else code))
+            store.write_json(self.builds_path, self.builds)
 
     def queue(self) -> list[str]:
         """The books in the order they are worked on, those left out apart."""
@@ -720,7 +782,7 @@ class Service:
     def _size(self, alias: str, feature: str, reads: int) -> tuple[dict[str, int], int]:
         """(what the batch would send, its output cap). The outline may leave
         blocks out of it, so this is the most."""
-        from . import modelparts, modelties, prompt
+        from . import modelparts, modelties, prompt, sorting
         from .models import PageRequest
 
         key = (alias, feature, reads)
@@ -728,7 +790,7 @@ class Service:
             if feature == "tag":
                 size = tagger.estimate(store.read_jsonl(paths.tags_dir(self.root, alias, prompt.PROMPT_VERSION) / "requests.jsonl", PageRequest)), TAG_TOKENS
             else:
-                kind = {"parts": modelparts, "ties": modelties}[feature]
+                kind = {"parts": modelparts, "ties": modelties, "sort": sorting}[feature]
                 cal = Calibration(store.load_blocks(self.root, alias), store.load_profile(self.root, alias))
                 size = tagger.estimate(kind.build_requests(cal), kind.spec()), kind.DEFAULT_MAX_TOKENS
             self.sizes[key] = size
@@ -745,7 +807,7 @@ class Service:
         if not (blocks.exists() and profile.exists()):
             return
         reads, home, out = _mtime(blocks, profile), paths.book_dir(root, alias), []
-        for feature, folder in (("tag", "tags"), ("parts", "parts"), ("ties", "ties")):
+        for feature, folder in KEPT[1:]:
             deep = "*/" if feature == "tag" else "*/*/"
             if any((home / folder).glob(f"{deep}raw.jsonl")):
                 continue
@@ -826,7 +888,7 @@ class Service:
         self._count()
 
     def _count(self) -> None:
-        for feature, folder in (("outline", "outline"), ("tag", "tags"), ("parts", "parts"), ("ties", "ties")):
+        for feature, folder in KEPT:
             deep, got, out = "*/" if feature == "tag" else "*/*/", 0, 0
             for book in self.books:
                 if book.alias:
@@ -926,6 +988,7 @@ class Service:
                     book.waits, book.state, book.needs_you = True, "stopped", f"{type(error).__name__}: {str(error)[:200]}"
                 self.before[book.alias], self.needs[book.alias] = book.state, book.needs_you
                 self.control.finished(book.alias, book.state == "done" and not any(n.startswith("no ") and "name no model" not in n for n in book.notes))
+                self._build()
                 self.write_status(list(books.values()))
             self._send(book.alias)
             if time.time() - self.swept > SWEEP:
@@ -934,6 +997,7 @@ class Service:
                 self.control.wake.set()  # a new PDF, or a book asked for again: do not make it wait for all the others
                 break
         self.retry = False
+        self._build()
         self._count()
         self.write_status(list(books.values()))
         self._send(None)

@@ -17,6 +17,7 @@ import ipaddress
 import json
 import mimetypes
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -37,6 +38,8 @@ LOCAL = (".local", ".lan", ".home", ".home.arpa", ".internal")
 
 OPEN = ("source", "srd", "ocr")
 """The folders of a book whose files the page opens, beside the files named in `folders.OF_A_BOOK`."""
+
+NAMES = {"outline": "outline", "tag": "mechanics", "parts": "rule parts", "ties": "amounts", "sort": "passages"}
 
 PLAIN = (".md", ".csv", ".jsonl", ".txt", ".log")
 
@@ -62,7 +65,7 @@ def steps(worker: Service, alias: str, now: dict) -> tuple[dict, list[list[str]]
     pages = ocr.finished(read, ())
     got = 0 if pages or not read.is_dir() else sum(1 for _ in read.glob("page-*.json"))
     tagged = []
-    for feature, folder, name in (("outline", "outline", "outline"), ("tag", "tags", "mechanics"), ("parts", "parts", "rule parts"), ("ties", "ties", "amounts")):
+    for feature, folder, name in ((f, folder, NAMES[f]) for f, folder in service.KEPT):
         deep = "*/" if feature == "tag" else "*/*/"
         one = step(any((home / folder).glob(f"{deep}raw.jsonl")), (feature, f"{feature}-collect"), on=bool(worker.settings.model(feature)))
         if one[0] in ("waiting", "off") and any((home / folder).glob(f"{deep}batch.json")):
@@ -89,6 +92,41 @@ def steps(worker: Service, alias: str, now: dict) -> tuple[dict, list[list[str]]
     return table, links
 
 
+_ENTRY = re.compile(r"<!-- (\{.*?\}) -->\n(.*?)(?=\n<!-- |\Z)", re.S)
+_read: dict = {}  # the document last inspected, its entries by page, and what each version left out
+
+
+def page_of(worker: Service, book: str, page: int) -> dict | None:
+    """One page of a book for the Inspect tab: each entry of its document,
+    with its tags, and what each version made of it."""
+    from .sorting import VERSIONS
+
+    source = paths.source_dir(worker.root, book) / f"{book}.md"
+    if book not in {b.alias for b in list(worker.books)} or not source.exists():
+        return None
+    reports = {v: paths.srd_dir(worker.root, book) / f"{book}-{v}.report.json" for v in VERSIONS}
+    key = (str(source), *(p.stat().st_mtime_ns if p.exists() else 0 for p in (source, *reports.values())))
+    if _read.get("key") != key:
+        pages: dict[int, list] = {}
+        for held, text in _ENTRY.findall(source.read_text(encoding="utf-8")):
+            entry = json.loads(held)
+            blocks = [b for b in entry.get("blocks", ()) if isinstance(b, dict)]
+            for at in sorted({b.get("page") for b in blocks if b.get("page")}):
+                pages.setdefault(at, []).append({"text": text.strip()[:6000], "kind": entry.get("kind", ""), "tags": entry.get("tags", []), "ids": [b.get("id") for b in blocks]})
+        _read.clear()
+        _read.update(key=key, pages=pages, reports={v: store.read_json(p) for v, p in reports.items() if p.exists()},
+                     count=sum(1 for _ in paths.source_audit_dir(worker.root, book).glob("page-*.html")))
+    entries = []
+    for entry in _read["pages"].get(page, ()):
+        fate = {}
+        for v, report in _read["reports"].items():
+            out = [report["left_out"][i] for i in entry["ids"] if i in report["left_out"]]
+            cut = [why for i in entry["ids"] for why in report["cut"].get(i, ())]
+            fate[v] = ["out", out[0]] if out and len(out) == len(entry["ids"]) else ["part", (out + cut)[0]] if out or cut else ["kept", ""]
+        entries.append({**entry, "versions": fate})
+    return {"book": book, "page": page, "pages": _read["count"], "entries": entries}
+
+
 def _all_steps(worker: Service) -> dict[str, tuple[dict, list[list[str]]]]:
     """Every book's steps, looked up at most every few seconds."""
     if _steps[1] is not worker or time.time() - _steps[0] > 4:
@@ -100,6 +138,11 @@ def _all_steps(worker: Service) -> dict[str, tuple[dict, list[list[str]]]]:
 def opened(worker: Service, path: str) -> Path | None:
     """The file or folder of a book that `/files/...` names, or None."""
     book, *rest = [x for x in unquote(path.split("?")[0]).split("/")[2:] if x] or [""]
+    if book == "_exports" and len(rest) == 1:
+        made = paths.exports_dir(worker.root) / rest[0]
+        return made if rest[0] in {f for b in list(worker.builds) for f in b["files"]} and made.is_file() else None
+    if rest == ["pdf"]:
+        return next((b.pdf for b in list(worker.books) if b.alias == book and b.pdf.exists()), None)
     if not rest or book not in {b.alias for b in list(worker.books)}:
         return None
     if rest[0] not in OPEN and not (len(rest) == 1 and rest[0] in folders.OF_A_BOOK):
@@ -213,6 +256,8 @@ def state(worker: Service) -> dict:
         pages = _pages(worker, now)
     except (OSError, ValueError, KeyError):
         pages = None
+    from .sorting import VERSIONS
+
     chosen, looked = worker.settings, _all_steps(worker)
     for b in books:
         b["steps"], b["links"] = looked.get(b["book"], (None, []))
@@ -223,6 +268,7 @@ def state(worker: Service) -> dict:
         "card": card(), "can_set": bool(chosen.panel_password), "book_limit_usd": chosen.book_limit_usd,
         "models": [{"model": m, "in": i, "out": o} for m, (i, o) in models.items()],
         "features": [{"name": f, "label": label, "model": chosen.model(f), "answered": worker.answers[f][0], "out": worker.answers[f][1]} for f, label in service.FEATURES.items()],
+        "versions": VERSIONS, "builds": [{k: b[k] for k in ("id", "kind", "books", "state", "why", "files")} for b in reversed(worker.builds)],
         "api": batches(worker), "hold": control.hold, "twins": [{"pdf": n, "book": a, "first": f} for n, a, f in worker.twins],
         "paused": control.paused, "halt": worker.halt(), "away": [w for w in worker.away.values() if w],
         "now": {"book": now["book"], "stage": now["stage"], "seconds": round(time.time() - now["since"]), "pages": pages} if now else None,
@@ -276,7 +322,7 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-cache")
             if ending != ".pdf":  # a browser shows no PDF in a sandbox
-                self.send_header("Content-Security-Policy", "sandbox allow-popups; default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'")
+                self.send_header("Content-Security-Policy", "sandbox allow-popups allow-same-origin; default-src 'none'; frame-ancestors 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'")
             self.end_headers()
             if body is not None:
                 self.wfile.write(body)
@@ -316,6 +362,10 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                 self._send(200, "text/html; charset=utf-8", PAGE.encode())
             elif self.path == "/state":
                 self._json(200, state(worker))
+            elif self.path.startswith("/page/") and worker.settings.panel_password:
+                _, _, book, page, *_rest = [*self.path.split("/"), "", ""]
+                found = page_of(worker, unquote(book), int(page) if page.isdigit() else 0)
+                self._json(200 if found else 404, found or {"error": "no such page, or the book has no document yet"})
             elif self.path.startswith("/files/"):
                 self._open()
             else:
@@ -347,6 +397,8 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                 books = asked.get("books", [])
                 if asked["action"] == "cut":
                     worker.cut()
+                elif asked["action"] == "build":
+                    worker.build(str(asked.get("kind", "")), books, str(asked.get("name", "")))
                 else:
                     worker.control.ask(str(asked["action"]), books if isinstance(books, list) else [None], {b.alias for b in list(worker.books) if b.alias})
                     if asked["action"] == "skip" and worker.now.get("book") in books:

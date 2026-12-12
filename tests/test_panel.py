@@ -7,7 +7,7 @@ import urllib.request
 import pytest
 
 from test_service import Commands, make, place, put, stages  # noqa: F401
-from ttrpg_extract import panel, service
+from ttrpg_extract import panel, paths, service, store
 
 
 def two(place, **settings):  # noqa: F811
@@ -169,7 +169,7 @@ def test_each_book_has_its_steps_and_links_to_its_files(place):  # noqa: F811
     rows = {b["book"]: b for b in panel.state(s)["books"]}
     a, b = rows["aaa"]["steps"], rows["bbb"]["steps"]
     assert [a[k][0] for k in ("extracted", "images", "ocr", "corrected")] == ["done", "done", "done", "later"]
-    assert dict((n, v[0]) for n, v in a["tagged"]) == {"outline": "off", "mechanics": "waiting", "rule parts": "off", "amounts": "off"} and a["done"][0] == "waiting"
+    assert dict((n, v[0]) for n, v in a["tagged"]) == {"outline": "off", "mechanics": "waiting", "rule parts": "off", "amounts": "off", "passages": "off"} and a["done"][0] == "waiting"
     assert b["extracted"][0] == "waiting" and rows["bbb"]["links"] == []
     assert ["Document", "/files/aaa/source/aaa.md"] in rows["aaa"]["links"] and ["Page images", "/files/aaa/source/audit/index.html"] in rows["aaa"]["links"]
     s.choose({"tag_model": ""})
@@ -280,3 +280,24 @@ def test_a_pdf_is_added_from_the_page_once(place):  # noqa: F811
     for name in ("../up.pdf", "a/b.pdf", "x.exe", ".pdf", "c:x.pdf", "n\n.pdf", ""):
         assert "cannot be used" in send(name, b"%PDF-1.7")
     assert sorted(p.name for p in (place / "in").iterdir()) == ["Aaa.pdf", "Bbb.pdf", "Eee.pdf", "New one.pdf"]
+
+
+def test_a_page_is_inspected_with_what_each_version_made_of_it(place):  # noqa: F811
+    s, _ = two(place, panel_password="a word")
+    s.once()
+    source = paths.source_dir(s.root, "aaa") / "aaa.md"
+    entry = lambda n, page: "<!-- " + json.dumps({"id": f"#/t/{n}", "kind": "text", "tags": ["role:rule"], "blocks": [{"id": f"#/t/{n}", "page": page}]}) + f" -->\nPassage {n}.\n\n"  # noqa: E731
+    source.write_text("# aaa\n\n" + entry(1, 3) + entry(2, 3) + entry(3, 4), encoding="utf-8")
+    paths.srd_dir(s.root, "aaa").mkdir(parents=True, exist_ok=True)
+    store.write_json(paths.srd_dir(s.root, "aaa") / "aaa-player.report.json", {"left_out": {"#/t/2": "for the judge only"}, "cut": {}})
+    seen = panel.page_of(s, "aaa", 3)
+    assert [e["text"] for e in seen["entries"]] == ["Passage 1.", "Passage 2."]
+    assert [e["versions"]["player"] for e in seen["entries"]] == [["kept", ""], ["out", "for the judge only"]]
+    assert panel.page_of(s, "zzz", 3) is None and panel.page_of(s, "aaa", 9)["entries"] == []
+    assert panel.opened(s, "/files/aaa/pdf") == place / "in" / "Aaa.pdf"
+    made = paths.exports_dir(s.root)
+    made.mkdir()
+    (made / "x-player.md").write_text("x")
+    (made / "other.md").write_text("x")
+    s.builds = [{"id": "x-player", "kind": "player", "books": ["aaa"], "state": "done", "why": "", "files": ["x-player.md"]}]
+    assert panel.opened(s, "/files/_exports/x-player.md") and not panel.opened(s, "/files/_exports/other.md") and not panel.opened(s, "/files/_exports/../_service/spend.jsonl")

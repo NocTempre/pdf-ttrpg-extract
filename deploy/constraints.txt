@@ -19,3 +19,4 @@ pypdfium2==5.15.2
 rapidocr==3.10.0
 torch==2.15.0
 transformers==5.23.0
+pymupdf==2.1

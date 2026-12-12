@@ -18,6 +18,7 @@ ocr = ["rapidocr", "onnxruntime", "pypdfium2", "pillow", "numpy"]
 ocr-cuda = ["rapidocr", "onnxruntime-gpu[cuda,cudnn]", "pypdfium2", "pillow", "numpy"]
 dev = ["pytest>=8"]
 # Runs real Docling on a generated PDF: pytest -m docling
+export = ["pymupdf"]
 integration = ["docling", "pymupdf"]
 
 [project.scripts]
