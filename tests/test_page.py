@@ -95,14 +95,15 @@ def test_a_step_is_done_again_only_after_a_yes(opened):
     assert s.control.redo == {"aaa": ["ocr"]}
 
 
-def test_several_books_are_done_again_and_a_step_with_no_model_is_not(opened):
+def test_several_books_are_done_again_and_a_paid_step_asks_which_model(opened):
     s, _, page = opened
     asked = []
     page.on("dialog", lambda d: (asked.append(d.message), d.accept()))
     page.check("#every")
     page.select_option("#redo", "sort")
-    sync_api.expect(page.locator("#sent")).to_contain_text("Pick a model")
+    sync_api.expect(page.locator("#tname")).to_have_text("2 books")
     assert not asked and not s.control.redo
+    page.click("#tasks form button")
     page.select_option("#redo", "all")
     sync_api.expect(page.locator("#rows")).to_contain_text("to be done again")
     assert "2 books" in asked[0] and s.control.redo == {"aaa": ["all"], "bbb": ["all"]}
@@ -210,3 +211,20 @@ def test_a_connection_is_added_tried_picked_and_removed(browser, place):  # noqa
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_one_book_is_asked_of_a_model_of_its_own_and_renamed(opened):
+    s, _, page = opened
+    said = []
+    page.on("dialog", lambda d: (said.append(d.message), d.accept("The Vorl Book") if d.type == "prompt" else d.accept()))
+    page.click('[aria-label="Rename aaa"]')
+    sync_api.expect(page.locator("#rows")).to_contain_text("The Vorl Book")
+    page.click('[aria-label="Models, stored runs and cancelling: aaa"]')
+    sync_api.expect(page.locator("#tname")).to_have_text("The Vorl Book")
+    page.select_option('[data-task="sort"]', MODEL)
+    page.click('[data-task="sort"] + button')
+    sync_api.expect(page.locator("#task")).to_contain_text("picked for this book")
+    assert s.control.picks == {"aaa": {"sort": MODEL}} and "no limit is set" in said[-1]
+    page.click('[data-task="sort"] ~ button:last-child')
+    sync_api.expect(page.locator("#task")).to_contain_text("not asked for this book")
+    assert s.control.picks == {"aaa": {"sort": ""}}

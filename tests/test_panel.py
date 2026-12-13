@@ -164,14 +164,15 @@ def test_the_graphics_card_is_shown_when_there_is_one(monkeypatch):
 
 
 def test_each_book_has_its_steps_and_links_to_its_files(place):  # noqa: F811
-    s, c = two(place, panel_password="a word", tag_model="claude-opus-5-5")
+    s, c = two(place, panel_password="a word")
     s.control.ask("skip", "bbb", {"bbb"})
     s.once()
     s.once()
+    s.choose({"tag_model": "claude-opus-5-5"})
     rows = {b["book"]: b for b in panel.state(s)["books"]}
     a, b = rows["aaa"]["steps"], rows["bbb"]["steps"]
     assert [a[k][0] for k in ("extracted", "images", "ocr", "corrected")] == ["done", "done", "done", "later"]
-    assert dict((n, v[0]) for n, v in a["tagged"]) == {"outline": "off", "mechanics": "waiting", "rule parts": "off", "amounts": "off", "passages": "off"} and a["done"][0] == "waiting"
+    assert dict((n, v[0]) for n, v, _ in a["tagged"]) == {"outline": "off", "mechanics": "waiting", "rule parts": "off", "amounts": "off", "passages": "off"} and a["done"][0] == "waiting"
     assert b["extracted"][0] == "waiting" and rows["bbb"]["links"] == []
     assert ["Markdown", "/files/aaa/source/aaa.md"] in rows["aaa"]["links"] and ["Page images", "/files/aaa/source/audit/index.html"] in rows["aaa"]["links"]
     s.choose({"tag_model": ""})

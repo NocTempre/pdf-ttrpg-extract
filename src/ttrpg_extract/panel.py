@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote, unquote
 
-from . import connections, folders, ocr, paths, service, store, stream, views
+from . import connections, folders, ocr, paths, runs, service, store, stream, views
 from .views import page_of
 
 if TYPE_CHECKING:
@@ -71,10 +71,12 @@ def steps(worker: Service, alias: str, now: dict) -> tuple[dict, list[list[str]]
     tagged = []
     for feature, folder, name in ((f, folder, NAMES[f]) for f, folder in service.KEPT):
         deep = "*/" if feature == "tag" else "*/*/"
-        one = step(any((home / folder).glob(f"{deep}raw.jsonl")), (feature, f"{feature}-collect"), on=bool(worker.settings.model(feature)))
+        one = step(any((home / folder).glob(f"{deep}raw.jsonl")), (feature, f"{feature}-collect"), on=bool(worker.model(alias, feature)))
         if one[0] in ("waiting", "off") and any((home / folder).glob(f"{deep}batch.json")):
             one = ["sent", ""]
-        tagged.append([name, one])
+        shelf = runs.shelf(root, alias, feature)
+        used = sorted({str(store.read_json(r / "batch.json").get("model", "")) for r in worker.live(alias, feature) if (r / "batch.json").exists()} - {""})
+        tagged.append([name, one, {"models": used, "stored": sum(1 for _ in shelf.iterdir()) if shelf.is_dir() else 0}])
     drawn = paths.source_audit_dir(root, alias) / "index.html"
     table = {
         "extracted": step(paths.blocks_path(root, alias).exists(), ("extract", "profile")),
@@ -156,7 +158,7 @@ def batches(worker: Service) -> dict:
     out, back = [], []
     for ident, row in worker.purse.rows().items():
         feature, book = str(row.get("stage", "")), str(row.get("book", ""))
-        one = {"book": book, "feature": feature, "model": row.get("model", "")}
+        one = {"book": book, "feature": feature, "model": row.get("model", ""), "cancelling": [book, feature] in worker.control.cancelled}
         if "usd" in row:
             if row["usd"]:
                 back.append({**one, "usd": row["usd"]})
@@ -228,7 +230,7 @@ def state(worker: Service) -> dict:
         skipped = b.alias in control.skip
         shown = "running" if now and now["book"] == b.alias else "left out" if skipped else worker.shown(b)
         books.append({
-            "book": b.alias, "pdf": b.pdf.name, "state": shown, "needs_you": b.needs_you or worker.needs.get(b.alias, ""), "notes": "; ".join(b.notes),
+            "book": b.alias, "title": worker.title(b), "pdf": b.pdf.name, "state": shown, "needs_you": b.needs_you or worker.needs.get(b.alias, ""), "notes": "; ".join(b.notes),
             "skipped": skipped, "place": place.get(b.alias), "sha256": digests.get(b.alias, ""),
         })
     try:
@@ -355,6 +357,11 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                 _, _, book, what, *_rest = [*self.path.split("/"), "", ""]
                 found = views.whole(worker, unquote(book), what)
                 self._json(200 if found else 404, found or {"error": "no such view, or the book has no document yet"})
+            elif self.path.startswith("/runs/") and worker.settings.panel_password:
+                try:
+                    self._json(200, worker.runs_of(unquote(self.path[len("/runs/"):])))
+                except ValueError as error:
+                    self._json(404, {"error": str(error)})
             elif self.path.startswith("/files/"):
                 self._open()
             else:
@@ -397,7 +404,22 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                     self._json(200, state(worker))
                     return
                 books = asked.get("books", [])
-                if asked["action"] == "cut":
+                if asked["action"] in ("task", "cancel", "use", "drop"):
+                    if not worker.settings.panel_password:
+                        raise ValueError("runs are asked for, cancelled and deleted here only when the settings give the page a password")
+                    step, run = str(asked.get("step", "")), str(asked.get("run", ""))
+                    if asked["action"] == "task":
+                        worker.task(books, step, str(asked.get("model", "")))
+                    elif asked["action"] == "cancel":
+                        worker.cancel(books, step)
+                    elif asked["action"] == "use":
+                        worker.use_run(books[0], step, run)
+                    else:
+                        worker.drop_run(books[0], step, run)
+                    _steps[1] = None
+                elif asked["action"] == "rename":
+                    worker.rename(books[0], str(asked.get("name", "")))
+                elif asked["action"] == "cut":
                     worker.cut()
                 elif asked["action"] == "redo":
                     if not worker.settings.panel_password:
@@ -410,7 +432,7 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                     worker.control.ask(str(asked["action"]), books if isinstance(books, list) else [None], {b.alias for b in list(worker.books) if b.alias})
                     if asked["action"] == "skip" and worker.now.get("book") in books:
                         worker.cut()
-            except (ValueError, KeyError, TypeError, AttributeError) as error:
+            except (ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
                 self._json(400, {"error": str(error)[:200]})
                 return
             self._json(200, state(worker))

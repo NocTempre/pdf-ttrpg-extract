@@ -119,7 +119,7 @@ def test_a_pdf_put_in_the_folder_goes_all_the_way_and_is_left_alone_after(place)
     again.once()
     assert c2.calls == []
     page = (place / "data" / "index.html").read_text(encoding="utf-8")
-    assert "the-book-of-vorls-v2/source/audit/index.html" in page and "nothing that costs money is sent" in page
+    assert "the-book-of-vorls-v2/source/audit/index.html" in page and "no limit set" in page
 
 
 def test_a_changed_input_runs_what_is_made_from_it_again_and_nothing_else(place):
@@ -185,11 +185,14 @@ def test_a_book_goes_on_without_ocr(place):
     assert "source" in stages(c) and "readings" not in stages(c) and book.state == "ocr stopped"
 
 
-def test_nothing_is_sent_without_a_limit_though_a_model_is_named(place):
+def test_a_limit_of_nothing_is_no_limit_and_no_model_is_no_request(place):
     put(place)
+    s, c = make(place)
+    s.once()
+    assert "outline" not in stages(c) and s.purse.held() == 0
     s, c = make(place, **PRICED)
-    (book,) = s.once()
-    assert "outline" not in stages(c) and book.state == "done" and "no limit is set" in book.notes[0]
+    s.once()
+    assert "outline" in stages(c) and s.purse.held() > 0, "what is spent is counted all the same"
 
 
 def test_a_batch_is_reserved_at_its_most_waited_for_and_settled_at_its_cost(place):
@@ -435,9 +438,9 @@ def test_a_book_is_tagged_within_the_limit_and_its_document_made_again(place):
     assert not c.calls
 
 
-def test_nothing_is_sent_for_a_feature_that_is_off_or_without_a_limit_or_over_it(place):
+def test_nothing_is_sent_for_a_feature_that_is_off_or_over_the_limit(place):
     put(place)
-    for settings, why in (({}, ""), ({"tag_model": MODEL, "limit_usd": 0.0}, "no limit is set"), ({"tag_model": MODEL, "limit_usd": 0.0001}, "limit is left")):
+    for settings, why in (({}, ""), ({"tag_model": MODEL, "limit_usd": 0.0001}, "limit is left")):
         s, c = asking(place, **settings)
         s.once()
         assert "tag" not in stages(c) and s.purse.held() == 0 and why in " ".join(s.books[0].notes)

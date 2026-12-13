@@ -238,12 +238,12 @@ def test_a_model_of_ones_own_is_asked_with_no_limit_set_and_its_answer_taken_at_
     assert again.settings.outline_model == "my-ollama::vorl:8b", "connections and choices outlive a restart"
 
 
-def test_a_model_with_a_price_waits_for_a_limit(place):  # noqa: F811
+def test_a_model_with_a_price_is_held_to_the_limit(place):  # noqa: F811
     s, c = connected(place)
     s.connect(HOSTED)
-    s.choose({"outline_model": "tarrow-api::big"})
+    s.choose({"outline_model": "tarrow-api::big", "limit_usd": 0.0001})
     (book,) = s.once()
-    assert "outline" not in [x for _, x in c.calls] and any("no limit is set" in n for n in book.notes)
+    assert "outline" not in [x for _, x in c.calls] and any("limit is left" in n for n in book.notes)
     with pytest.raises(service.ServiceError, match="no price"):
         s.choose({"outline_model": "tarrow-api::small"})
 

@@ -45,7 +45,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import connections, folders, ocr, outline, paths, store, stream, tagger
+from . import connections, folders, ocr, outline, paths, runs, store, stream, tagger
 from .calibration import Calibration
 
 HOME = "_service"
@@ -120,7 +120,7 @@ class Settings:
     parts_model: str = ""
     ties_model: str = ""
     sort_model: str = ""
-    limit_usd: float = 0.0  # all spending, ever, of this data directory
+    limit_usd: float = 0.0  # all spending, ever, of this data directory; 0: no check (D129)
     book_limit_usd: float = 0.0  # of one book; 0: only the limit above
     prices: Mapping[str, tuple[float, float]] = field(default_factory=dict)  # model -> dollars a million tokens, in and out
     aliases: Mapping[str, str] = field(default_factory=dict)  # file name -> the book's short name
@@ -268,14 +268,12 @@ class Purse:
         return (size["total_chars"] / CHARS_PER_TOKEN * into + size["requests"] * max_tokens * out) / 1e6
 
     def why_not(self, book: str, model: str, usd: float) -> str:
-        """Why a batch of at most `usd` may not be sent, or ''. What costs
-        nothing needs no limit: naming the model for the step is the go-ahead."""
+        """Why a batch of at most `usd` may not be sent, or ''. A limit of 0
+        is no limit (D129): naming the model for the step is the go-ahead."""
         if self.settings.free(model):
             return ""
-        if not self.settings.limit_usd:
-            return f"no limit is set, so nothing is sent (this batch: at most ${usd:.2f} with {model})"
         left = self.settings.limit_usd - self.held()
-        if usd > left:
+        if self.settings.limit_usd and usd > left:
             return f"the batch could cost ${usd:.2f} and ${max(left, 0):.2f} of the ${self.settings.limit_usd:.2f} limit is left"
         if self.settings.book_limit_usd and usd > self.settings.book_limit_usd - self.held(book):
             return f"the batch could cost ${usd:.2f} and the limit for one book is ${self.settings.book_limit_usd:.2f}"
@@ -284,17 +282,21 @@ class Purse:
     def reserve(self, ident: str, book: str, stage: str, model: str, usd: float) -> None:
         self._add({"id": ident, "book": book, "stage": stage, "model": model, "at_most_usd": round(usd, 6)})
 
-    def settle(self, ident: str, usage: Mapping[str, int] | None) -> None:
-        """Put what a collected batch cost in place of the most it could.
-        Without its token counts the most it could cost stands."""
-        row = self.rows().get(ident)
-        if row is None or "usd" in row or not usage:
-            return
-        into, out = self.settings.price(str(row["model"])) or (0.0, 0.0)
+    def cost(self, model: str, usage: Mapping[str, int]) -> float:
+        into, out = self.settings.price(model) or (0.0, 0.0)
         # Writing a cache costs at most twice the plain price; reading one is counted at the plain price.
         read = usage.get("input_tokens", 0) + usage.get("cache_read_input_tokens", 0) + 2 * usage.get("cache_creation_input_tokens", 0)
-        if into or out or self.settings.free(str(row["model"])):
-            self._add({"id": ident, "usd": round((read * into + usage.get("output_tokens", 0) * out) / 1e6, 6)})
+        return round((read * into + usage.get("output_tokens", 0) * out) / 1e6, 6)
+
+    def settle(self, ident: str, usage: Mapping[str, int] | None, again: bool = False) -> None:
+        """Put what a collected batch cost in place of the most it could.
+        Without its token counts the most it could cost stands. `again`: a run
+        taken up after it was counted, whose token counts are of all of it."""
+        row = self.rows().get(ident)
+        if row is None or "usd" in row and not again or not usage:
+            return
+        known = self.settings.price(str(row["model"])) is not None
+        self._add({"id": ident, "usd": self.cost(str(row["model"]), usage) if known else row["at_most_usd"]})
 
     def release(self, ident: str) -> None:
         """The batch was not sent."""
@@ -415,9 +417,7 @@ def _mtime(*files: Path) -> int:
     return max((p.stat().st_mtime_ns for p in files if p.exists()), default=0)
 
 
-def _turns(batch: Path) -> bool:
-    """Whether the record is of a model that answers at once, and not of a batch that is out (D127)."""
-    return str(store.read_json(batch).get("batch_id", "")).startswith("turns-")  # type: ignore[union-attr]
+_turns = runs.turns
 
 
 class CutShort(Exception):
@@ -437,6 +437,10 @@ class Control:
         self.seen: set[str] = set(kept.get("seen", ()))
         self.again: set[str] = set()
         self.redo: dict[str, list[str]] = dict(kept.get("redo", {}))  # book -> the steps to be done again from nothing
+        self.picks: dict[str, dict[str, str]] = dict(kept.get("picks", {}))  # book -> task -> the model for it there; "": not asked there
+        self.use: dict[str, dict[str, str]] = dict(kept.get("use", {}))  # book -> task -> the stored run to be put in use
+        self.cancelled: list[list[str]] = list(kept.get("cancelled", ()))  # [book, task] whose batch was cancelled and is not back yet
+        self.names: dict[str, str] = dict(kept.get("names", {}))  # book -> the name a person gave it
 
     def ask(self, action: str, books: str | Sequence[str], known: set[str], step: str = "") -> None:
         """Take one request, for one book or several. `known`: the books there are."""
@@ -471,6 +475,13 @@ class Control:
             self._save()
         self.wake.set()
 
+    def change(self, what: Callable[[], object]) -> None:
+        """Change what is kept, and store it."""
+        with self.lock:
+            what()
+            self._save()
+        self.wake.set()
+
     def meet(self, books: Sequence[str]) -> None:
         """Books found in the inbox. While new books are held, one not seen before is left out until it is added."""
         with self.lock:
@@ -483,7 +494,7 @@ class Control:
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        store.write_json(self.path, {"paused": self.paused, "hold": self.hold, "skip": sorted(self.skip), "first": self.first, "seen": sorted(self.seen), "redo": self.redo})
+        store.write_json(self.path, {"paused": self.paused, "hold": self.hold, "skip": sorted(self.skip), "first": self.first, "seen": sorted(self.seen), "redo": self.redo, "picks": self.picks, "use": self.use, "cancelled": self.cancelled, "names": self.names})
 
     def take(self, left: list[Book]) -> Book:
         """The book to do next, out of those left."""
@@ -566,6 +577,9 @@ class Service:
         self.inward = folders.Inward(settings.folder_in, inbox) if settings.folder_in else None
         self.outward = folders.Outward(root, settings.folder_out, root / HOME / "sent.json") if settings.folder_out else None
         self.away: dict[str, str] = {}  # what is wrong with the two folders, for the status page
+        self.titles: dict[str, tuple[float, str]] = {}
+        if n := runs.adopt(root, KEPT):
+            self.say(f"{n} answer(s) set aside before are kept as stored runs")
 
     # -- what the web page chose -----------------------------------------
 
@@ -712,7 +726,7 @@ class Service:
         if step not in REDO:
             raise ValueError("no such step")
         books = list(books) if isinstance(books, (list, tuple)) else []
-        if step in FEATURES and not self.settings.model(step):
+        if step in FEATURES and not all(self.model(b, step) for b in books if isinstance(b, str)):
             raise ValueError("no model is picked for this step (Models and spending), so nothing would be asked again")
         for book in books if all(isinstance(b, str) and b for b in books) else ():
             for feature, folder in KEPT:
@@ -724,20 +738,192 @@ class Service:
         if now and now["book"] in books and (step == "all" or now["stage"] in REDO[step][1]):
             self.cut()
 
+    # -- what a book is called ---------------------------------------------
+
+    def title(self, book: Book) -> str:
+        """The name given here, or the PDF's own title, or its file's name."""
+        if own := self.control.names.get(book.alias):
+            return own
+        path = paths.stream_dir(self.root, book.alias) / "document.json" if book.alias else book.pdf
+        at = path.stat().st_mtime if book.alias and path.exists() else 0.0
+        held = self.titles.get(book.alias)
+        if held is None or held[0] != at:
+            said = str(store.read_json(path).get("metadata", {}).get("Title", "")) if at else ""  # type: ignore[union-attr]
+            said = re.sub(r"^microsoft word - |\.(docx?|indd|pdf|qxd|rtf|pages)$", "", " ".join(said.split()), flags=re.I)
+            held = self.titles[book.alias] = (at, said[:120] if len(said) > 3 and not said.lower().startswith("untitled") else "")
+        return held[1] or book.pdf.stem.replace("_", " ")
+
+    def rename(self, book: str, name: str) -> None:
+        """Call a book something else on the page; '' gives it its own title back. Its short name and its files stay."""
+        self._there([book])
+        name = " ".join("".join(c if c.isprintable() else " " for c in str(name)).split())[:120]
+        self.control.change(lambda: self.control.names.__setitem__(book, name) if name else self.control.names.pop(book, None))
+
+    # -- one task of one book (D129) ---------------------------------------
+
+    def model(self, book: str, feature: str) -> str:
+        """The model asked for a task of a book: the one picked for that book, or the one for all; '': none."""
+        return self.control.picks.get(book, {}).get(feature, self.settings.model(feature))
+
+    def _there(self, books: Sequence[str], feature: str | None = None) -> None:
+        known = {b.alias for b in self.books if b.alias}
+        if not isinstance(books, (list, tuple)) or not books or not all(isinstance(b, str) and b in known for b in books):
+            raise ValueError("no such book")
+        if feature is not None and feature not in FEATURES:
+            raise ValueError("no such task")
+
+    def live(self, book: str, feature: str) -> list[Path]:
+        return runs.live(paths.book_dir(self.root, book), feature, dict(KEPT)[feature])
+
+    def _out(self, book: str, feature: str) -> bool:
+        return any(runs.out(r) for r in self.live(book, feature))
+
+    def _none_out(self, books: Sequence[str], feature: str) -> None:
+        for book in books:
+            if self._out(book, feature):
+                raise ValueError(f"{book}: an answer is still out at the API; cancel it first, or wait until it is back")
+
+    def task(self, books: Sequence[str], feature: str, model: str) -> None:
+        """Ask `model` for one task of some books, whatever is picked for all.
+        A run in use is stored, not lost. '' asks nothing more for it there."""
+        self._there(books, feature)
+        if model:
+            if self.settings.price(model) is None:
+                raise ValueError("there is no such model, or no price is given for it")
+            self._none_out(books, feature)
+        self.control.change(lambda: [self.control.picks.setdefault(b, {}).__setitem__(feature, model) for b in books])
+        if model:
+            self.control.ask("include", books, set(books))
+            self._again_task(books, feature)
+
+    def _again_task(self, books: Sequence[str], feature: str) -> None:
+        self.control.ask("redo", books, set(books), feature)
+        self.swept = 0.0
+        now = self.now
+        if now and now["book"] in books and now["stage"] in REDO[feature][1]:
+            self.cut()
+
+    def cancel(self, books: Sequence[str], feature: str = "") -> None:
+        """Stop what is asked for one task, or for all, of some books. What was
+        answered by then is paid for and is stored; no more is asked there
+        until a model is picked for the book again."""
+        self._there(books, feature or None)
+        found, wrong = 0, []
+        for book in books:
+            for task in [feature] if feature else FEATURES:
+                for run in self.live(book, task):
+                    if (run / "raw.jsonl").exists() or [book, task] in self.control.cancelled:
+                        continue
+                    found += 1
+                    batch: dict = store.read_json(run / "batch.json")  # type: ignore[assignment]
+                    no_more = lambda b=book, t=task: self.control.picks.setdefault(b, {}).__setitem__(t, "")  # noqa: E731
+                    if _turns(run / "batch.json"):
+                        self.control.change(no_more)
+                        self._again_task([book], task)
+                    else:
+                        at = str(batch.get("connection") or connections.ANTHROPIC)
+                        own = self.settings.connections.get(at)
+                        key = own.key if own and own.key else self.settings.api_key if at == connections.ANTHROPIC else ""
+                        try:
+                            self.stop_batch(str(batch["batch_id"]), str(batch.get("model", "")), key)
+                        except Exception as error:  # the others are still to be cancelled
+                            wrong.append(f"{book}: {str(error)[:120]}")
+                            continue
+                        self.polled.pop(run / "batch.json", None)
+                        self.control.change(lambda b=book, t=task, n=no_more: (self.control.cancelled.append([b, t]), n()))
+                        self.swept = 0.0
+                    self.say(f"{book}: {task} cancelled by you")
+        if wrong or not found:
+            raise ValueError("; ".join(wrong)[:190] or "nothing is out for it")
+
+    @staticmethod
+    def stop_batch(ident: str, model: str, key: str) -> None:
+        client = None
+        if key:
+            import anthropic
+
+            client = anthropic.Anthropic(api_key=key)
+        tagger.AnthropicBatchTagger(model or "any", client=client).cancel(ident)
+
+    def use_run(self, book: str, feature: str, ident: str) -> None:
+        """Put a stored run in use; the one in use is stored in its place. Done between two stages."""
+        self._there([book], feature)
+        runs.stored(self.root, book, feature, ident)
+        self._none_out([book], feature)
+        self.control.change(lambda: self.control.use.setdefault(book, {}).__setitem__(feature, ident))
+        self.swept = 0.0
+        self.control.ask("retry", [book], {book})
+
+    def drop_run(self, book: str, feature: str, ident: str) -> None:
+        self._there([book], feature)
+        if self.control.use.get(book, {}).get(feature) == ident:
+            raise ValueError("it is about to be put in use")
+        runs.drop(self.root, book, feature, ident)
+        self.say(f"{book}: a stored run of {feature} deleted by you")
+
+    def runs_of(self, book: str) -> dict:
+        """Every run of a book with what it cost, and the model each task would be asked of."""
+        self._there([book])
+        rows, found = self.purse.rows(), runs.listed(self.root, book, paths.book_dir(self.root, book), KEPT)
+        for one in found:
+            row, usage = rows.get(one.pop("spend_id"), {}), one.pop("usage")
+            ref = connections.join(one["connection"], one["model"]) if one["connection"] else one["model"]
+            one["usd"] = row["usd"] if "usd" in row else self.purse.cost(ref, usage) if usage and self.settings.price(ref) else None
+            one["cancelling"] = one["state"] == "at the API" and [book, one["feature"]] in self.control.cancelled
+            one["coming"] = bool(one["id"]) and self.control.use.get(book, {}).get(one["feature"]) == one["id"]
+        return {"book": book, "runs": found, "picks": self.control.picks.get(book, {}), "models": {f: self.model(book, f) for f in FEATURES}}
+
+    def _put_away(self, book: str, feature: str) -> None:
+        """Store a book's runs of one task, the money of one that is not through counted as far as it went."""
+        for run in self.live(book, feature):
+            batch = run / "batch.json"
+            if batch.exists() and not (run / "raw.jsonl").exists() and _turns(batch):
+                ident = str(store.read_json(batch).get("spend_id", ""))  # type: ignore[union-attr]
+                if used := connections.used(run):
+                    self.purse.settle(ident, used, again=True)
+                elif ident:
+                    self.purse.release(ident)
+            runs.shelve(self.root, book, feature, run, paths.book_dir(self.root, book))
+
+    def _answered(self, book: str, feature: str, sent: Path) -> None:
+        """Count what a batch cost whose answers are stored. One that was
+        cancelled goes to the stored runs, or goes when nothing was answered."""
+        batch: dict = store.read_json(sent)  # type: ignore[assignment]
+        ident, used = str(batch.get("spend_id", "")), batch.get("usage")
+        self.purse.settle(ident, used, again=_turns(sent))
+        if [book, feature] not in self.control.cancelled:
+            return
+        if used:
+            runs.shelve(self.root, book, feature, sent.parent, paths.book_dir(self.root, book))
+        else:
+            if ident:
+                self.purse.release(ident)
+            shutil.rmtree(sent.parent)
+        self.control.change(lambda: self.control.cancelled.remove([book, feature]))
+
+    def _collect_cancelled(self) -> None:
+        for book, feature in list(self.control.cancelled):
+            sent = next((r / "batch.json" for r in self.live(book, feature) if runs.out(r)), None)
+            if sent is None:
+                self.control.change(lambda b=book, f=feature: self.control.cancelled.remove([b, f]))
+            else:
+                self._collect(next((b for b in self.books if b.alias == book), Book(book, Path())), feature, sent)
+
     def _set_aside(self) -> None:
         """Clear what a person asked to have done again. Called between
-        stages only. What a step had made is moved, since an answer may have
-        been paid for; the last one of each step is kept."""
+        stages only. Every answer of a model goes to the stored runs; of the
+        rest of a step the last one is kept. Then the stored runs asked for
+        are put in use."""
         for book, asked in list(self.control.redo.items()):
             home, failed = paths.book_dir(self.root, book), self._failed(book)
             for step in ["all"] if "all" in asked else asked:
                 names, forgotten = REDO[step]
-                for batch in (b for name in names for b in (home / name.format(book=book)).rglob("batch.json") if _turns(b) and not b.with_name("raw.jsonl").exists()):
-                    ident = str(store.read_json(batch).get("spend_id", ""))  # type: ignore[union-attr]
-                    if used := connections.used(batch.parent):
-                        self.purse.settle(ident, used)
-                    elif ident:
-                        self.purse.release(ident)
+                asks = list(FEATURES) if step == "all" else [step] if step in FEATURES else []
+                if any(self._out(book, feature) for feature in asks):
+                    self.say(f"{book}: {step} is left as it is: a batch went out for it in the meantime")
+                    continue
+                for feature in asks:
+                    self._put_away(book, feature)
                 aside = self.root / HOME / "cleared" / book / step
                 shutil.rmtree(aside, ignore_errors=True)
                 for name in names:
@@ -752,6 +938,19 @@ class Service:
             self.before.pop(book, None)
             self.needs.pop(book, None)
             self.control.cleared(book)
+        for book, wanted in list(self.control.use.items()):
+            for feature, ident in wanted.items():
+                try:
+                    self._none_out([book], feature)
+                    runs.stored(self.root, book, feature, ident)
+                except ValueError as error:
+                    self.say(f"{book}: the stored run of {feature} was not put in use: {error}")
+                    continue
+                self._put_away(book, feature)
+                runs.restore(self.root, book, feature, ident, paths.book_dir(self.root, book))
+                self.say(f"{book}: a stored run of {feature} is in use again")
+            self.before.pop(book, None)
+            self.control.change(lambda b=book: self.control.use.pop(b, None))
 
     def build(self, kind: str, books: Sequence[str], name: str = "") -> None:
         """Ask for one version of one or several books. A book whose passages
@@ -963,18 +1162,15 @@ class Service:
         reads, home, out = _mtime(blocks, profile), paths.book_dir(root, alias), []
         for feature, folder in KEPT[1:]:
             deep = "*/" if feature == "tag" else "*/*/"
-            if any((home / folder).glob(f"{deep}raw.jsonl")):
+            if [alias, feature] in self.control.cancelled or any((home / folder).glob(f"{deep}raw.jsonl")):
                 continue
             sent = next(iter(sorted((home / folder).glob(f"{deep}batch.json"))), None)
             if sent is not None:
                 if not self._collect(book, feature, sent):
                     out.append(feature)
                 continue
-            model = self.settings.model(feature)
+            model = self.model(alias, feature)
             if not model or self.halt():
-                continue
-            if not self.settings.limit_usd and not self.settings.free(model):
-                self._note(book, f"no {feature}", "no limit is set, so nothing is sent")
                 continue
             if feature != "tag" and not any((home / "outline").glob("*/*/raw.jsonl")):
                 self._note(book, f"no {feature}", "it goes by the book's outline, and there is none")
@@ -1034,7 +1230,7 @@ class Service:
             if turns:
                 cut, self.now, self.cutting = self.cutting, {}, False
         if code == EXIT_OK:
-            self.purse.settle(str(batch.get("spend_id", "")), store.read_json(sent).get("usage"))  # type: ignore[union-attr]
+            self._answered(book.alias, feature, sent)
             self.say(f"{book.alias}: {feature} answered")
             return True
         why = self._why(book.alias, stage, EXIT_REFUSED)
@@ -1058,6 +1254,8 @@ class Service:
         stage of another book. Models that answer at once get `TURN` seconds
         in all, in the order of the queue, and go on at the next sweep."""
         self.swept, self.turn_until, self.more = time.time(), time.time() + TURN, False
+        self._set_aside()
+        self._collect_cancelled()
         first = self.control.first
         for book in sorted(self.books, key=lambda b: first.index(b.alias) if b.alias in first else len(first)):
             if not book.alias or book.alias in self.control.skip or self.control.paused:
@@ -1086,17 +1284,25 @@ class Service:
         """Ask a model where the book's parts begin, or collect its answer.
         Returns the answers stored, of any run. Sets `waits` while a batch is
         out."""
-        model, spec = self.settings.outline_model, outline.spec()
+        model, spec = self.model(book.alias, "outline"), outline.spec()
         home = paths.book_dir(self.root, book.alias) / "outline" / spec.version
         answers = sorted(home.glob("*/raw.jsonl")) if home.is_dir() else []
-        if answers or not model:
+        if not answers and [book.alias, "outline"] in self.control.cancelled:
+            return []
+        # A batch that is out is waited for, whatever model is picked now.
+        asked = None if answers else next(iter(sorted(home.glob("*/batch.json"))), None)
+        if answers or not model and asked is None:
             if not model and not answers:
                 book.notes.append("no outline: the settings name no model for it")
             return answers
         folder = paths.outline_dir(self.root, book.alias, spec.version, model)  # a reference to a connection names the run, as `_to` does
         batch, ident = folder / "batch.json", f"outline/{book.alias}/{spec.version}/{model}"
         command = ["outline", "--book", book.alias, *self._to(model)]
-        if not batch.exists():
+        if asked is not None:
+            kept: dict = store.read_json(asked)  # type: ignore[assignment]
+            batch, at = asked, str(kept.get("connection") or "")
+            command = ["outline", "--book", book.alias, "--model", str(kept.get("model", model)), "--run", asked.parent.name, *(["--connection", at] if at else [])]
+        else:
             if self.halt():  # asked before any money is put aside
                 return []
             if self.stopped(book, "outline", reads):  # asked before any money is put aside
@@ -1121,9 +1327,8 @@ class Service:
                 book.waits, book.state = True, "a batch is out: outline"
                 return []
         code = self.run(book.alias, "outline-collect", [*command, "--collect"])
-        sent: dict = store.read_json(batch)  # type: ignore[assignment]
         if code == EXIT_OK:
-            self.purse.settle(str(sent.get("spend_id", "")), sent.get("usage"))
+            self._answered(book.alias, "outline", batch)
             return sorted(home.glob("*/raw.jsonl"))
         why = self._why(book.alias, "outline-collect", code)
         if _turns(batch):  # its server is away or gives nothing of use: the source document does not wait for it
@@ -1240,8 +1445,8 @@ class Service:
             "body{font:15px/1.5 system-ui,sans-serif;margin:24px}table{border-collapse:collapse}"
             "td,th{border:1px solid #ccc;padding:4px 10px;text-align:left;vertical-align:top}.look{background:#fff1e6}"
             f"</style></head><body><h1>Books</h1><p>{len(books)} in the inbox, {sum(self.shown(b) == 'done' for b in books)} done, "
-            f"{sum(bool(b.needs_you) for b in books)} waiting for you. Spent or out: ${spent:.2f} of "
-            f"{f'${limit:.2f}' if limit else 'no limit set, so nothing that costs money is sent'}. "
+            f"{sum(bool(b.needs_you) for b in books)} waiting for you. Spent or out: ${spent:.2f}"
+            f"{f' of ${limit:.2f}' if limit else ', no limit set'}. "
             f"Written {time.strftime('%Y-%m-%d %H:%M')}.</p>"
             + "".join(f'<p class="look">{html.escape(why)}</p>' for why in self.away.values() if why)
             + "".join(f'<p class="look">Refused: {html.escape(name)} is the same file as {html.escape(first)} ({html.escape(alias)}).</p>' for name, alias, first in self.twins)

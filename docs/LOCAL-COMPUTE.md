@@ -225,12 +225,24 @@ The service copies between those folders and its own disk, so it goes on when th
 
 ### Let it spend
 
-Nothing is sent to a model that has a price until both are done, and the limit is the go-ahead on spend. (A model on a machine of your own or on a plan needs neither: see [Connections](#connections-other-accounts-apis-and-servers-of-your-own).)
+Nothing is sent until a model is named, and naming it is the go-ahead on spend, up to the limit. **A limit of 0 turns the check off**: every book in the queue is then sent, whatever it costs. (A model on a machine of your own or on a plan needs neither: see [Connections](#connections-other-accounts-apis-and-servers-of-your-own).)
 
 1. Put the API key in `/etc/ttrpg-extract/settings.toml`, as `key` under `[api]`. Only root and the service can read that file. A key in `/etc/ttrpg-extract/anthropic-api-key.txt` is used when the settings hold none.
 2. On the web page, under "Models and spending", choose a model for each thing to be asked and set the limit. Or name them in the settings file under `[models]` and `[budget]`, then `systemctl restart ttrpg-extract`.
 
 A batch goes out only if the most it could cost fits under what is left of the limit, counting every batch still out at its most. What was spent is in `/srv/ttrpg/data/_service/spend.jsonl`. Books done without the model get their outline, and their document again, once there is room.
+
+### API tasks of one book, stored runs, and cancelling
+
+"API tasks" in a book's row, or over several picked books, opens the controls of what is asked of models.
+
+- **Ask.** For each task pick a model and press "Add to queue". It goes for those books only, whatever is picked for all. "Do not ask" leaves the task out for them.
+- **Stored runs.** Every answer paid for is kept, with its model, its cost, and when it came. The one in use is what the document is made from. "Use" puts a stored one in its place, asks nothing, and stores the other. Only "Delete" removes a run. They lie in `_service/runs` of the data folder.
+- **Cancel.** In the same place, or beside a batch under "Asked of models". What the API answered before it stopped is billed, collected, and stored; the task is not asked again for that book until you pick a model for it. The money counted for it is corrected when the batch has ended, usually after some minutes.
+
+What you ask for here is done between two steps; a step that runs, such as OCR, is let finish first.
+
+A book is called by the title its PDF gives, or else by its file's name. The pencil beside it changes that. Its short name, its folder and its files stay as they are.
 
 ### Connections: other accounts, APIs, and servers of your own
 
@@ -242,7 +254,7 @@ Under "Models and spending" on the web page, "Connections" lists the places wher
 | OpenAI-compatible | Any server with `/v1/models` and `/v1/chat/completions`: OpenAI, OpenRouter, Gemini, or Ollama, llama.cpp, LM Studio and vLLM on a machine of your own | The prices you enter for each model |
 | Claude Code | The `claude` program on the service's machine, on the Claude plan you signed it in to | Uses up the plan's limits |
 
-- The limit in dollars is held to the prices you enter. A model with 0 and 0 is taken to cost nothing and needs no limit: picking it is the go-ahead. A model of a hosted API without a price cannot be picked.
+- The limit in dollars is held to the prices you enter. A model with 0 and 0 is taken to cost nothing. A limit of 0 is no limit. A model of a hosted API without a price cannot be picked.
 - Only Anthropic's API takes batches here. The others answer one request at a time, so their work is done in turns of up to ten minutes between the other books' steps. Every answer is stored as it comes, and the next turn goes on from there.
 - A server of your own must take a prompt of about 16,000 tokens. Ollama's default context is less: set `OLLAMA_CONTEXT_LENGTH`. A prompt that was cut short is found by its token count and not used, unless the cut is small.
 - Keys stand in `/var/lib/ttrpg-extract/connections.json`, which only the service can read, and not in the data folder, which is shared. A key is never shown again. It goes only to the address it was entered for: with another address it has to be entered again. It is not sent over plain `http` outside the home network. The page itself is plain HTTP, so a key typed into it crosses your own network unencrypted.

@@ -40,7 +40,7 @@ ttrpg-extract --data-dir /srv/ttrpg/data serve --inbox /srv/ttrpg/inbox --settin
 
 `serve` watches the folder and moves every PDF in it through the pipeline by itself: extraction, calibration, the PDF's own stream, OCR, the outline, the source document with its tables, pictures, tags and highlighted pages, and the OCR comparison. `<data>/index.html` lists every book, where it stands, what it waits for, and links to its output. It can be stopped and started anywhere, and goes on from what is on disk; `--once` makes one pass and stops.
 
-- It sends nothing to a model unless the settings or the web page name one, give its price, and set a limit in dollars. The limit is the go-ahead on spend. A model you price at nothing, on a machine of your own or a Claude plan, needs no limit: picking it is the go-ahead. [settings.example.toml](deploy/settings.example.toml) explains each setting and spends nothing as it stands.
+- It sends nothing to a model unless the settings or the web page name one for the task. Naming it is the go-ahead on spend, held to the limit in dollars you set; **a limit of 0 is no limit**. Every answer paid for is kept until you delete it. [settings.example.toml](deploy/settings.example.toml) explains each setting and spends nothing as it stands.
 - A book a stage refuses waits for you, with the reason on the status page, and the other books go on.
 - To keep it running in a container of its own: [Local compute](docs/LOCAL-COMPUTE.md#the-service-a-folder-in-finished-books-out).
 - The entry tagger, the audience and rule-part runs, and the repair steps are not in it yet; `source` picks up any that were run by hand.

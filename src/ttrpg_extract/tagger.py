@@ -362,6 +362,10 @@ class AnthropicBatchTagger:
             **{name: int(_get(counts, name, 0) or 0) for name in ("processing", "succeeded", "errored", "canceled", "expired")},
         )
 
+    def cancel(self, batch_id: str) -> None:
+        """Ask the API to stop a batch. What it answered before that is billed and can still be collected."""
+        _call("the batch was not cancelled", lambda: self._batches().cancel(batch_id))
+
     def collect(self, batch_id: str, requests: Iterable[PageRequest] | None = None) -> tuple[RawTagResult, ...]:
         """The ended batch's results as `RawTagResult`s. Repeatable.
 

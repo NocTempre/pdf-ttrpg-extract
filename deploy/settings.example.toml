@@ -40,9 +40,8 @@ port = 8080
 # sort = "claude-sonnet-5-5"
 
 [budget]
-# Dollars this service may spend in all, over every book, ever. THIS NUMBER IS THE GO-AHEAD ON SPEND:
-# with 0 nothing that has a price is sent. A batch goes out only if the most it could cost still fits under it.
-# A model you priced at 0 on the web page, on a machine of your own or a plan, needs no limit.
+# Dollars this service may spend in all, over every book, ever. A batch goes out only if the most it could cost
+# still fits under it. 0 IS NO LIMIT: naming a model, above or on the web page, is then the whole go-ahead.
 limit_usd = 0
 # The same for any one book; 0 means only the limit above.
 book_limit_usd = 0

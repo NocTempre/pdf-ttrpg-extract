@@ -2088,3 +2088,12 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - Rejected: PyMuPDF, which reads the same, because of its licence (D127); storing the raw content operators, which say nothing a person or a model can use without the fonts' own tables; a copy of the PDF, which stands in the inbox and is named by its digest.
 - Measured on two rulebooks: 553 pages in 18 seconds, 1,998,464 letters in 72 text styles of 25 fonts, 310 pictures, 2,228 bookmarks, 1,996 links, and all but 0.6% of the letters inside a block of the extraction; 273 pages in 10 seconds, 824,777 letters, every one inside a block. That also checks the positions, since nearly all of the first book's text stands inside nested forms. The store takes about the room of the PDF.
 - Not done: a mask that cuts a picture's outline is not applied; the letters that stand in no block have not been looked at; nothing compares the bookmarks with the headings yet.
+
+## 2026-12-12 — D129: The owner controls each task asked of a model, and every paid run is kept
+
+- The owner asked for five things: cancel requests that are out; keep every paid run unless it is deleted one by one, and show which model made it; pick the model for one book and task; a limit of 0 turns the check off, because the check is not accurate; a book's name that can be changed and is its title by default.
+- Ruling: a run in use lies in the book's folder as before, and any other lies in `_service/runs`. Asking again, starting a book over, and putting another run in use all store the run that gives way.
+- A limit of 0 is no limit. This changes what D112 and D127 held, where 0 sent nothing that has a price. The go-ahead on spend is now the naming of a model, and the page says before saving that there is no limit. The check counts a batch at the most it could cost, which is far over what it does cost; that estimate is not changed here.
+- A cancelled batch is still collected when the API has ended it, since what was answered by then is billed. Its task is then off for that book, so that it is not asked again by itself.
+- Orders are carried out between two stages, never while one runs, since a stage may be reading the files. A batch that went out in the meantime is never set aside.
+- Not done: a stored run is not checked against the book's present extraction before it is put in use; the tag store refuses and counts one that does not fit, as it did.
