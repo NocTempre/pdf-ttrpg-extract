@@ -298,6 +298,12 @@ class Purse:
         known = self.settings.price(str(row["model"])) is not None
         self._add({"id": ident, "usd": self.cost(str(row["model"]), usage) if known else row["at_most_usd"]})
 
+    def close(self, ident: str) -> None:
+        """Count a batch at the most it could cost: it may have been billed, and its answers cannot be had."""
+        row = self.rows().get(ident)
+        if row is not None and "usd" not in row:
+            self._add({"id": ident, "usd": row["at_most_usd"]})
+
     def release(self, ident: str) -> None:
         """The batch was not sent."""
         self._add({"id": ident, "usd": 0.0})
@@ -833,8 +839,24 @@ class Service:
                         self.control.change(lambda b=book, t=task, n=no_more: (self.control.cancelled.append([b, t]), n()))
                         self.swept = 0.0
                     self.say(f"{book}: {task} cancelled by you")
+            found += self._close_lost(book, feature)
         if wrong or not found:
             raise ValueError("; ".join(wrong)[:190] or "nothing is out for it")
+
+    def _close_lost(self, book: str, feature: str) -> int:
+        """Money held for a batch of a book whose record is gone: counted at its most, and no longer shown as out."""
+        tasks = [feature] if feature else list(FEATURES)
+        held = {str(store.read_json(r / "batch.json").get("spend_id", "")) for t in tasks for r in self.live(book, t) if (r / "batch.json").exists()}  # type: ignore[union-attr]
+        now, count = self.now, 0
+        for ident, row in self.purse.rows().items():
+            if "usd" in row or row.get("book") != book or row.get("stage") not in tasks or ident in held:
+                continue
+            if now and now.get("book") == book and now.get("stage") == row.get("stage"):
+                continue  # being sent now: its record is written when it has gone
+            self.purse.close(ident)
+            self.say(f"{book}: {row.get('stage')} held ${row['at_most_usd']:.2f} for a batch whose record is gone; counted at that and closed")
+            count += 1
+        return count
 
     @staticmethod
     def stop_batch(ident: str, model: str, key: str) -> None:
@@ -843,7 +865,9 @@ class Service:
             import anthropic
 
             client = anthropic.Anthropic(api_key=key)
-        tagger.AnthropicBatchTagger(model or "any", client=client).cancel(ident)
+        worker = tagger.AnthropicBatchTagger(model or "any", client=client)
+        if not worker.status(ident).ended:  # one that has ended cannot be cancelled; it is collected all the same
+            worker.cancel(ident)
 
     def use_run(self, book: str, feature: str, ident: str) -> None:
         """Put a stored run in use; the one in use is stored in its place. Done between two stages."""
@@ -900,6 +924,25 @@ class Service:
                 self.purse.release(ident)
             shutil.rmtree(sent.parent)
         self.control.change(lambda: self.control.cancelled.remove([book, feature]))
+
+    def _strays(self) -> None:
+        """A batch still out for a task beside an answer already in use, sent
+        before its model was changed, was never collected (D130). It is
+        collected as a cancelled one is: counted, and stored without taking
+        the place of the answer in use."""
+        for book in [b.alias for b in self.books if b.alias]:
+            for feature in FEATURES:
+                found = self.live(book, feature)
+                if [book, feature] not in self.control.cancelled and any(runs.out(r) for r in found) and any((r / "raw.jsonl").exists() for r in found):
+                    self.control.change(lambda b=book, f=feature: self.control.cancelled.append([b, f]))
+                    self.say(f"{book}: a {feature} batch left out beside the answer in use is collected and stored")
+
+    def _give_up(self, book: str, feature: str, sent: Path, why: str) -> None:
+        """A cancelled batch whose answers cannot be collected: counted at its most, and stored as it is."""
+        self.purse.close(str(store.read_json(sent).get("spend_id", "")))  # type: ignore[union-attr]
+        runs.shelve(self.root, book, feature, sent.parent, paths.book_dir(self.root, book), empty=True)
+        self.control.change(lambda: self.control.cancelled.remove([book, feature]))
+        self.say(f"{book}: the cancelled {feature} batch could not be collected ({why[:120]}); it is counted at its most and stored")
 
     def _collect_cancelled(self) -> None:
         for book, feature in list(self.control.cancelled):
@@ -1234,7 +1277,9 @@ class Service:
             self.say(f"{book.alias}: {feature} answered")
             return True
         why = self._why(book.alias, stage, EXIT_REFUSED)
-        if why.startswith("REFUSED"):
+        if why.startswith("REFUSED") and [book.alias, feature] in self.control.cancelled:
+            self._give_up(book.alias, feature, sent, why)
+        elif why.startswith("REFUSED"):
             book.needs_you = why
         elif turns and "; it waits: " in why:
             self._note(book, "waiting for the model", why.split("; it waits: ", 1)[1])
@@ -1255,6 +1300,7 @@ class Service:
         in all, in the order of the queue, and go on at the next sweep."""
         self.swept, self.turn_until, self.more = time.time(), time.time() + TURN, False
         self._set_aside()
+        self._strays()
         self._collect_cancelled()
         first = self.control.first
         for book in sorted(self.books, key=lambda b: first.index(b.alias) if b.alias in first else len(first)):
@@ -1356,7 +1402,7 @@ class Service:
             if alias not in books:
                 books[alias] = Book(alias, pdf)
             else:
-                twins.append((pdf.name, alias, books[alias].pdf.name))
+                twins.append((pdf.relative_to(self.inbox).as_posix(), alias, books[alias].pdf.relative_to(self.inbox).as_posix()))
         for name, alias, first in twins:
             if (name, alias, first) not in self.twins:
                 self.say(f"refused {name}: the same file as {first} ({alias})")

@@ -238,7 +238,7 @@ A batch goes out only if the most it could cost fits under what is left of the l
 
 - **Ask.** For each task pick a model and press "Add to queue". It goes for those books only, whatever is picked for all. "Do not ask" leaves the task out for them.
 - **Stored runs.** Every answer paid for is kept, with its model, its cost, and when it came. The one in use is what the document is made from. "Use" puts a stored one in its place, asks nothing, and stores the other. Only "Delete" removes a run. They lie in `_service/runs` of the data folder.
-- **Cancel.** In the same place, or beside a batch under "Asked of models". What the API answered before it stopped is billed, collected, and stored; the task is not asked again for that book until you pick a model for it. The money counted for it is corrected when the batch has ended, usually after some minutes.
+- **Cancel.** In the same place, or beside a batch under "Asked of models". What the API answered before it stopped is billed, collected, and stored; the task is not asked again for that book until you pick a model for it. The money counted for it is corrected when the batch has ended, usually after some minutes. A batch that has ended already is not cancelled but collected and stored. One whose answers cannot be collected is counted at the most it could cost and stored as it is; money held for a batch whose record is gone is counted the same way and closed. A batch sent before its task's model was changed, and left out beside the answer now in use, is collected and stored by itself.
 
 What you ask for here is done between two steps; a step that runs, such as OCR, is let finish first.
 

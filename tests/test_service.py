@@ -503,7 +503,7 @@ def test_a_second_copy_is_refused_and_said_and_hashed_once(place, monkeypatch):
     put(place, "sub/B.pdf", b"%PDF one")
     s, c = make(place)
     s.once()
-    assert [b.alias for b in s.books] == ["a"] and s.twins == [("B.pdf", "a", "A.pdf")] and "B.pdf is the same file as A.pdf" in (s.root / "index.html").read_text(encoding="utf-8")
+    assert [b.alias for b in s.books] == ["a"] and s.twins == [("sub/B.pdf", "a", "A.pdf")] and "sub/B.pdf is the same file as A.pdf" in (s.root / "index.html").read_text(encoding="utf-8")
     monkeypatch.setattr(service, "_sha", lambda path: 1 / 0)
     s.once()
     assert len(s.twins) == 1 and len(s.books) == 1

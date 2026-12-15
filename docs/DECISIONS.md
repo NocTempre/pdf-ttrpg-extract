@@ -2097,3 +2097,9 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - A cancelled batch is still collected when the API has ended it, since what was answered by then is billed. Its task is then off for that book, so that it is not asked again by itself.
 - Orders are carried out between two stages, never while one runs, since a stage may be reading the files. A batch that went out in the meantime is never set aside.
 - Not done: a stored run is not checked against the book's present extraction before it is put in use; the tag store refuses and counts one that does not fit, as it did.
+
+## 2026-12-15 — D130: No batch is left out for good
+
+- Seen on the node: four outline batches out for 36 hours, each beside an answer of another model that was in use, and Cancel failing on each. They were sent before the outline model was changed; the service collected only the batch of the model picked now, and once a book had any answer it looked for none other. The API refuses to cancel a batch that has ended.
+- Ruling: on every sweep, a batch out beside an answer in use is collected as a cancelled one is: its cost is counted and it is stored, without taking the answer's place. Cancel first asks whether the batch has ended and, if so, only collects it. A cancelled batch that cannot be collected is counted at the most it could cost and stored as it is, since it may have been billed. Money held for a batch whose record is gone is closed the same way when that book's task is cancelled.
+- Rejected: forgetting such a batch's money, which would count less than may have been spent.

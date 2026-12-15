@@ -53,9 +53,11 @@ def _when(run: Path) -> float:
     return float(noted) if noted else next((p.stat().st_mtime for p in (run / "raw.jsonl", run / "answers.jsonl", held) if p.exists()), time.time())
 
 
-def shelve(root: Path, book: str, feature: str, run: Path, home: Path) -> str:
-    """Move a run out of `home`, the book's folder it lies in. Its name on the shelf, or '' for one with no answer in it."""
-    if not any((run / name).exists() for name in ("raw.jsonl", "answers.jsonl")):
+def shelve(root: Path, book: str, feature: str, run: Path, home: Path, empty: bool = False) -> str:
+    """Move a run out of `home`, the book's folder it lies in. Its name on
+    the shelf, or '' for one with no answer in it, unless `empty`: a batch
+    that may have been billed though its answers cannot be had."""
+    if not empty and not any((run / name).exists() for name in ("raw.jsonl", "answers.jsonl")):
         return ""
     when, to = _when(run), shelf(root, book, feature)
     to.mkdir(parents=True, exist_ok=True)

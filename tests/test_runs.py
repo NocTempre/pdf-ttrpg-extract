@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from ttrpg_extract import panel, paths, runs, service, store
+from ttrpg_extract import outline, panel, paths, runs, service, store
 
 from test_service import MODEL, asking, place, put, stages  # noqa: F401
 
@@ -143,3 +143,68 @@ def test_a_book_is_called_by_its_title_until_it_is_renamed(tagged):
     assert s.title(book) == "My book" and panel.state(s)["books"][0]["title"] == "My book" and s.books[0].alias == alias
     s.rename(alias, "")
     assert s.title(book) == "The Tarrow"
+
+
+def test_a_batch_left_out_beside_an_answer_in_use_is_collected_and_stored(place):  # noqa: F811
+    from test_service import PRICED, Commands, make
+
+    put(place)
+    s, c = make(place, **PRICED, panel_password="a word")
+    s.once()
+    alias = s.books[0].alias
+    used = paths.outline_dir(s.root, alias, outline.spec().version, "other-model")
+    used.mkdir(parents=True)
+    (used / "raw.jsonl").write_text("{}")
+    store.write_json(used / "batch.json", {"batch_id": "b0", "model": "other-model"})
+    assert len(panel.batches(s)["out"]) == 1
+    c.ended = True
+    s.once()
+    assert sorted(states(s, alias)) == [("outline", "in use"), ("outline", "stored")] and s.live(alias, "outline") == [used.parent / "other-model"]
+    assert not panel.batches(s)["out"] and not s.control.cancelled and s.purse.held() == pytest.approx((1000 * 1.0 + 200 * 5.0) / 1e6)
+    assert isinstance(c, Commands)
+
+
+def test_a_cancelled_batch_that_cannot_be_collected_is_counted_at_its_most_and_stored(place, monkeypatch):  # noqa: F811
+    from test_service import PRICED, make
+
+    put(place)
+    s, c = make(place, **PRICED, panel_password="a word")
+    monkeypatch.setattr(s, "stop_batch", lambda *a: None)
+    s.once()
+    alias, most = s.books[0].alias, s.purse.held()
+    c.fail["outline-collect"] = (2, "REFUSED: the outline batch was made from another extraction of this book")
+    s.cancel([alias], "outline")
+    s.once()
+    assert states(s, alias) == [("outline", "stored, not complete")] and s.purse.held() == most > 0
+    assert not panel.batches(s)["out"] and not s.control.cancelled and not s.books[0].needs_you
+
+
+def test_money_held_for_a_batch_whose_record_is_gone_is_closed_at_its_most(tagged):
+    s, _, alias = tagged
+    before = s.purse.held()
+    s.purse.reserve("parts/x/1", alias, "parts", MODEL, 0.5)
+    s.cancel([alias], "parts")
+    assert s.purse.held() == pytest.approx(before + 0.5) and not panel.batches(s)["out"]
+    with pytest.raises(ValueError, match="nothing is out"):
+        s.cancel([alias], "parts")
+
+
+def test_a_batch_that_has_ended_is_collected_and_not_cancelled(monkeypatch):
+    from types import SimpleNamespace
+
+    stopped = []
+
+    class Batches:
+        def __init__(self, model, client=None):
+            pass
+
+        def status(self, ident):
+            return SimpleNamespace(ended=ident == "over")
+
+        def cancel(self, ident):
+            stopped.append(ident)
+
+    monkeypatch.setattr(service.tagger, "AnthropicBatchTagger", Batches)
+    service.Service.stop_batch("over", MODEL, "")
+    service.Service.stop_batch("going", MODEL, "")
+    assert stopped == ["going"]
