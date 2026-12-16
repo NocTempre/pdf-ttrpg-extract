@@ -371,15 +371,23 @@ def test_settings_are_saved_under_a_name_picked_again_and_forgotten(opened):
     page.locator('#kinds input[value="srd"]').check()
     page.fill("#bsubj", "fighter")
     page.locator("#bsubj").dispatch_event("change")
+    page.locator('#bdesigns input[value="book"]').check()  # a name holds how it is laid out too (D147)
+    page.locator("#bl-art").check()
     page.fill("#bsavename", "  Fighter   SRD ")
     page.click("#bsave")
     sync_api.expect(page.locator('#bsaved option[value="Fighter SRD"]')).to_have_count(1)
-    assert s.saved["Fighter SRD"]["subjects"] == ["fighter"] and s.saved["Fighter SRD"]["kinds"] == ["rule"]
+    held = s.saved["Fighter SRD"]
+    assert held["settings"]["subjects"] == ["fighter"] and held["settings"]["kinds"] == ["rule"]
+    assert held["layout"] == {"design": "book", "art": "kept", "furniture": True, "columns": None}
     page.locator('#kinds input[value="player"]').check()
+    page.locator('#bdesigns input[value="plain"]').check()
+    page.locator("#bl-art").uncheck()
     sync_api.expect(page.locator("#bsubj")).to_have_value("")
     page.select_option("#bsaved", "Fighter SRD")
     sync_api.expect(page.locator('#kinds input[value="custom"]')).to_be_checked()
     sync_api.expect(page.locator("#bsubj")).to_have_value("fighter")
+    sync_api.expect(page.locator('#bdesigns input[value="book"]')).to_be_checked()
+    sync_api.expect(page.locator("#bl-art")).to_be_checked()
     page.fill("#bsavename", "")
     page.click("#bsave")
     sync_api.expect(page.locator("#bsaid")).to_contain_text("1 to 60 characters")
@@ -401,3 +409,74 @@ def test_a_built_wiki_in_its_sandbox_shows_a_picture_that_stands_beside_the_book
     page.goto(page.url.split("#")[0].rstrip("/") + "/files/_exports/pic-wiki.html")
     page.wait_for_function("document.getElementById('pic').complete")
     assert page.evaluate("document.getElementById('pic').naturalWidth") > 0, "a sandbox has no origin of its own: its pictures are named by the page's address (D138)"
+
+
+def test_a_build_is_laid_out_by_settings_of_its_own_and_a_preview_shows_its_first_pages_beside_the_books(opened):
+    from ttrpg_extract import store
+
+    s, _, page = opened
+    page.get_by_role("tab", name="Build").click()
+    sync_api.expect(page.locator('#bdesigns input[value="plain"]')).to_be_checked()
+    sync_api.expect(page.locator("#bl-furniture")).to_be_disabled()
+    sync_api.expect(page.locator("#bpre")).to_be_disabled()
+    page.locator('#bdesigns input[value="book"]').check()
+    sync_api.expect(page.locator("#bl-furniture")).to_be_enabled()
+    page.locator("#bl-art").check()
+    page.locator("#bl-furniture").uncheck()
+    page.select_option("#bl-columns", "2")
+    page.get_by_role("checkbox", name="Aaa").check()
+    run = paths.book_dir(s.root, "aaa") / "sort" / "v" / "r"
+    run.mkdir(parents=True)
+    (run / "raw.jsonl").write_text("", encoding="utf-8")
+    (paths.source_dir(s.root, "aaa") / "assets").mkdir(parents=True, exist_ok=True)
+    (paths.source_dir(s.root, "aaa") / "assets" / "pictures.json").write_text("{}", encoding="utf-8")
+    shown = []
+
+    def show(book, arguments):
+        shown.append(arguments)
+        home = paths.srd_dir(s.root, book) / "preview" / service.PREVIEW_NAME
+        home.mkdir(parents=True, exist_ok=True)
+        for name in ("page-1.png", "page-1-book-p1.png"):
+            (home / name).write_bytes(picture())
+        store.write_json(home / "preview.json", {"pages": ["page-1.png"], "sources": ["page-1-book-p1.png"], "why_no_source": "", "nodes": 3, "of": 5, "clean": True, "seconds": 0.4})
+        return service.EXIT_OK
+
+    s.show = show
+    page.click("#bpre")
+    sync_api.expect(page.locator("#bpsaid")).to_contain_text("1 page(s) of 3 of its 5 passages")
+    sync_api.expect(page.locator("#bpages img")).to_have_count(2)
+    page.wait_for_function("[...document.querySelectorAll('#bpages img')].every(i => i.complete)")  # a picture shown is not yet loaded
+    assert page.locator("#bpages img").evaluate_all("all => all.map(i => i.complete && i.naturalWidth)") == [4, 4], "both pictures are served and drawn"
+    asked = json.loads(shown[-1][shown[-1].index("--layout") + 1])
+    assert asked == {"design": "book", "art": "kept", "furniture": False, "columns": 2}
+    page.fill("#bname", "Laid")
+    page.click("#bgo")
+    sync_api.expect(page.locator("#bsaid")).to_contain_text("Asked for")
+    made = s.builds[-1]
+    assert made["id"] == "laid-player" and made["layout"] == asked
+    sync_api.expect(page.locator("#builds")).to_contain_text("in the book's design, with its pictures, without its page furniture, in 2 columns")
+    s.builds = [dict(made)]
+    page.reload()  # the form is plain again: Build again sends the row's layout, not the form's
+    page.get_by_role("tab", name="Build").click()
+    sync_api.expect(page.locator('#bdesigns input[value="plain"]')).to_be_checked()
+    page.get_by_role("button", name="Build again").click()
+    sync_api.expect(page.locator("#bsaid")).to_contain_text("Asked for")
+    assert [b["id"] for b in s.builds] == ["laid-player"] and s.builds[0]["layout"] == asked
+
+
+def test_the_layout_is_offered_only_for_a_version_drawn_as_pages(opened):
+    s, _, page = opened
+    page.get_by_role("tab", name="Build").click()
+    page.get_by_role("checkbox", name="Aaa").check()
+    sync_api.expect(page.locator("#blay")).to_be_visible()
+    sync_api.expect(page.locator("#bpre")).to_be_enabled()
+    page.locator("#bf-redact").check()  # the stored redactions are applied to Markdown only, which has no pages
+    sync_api.expect(page.locator("#blay")).to_be_hidden()
+    sync_api.expect(page.locator("#bpre")).to_be_disabled()
+    page.locator("#bf-redact").uncheck()
+    sync_api.expect(page.locator("#blay")).to_be_visible()
+    sync_api.expect(page.locator("#bpre")).to_be_enabled()
+    for apart in ("snips", "wiki"):
+        page.locator(f'#kinds input[value="{apart}"]').check()
+        sync_api.expect(page.locator("#blay")).to_be_hidden()
+        sync_api.expect(page.locator("#bpre")).to_be_disabled()

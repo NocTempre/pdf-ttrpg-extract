@@ -376,3 +376,28 @@ def test_a_built_wiki_runs_its_scripts_in_a_sandbox_of_its_own_and_other_files_r
         assert "allow-scripts" not in plain and "script-src" not in plain
     finally:
         server.shutdown()
+
+
+def test_a_preview_shows_the_books_pages_so_it_is_drawn_only_with_the_password(place):  # noqa: F811
+    import base64
+
+    for password in ("", "a word"):
+        s, _ = two(place, panel_password=password)
+        s.control.ask("pause", "", set())
+        s.once()
+        shown = []
+        s.show = lambda book, arguments: shown.append(arguments)
+        server = panel.start(s, 0, "127.0.0.1")
+        headers = {"X-Panel": "1", **({"Authorization": "Basic " + base64.b64encode(f"me:{password}".encode()).decode()} if password else {})}
+        body = json.dumps({"action": "preview", "kind": "player", "books": ["aaa"], "layout": {"design": "book"}}).encode()
+        try:
+            try:
+                with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}/ask", body, headers), timeout=10) as r:
+                    code, text = r.status, r.read().decode()
+            except urllib.error.HTTPError as error:
+                code, text = error.code, error.read().decode()
+            assert code == 400 and not shown
+            assert ("password" in json.loads(text)["error"]) is (not password), "without one it is refused for that; with one, for the book not being sorted"
+        finally:
+            server.shutdown()
+            server.server_close()

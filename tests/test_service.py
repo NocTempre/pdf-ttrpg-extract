@@ -782,3 +782,123 @@ def test_a_build_whose_checks_find_something_is_done_with_its_files_and_says_so(
     one = s.builds[-1]
     assert asked and "--settings" in asked[0] and '"redact": true' in asked[0][asked[0].index("--settings") + 1]
     assert one["state"] == "done" and one["files"] == ["named-out-custom.md"] and one["why"].startswith("a check found something")
+
+
+
+def test_a_build_holds_its_layout_and_two_layouts_of_one_name_are_two_builds_with_files_of_their_own(place):
+    import re
+
+    from ttrpg_extract import booklayout
+
+    put(place, "Aaa.pdf", b"%PDF a")
+    s, c = make(place)
+    s.once()
+    s.build("player", ["aaa"], "Lay")
+    plain = s.builds[-1]
+    assert plain["id"] == "lay-player" and plain["layout"] == booklayout.PLAIN.settings(), "a preset build laid out plain keeps the id it always had"
+    s.build("player", ["aaa"], "Lay", None, {"design": "book", "art": "kept"})
+    styled = s.builds[-1]
+    assert re.fullmatch(r"lay-[0-9a-f]{6}-player", styled["id"]) and styled["layout"]["design"] == "book" and len(s.builds) == 2
+    assert s.unlaid("aaa", styled["layout"]) == "its pictures are not cropped yet: the source step crops them"
+    old = {"id": "old-player", "kind": "player", "books": ["aaa"], "state": "done", "why": "", "files": []}
+    assert s.layout_of(old) == booklayout.PLAIN.settings() and s.layout_of({**old, "kind": "wiki"}) is None
+    for bad in ({"design": "grand"}, {"columns": 9}, "sideways"):
+        with pytest.raises(ValueError):
+            s.build("player", ["aaa"], "X", None, bad)
+    (paths.source_dir(s.root, "aaa") / "assets").mkdir(parents=True, exist_ok=True)
+    (paths.source_dir(s.root, "aaa") / "assets" / "pictures.json").write_text("{}", encoding="utf-8")
+    assert s.unlaid("aaa", styled["layout"]) == ""
+    style = paths.stream_dir(s.root, "aaa") / "style.json"
+    held = style.read_bytes()
+    style.unlink()
+    assert s.unlaid("aaa", styled["layout"]) == "its design is not read yet: the stream step reads it"
+    style.write_bytes(held)
+    assert s.unlaid("aaa", styled["layout"]) == ""
+    run = paths.book_dir(s.root, "aaa") / "sort" / "v" / "r"
+    run.mkdir(parents=True)
+    (run / "raw.jsonl").write_text("", encoding="utf-8")
+    sent = {}
+
+    def export(book):
+        name = c.given[c.given.index("--name") + 1]
+        sent[name] = c.given
+        store.write_json(paths.exports_dir(s.root) / f"{name}.json", {"files": [], "books": {}, "checks_clean": True})
+
+    c._export = export
+    s.builds.append({**old, "state": "waiting"})  # asked for before a build held its layout: built plain
+    s.once()
+    assert all(b["state"] == "done" for b in s.builds) and len(sent) == 3
+    assert "--layout" not in sent["lay-player"] and "--layout" not in sent["old-player"] and "--pdfs" not in sent["lay-player"]
+    given = sent[styled["id"]]
+    assert json.loads(given[given.index("--layout") + 1]) == styled["layout"]
+    assert json.loads(given[given.index("--pdfs") + 1]) == {"aaa": str(place / "in" / "Aaa.pdf")}, "the book's own file, the one stream and source ran on"
+    s.builds.append({**old, "id": "bad-player", "state": "waiting", "layout": {"design": "grand"}})
+    s.once()
+    assert s.builds[-1]["state"] == "stopped" and "its settings" in s.builds[-1]["why"]
+
+
+def test_a_preview_runs_a_command_of_its_own_and_queues_nothing_for_a_book_not_ready(place):
+    put(place, "Aaa.pdf", b"%PDF a")
+    s, c = make(place)
+    s.once()
+    asked_before = (list(s.control.first), set(s.control.include) if hasattr(s.control, "include") else None)
+    with pytest.raises(ValueError, match="aaa|Aaa"):
+        s.preview("aaa", "player", None, {"design": "book"})
+    assert (list(s.control.first), set(s.control.include) if hasattr(s.control, "include") else None) == asked_before, "a preview asks the queue for nothing"
+    with pytest.raises(ValueError, match="TiddlyWiki"):
+        s.preview("aaa", "wiki")
+    run = paths.book_dir(s.root, "aaa") / "sort" / "v" / "r"
+    run.mkdir(parents=True)
+    (run / "raw.jsonl").write_text("", encoding="utf-8")
+    shown = []
+
+    def show(book, arguments):
+        shown.append(arguments)
+        home = paths.srd_dir(s.root, book) / "preview" / service.PREVIEW_NAME
+        home.mkdir(parents=True, exist_ok=True)
+        store.write_json(home / "preview.json", {"pages": ["page-1.png"], "sources": [None], "why_no_source": "no PDF was given", "nodes": 4, "of": 9, "clean": True, "seconds": 0.5})
+        return service.EXIT_OK
+
+    s.show = show
+    seen = s.preview("aaa", "srd")
+    assert seen["pages"][0].startswith("/files/aaa/srd/preview/build-tab/page-1.png?v=") and seen["sources"] == [None] and seen["nodes"] == 4
+    given = shown[-1]
+    assert given[:2] == ["preview", "--book"] and json.loads(given[given.index("--layout") + 1])["design"] == "plain" and json.loads(given[given.index("--pdfs") + 1]) == {"aaa": str(place / "in" / "Aaa.pdf")}
+    assert s.process is None, "the step's own slot, which Stop ends, is not the preview's"
+    s.show = lambda book, arguments: None
+    with pytest.raises(ValueError):
+        s.preview("aaa", "srd")
+
+
+def test_a_redacted_build_is_markdown_only_so_it_is_held_plain_and_has_no_preview(place):
+    from ttrpg_extract import booklayout, sorting
+
+    put(place, "Aaa.pdf", b"%PDF a")
+    s, c = make(place)
+    s.once()
+    redacted = {**sorting.PRESETS["srd"].recipe.settings(), "redact": True}
+    s.build("custom", ["aaa"], "Hidden", redacted, {"design": "book", "art": "kept"})
+    assert s.builds[-1]["layout"] == booklayout.PLAIN.settings(), "the stored redactions are applied to Markdown only, which has no layout"
+    with pytest.raises(ValueError, match="Markdown only"):
+        s.preview("aaa", "custom", redacted, {"design": "book"})
+    with pytest.raises(ValueError, match="no pages to preview"):
+        s.preview("aaa", "snips")
+    s.build("snips", ["aaa"], "Snips", None, {"design": "book"})
+    assert s.builds[-1]["layout"] is None and s.layout_of(s.builds[-1]) is None, "the rule snips are no version and have no layout"
+
+
+def test_a_name_holds_its_settings_and_how_they_are_laid_out(place):
+    from ttrpg_extract import booklayout, sorting
+
+    s, c = make(place)
+    srd = sorting.PRESETS["srd"].recipe.settings()
+    s.save_settings("Fighter", {**srd, "subjects": ["fighter"]}, {"design": "book", "art": "kept"})
+    assert store.read_json(s.saved_path)["Fighter"] == {"settings": {**srd, "subjects": ["fighter"]}, "layout": {"design": "book", "art": "kept", "furniture": True, "columns": None}}
+    s.save_settings("Hidden", {**srd, "redact": True}, {"design": "book"})
+    assert s.saved["Hidden"]["layout"] == booklayout.PLAIN.settings(), "the stored redactions are Markdown only"
+    with pytest.raises(ValueError):
+        s.save_settings("Odd", srd, {"design": "scroll"})
+    assert "Odd" not in s.saved
+    store.write_json(s.saved_path, {"Before": srd})  # a name saved before it held a layout
+    again, _ = make(place)
+    assert again.saved["Before"] == {"settings": srd, "layout": booklayout.PLAIN.settings()}

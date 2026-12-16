@@ -29,7 +29,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, Protocol
 
 from . import containers, gates, textnorm
 from .calibration import Calibration
@@ -154,14 +154,27 @@ class Cut:
 class Unit:
     """A piece handed to the layout: a run of text nodes that flows over
     pages as it must, or one table, which is measured and kept whole where a
-    page can hold it."""
+    page can hold it, or one picture, kept whole and made smaller to fit a
+    column. A picture is no node: its id is its own (`art_id`)."""
 
-    kind: Literal["text", "table"]
+    kind: Literal["text", "table", "picture"]
     node_ids: tuple[str, ...]
     html: str = ""  # text: one element per node, each with the node's id
     rows: tuple[tuple[str, ...], ...] = ()  # table: its cells, not escaped
     opens: bool = False  # begins with a heading: kept with what follows it
     bare: bool = False  # holds headings only
+    image: str = ""  # picture: the file name the layout's archive holds it under
+    size: tuple[float, float] = (0.0, 0.0)  # picture: its width and height as the book prints it, in points
+
+
+def art_id(block_id: str) -> str:
+    """The element id of a picture the layout prints: `a12` for `#/pictures/12`."""
+    return "a" + block_id.rsplit("/", 1)[-1]
+
+
+def picture_html(element_id: str, image: str, width: float, height: float) -> str:
+    """A picture as one element, drawn at `width` by `height` points."""
+    return f'<p id="{element_id}" class="art"><img src="{html.escape(image)}" width="{width:.2f}" height="{height:.2f}"></p>'
 
 
 def printed(cal: Calibration, block: Block) -> tuple[str, int]:
@@ -836,21 +849,42 @@ _TAGS = {"heading": "h2", "section_heading": "h3"}
 _CLASSES = {"list_item": "li", "caption": "cap"}
 
 
-def node_html(node: Node, folio: int | None = None) -> str:
+class Setter(Protocol):
+    """How a layout in a book's design sets each node (`designkit.Typesetter`):
+    the role it is set in, the class of that role, and its words as markup."""
+
+    def role(self, node: Node) -> str: ...
+
+    def role_class(self, role: str) -> str: ...
+
+    def text(self, role: str, text: str) -> str: ...
+
+
+def node_html(node: Node, folio: int | None = None, setter: Setter | None = None) -> str:
     """One element for a text node, its words escaped. A heading carries the
-    page of the book it was read from, small, so the fresh page points back."""
+    page of the book it was read from, small, so the fresh page points back.
+    With a `setter`, the element has its role's class and the words are its
+    markup."""
     tag = _TAGS.get(node.kind, "p")
     cls = _CLASSES.get(node.kind)
+    role = setter.role(node) if setter is not None else ""
+    if setter is not None:
+        cls = " ".join(c for c in (cls, setter.role_class(role)) if c)
     attrs = f'id="{node.id}"' + (f' class="{cls}"' if cls else "")
-    src = f' <span class="src">p. {folio}</span>' if node.opens and folio is not None and folio > 0 else ""
-    return f"<{tag} {attrs}>{html.escape(node.text)}{src}</{tag}>"
+    words = (lambda t: setter.text(role, t)) if setter is not None else html.escape
+    src = f' <span class="src">{words(f"p. {folio}")}</span>' if node.opens and folio is not None and folio > 0 else ""
+    return f"<{tag} {attrs}>{words(node.text)}{src}</{tag}>"
 
 
-def table_html(element_id: str, rows: Sequence[Sequence[str]], cls: str = "") -> str:
+def table_html(element_id: str, rows: Sequence[Sequence[str]], cls: str = "", setter: Setter | None = None) -> str:
     """A table of the rows given, every row padded to the widest, every cell
-    escaped. No row is drawn as a header: which row is one is not known."""
+    escaped. No row is drawn as a header: which row is one is not known.
+    With a `setter`, the cells are set in the role of tables."""
     width = max(len(r) for r in rows)
-    body = "".join("<tr>" + "".join(f"<td>{html.escape(c)}</td>" for c in (*r, *("",) * (width - len(r)))) + "</tr>" for r in rows)
+    words = (lambda t: setter.text("table", t)) if setter is not None else html.escape
+    body = "".join("<tr>" + "".join(f"<td>{words(c)}</td>" for c in (*r, *("",) * (width - len(r)))) + "</tr>" for r in rows)
+    if setter is not None:
+        cls = " ".join(c for c in (setter.role_class("table"), cls) if c)
     attrs = f'id="{element_id}"' + (f' class="{cls}"' if cls else "")
     return f"<table {attrs}>{body}</table>"
 
@@ -860,12 +894,16 @@ def chunk_id(node_id: str, start: int) -> str:
     return f"{node_id}r{start}"
 
 
-def units(comp: Composition, folios: Mapping[int, int] | None = None, per: int = TEXT_NODES_PER_UNIT) -> tuple[Unit, ...]:
+def units(
+    comp: Composition, folios: Mapping[int, int] | None = None, per: int = TEXT_NODES_PER_UNIT, setter: Setter | None = None, art: Mapping[str, Sequence[Unit]] | None = None
+) -> tuple[Unit, ...]:
     """The nodes as pieces for the layout, in order. A heading begins a
     piece; a table is a piece of its own; running text is cut every `per`
-    nodes."""
+    nodes. A `setter` sets the text in a book's design. `art`: node id ->
+    the pictures to print after that node ('' for before the first)."""
     folios = folios or {}
-    out: list[Unit] = []
+    art = art or {}
+    out: list[Unit] = list(art.get("", ()))
     run: list[Node] = []
 
     def close() -> None:
@@ -874,7 +912,7 @@ def units(comp: Composition, folios: Mapping[int, int] | None = None, per: int =
                 Unit(
                     "text",
                     tuple(n.id for n in run),
-                    html="".join(node_html(n, folios.get(n.page)) for n in run),
+                    html="".join(node_html(n, folios.get(n.page), setter) for n in run),
                     opens=run[0].opens,
                     bare=all(n.opens for n in run),
                 )
@@ -885,10 +923,14 @@ def units(comp: Composition, folios: Mapping[int, int] | None = None, per: int =
         if node.kind == "table":
             close()
             out.append(Unit("table", (node.id,), rows=node.rows, opens=node.opens))
+            out.extend(art.get(node.id, ()))
             continue
         if run and (len(run) >= per or (node.opens and not run[-1].opens)):
             close()
         run.append(node)
+        if node.id in art:
+            close()
+            out.extend(art[node.id])
     close()
     return tuple(out)
 
@@ -936,11 +978,20 @@ class Layout:
     from where each run of pieces began to where the engine said it ended."""
     across: int = 0  # tables laid across the frame of a page of columns, too wide for one column
     blank: float = 0.0  # points of column left empty above those tables, where one column stood lower than another
+    turned_pages: tuple[int, ...] | None = None
+    """The pages turned on their side or made wider for a table. None: every
+    page in `frames` is one, as in the plain layout; in a book's design
+    `frames` holds the frame of the other side of the spread too."""
+    dressed: Mapping[str, int] | None = None
+    """What was drawn around the text in a book's design (`designkit.Dressed`):
+    the furniture, running heads and folios. None for the plain layout, whose
+    only furniture is the foot line."""
 
     @property
     def wider_pages(self) -> tuple[int, ...]:
         """The pages made wider than a page turned on its side."""
-        return tuple(page for page, f in sorted(self.frames.items()) if f[2] - f[0] > self.frame[3] - self.frame[1] + FRAME_TOLERANCE)
+        pages = self.frames if self.turned_pages is None else {p: self.frames[p] for p in self.turned_pages}
+        return tuple(page for page, f in sorted(pages.items()) if f[2] - f[0] > self.frame[3] - self.frame[1] + FRAME_TOLERANCE)
 
 
 @dataclass(frozen=True)
@@ -1206,7 +1257,7 @@ def render_checks(comp: Composition, layout: Layout, placed: Placement, back: Re
     )
     lines = [
         f"layout      {layout.pages} page(s) in {layout.seconds:.0f} s; {placed.cut_tables} table(s) cut between rows, over pages or columns; "
-        f"{len(layout.frames)} page(s) not upright for a table too wide for one, {len(layout.wider_pages)} of them made wider than a page on its side",
+        f"{len(layout.frames) if layout.turned_pages is None else len(layout.turned_pages)} page(s) not upright for a table too wide for one, {len(layout.wider_pages)} of them made wider than a page on its side",
         *(
             [f"columns     {layout.columns} to an upright page; {layout.across} table(s) laid across the frame, too wide for a column; {layout.blank:.0f} point(s) of column left empty above them"]
             if layout.columns > 1

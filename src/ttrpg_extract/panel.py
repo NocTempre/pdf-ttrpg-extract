@@ -216,14 +216,17 @@ def _built(worker: Service, now: dict) -> tuple[int, int] | None:
 
 
 def _titled(build: dict, worker: Service) -> str:
-    """What a build is, in words."""
+    """What a build is, in words, and how it is laid out (D147)."""
+    from .booklayout import Settings
     from .sorting import BUILDS, Recipe, describe
 
     held = worker.settings_of(build)
     try:
-        return describe(Recipe.of(held)) if held is not None else BUILDS.get(build["kind"], build["kind"])
+        what = describe(Recipe.of(held)) if held is not None else BUILDS.get(build["kind"], build["kind"])
+        laid = Settings.of(build.get("layout")).describe() if build["kind"] != "wiki" else ""
     except ValueError:
         return "settings this program no longer takes"
+    return f"{what}, {laid}" if laid else what
 
 
 def _pages(worker: Service, now: dict) -> tuple[int, int] | None:
@@ -262,6 +265,7 @@ def state(worker: Service) -> dict:
         built = _built(worker, now)
     except OSError:
         built = None
+    from .booklayout import ART_WORDS, DESIGNS, MOST_COLUMNS
     from .sorting import BUILDS, HEADING_RULES, KINDS, PRESETS, READERS
 
     waiting = [b["id"] for b in worker.builds if b["state"] == "waiting" and b["id"] != now.get("build")]
@@ -280,8 +284,9 @@ def state(worker: Service) -> dict:
         "card": card(), "can_set": bool(chosen.panel_password), "book_limit_usd": chosen.book_limit_usd,
         "models": [{"model": ref, "name": name, "at": at, "in": p[0], "out": p[1], "plan": (c := held.get(connections.split(ref)[0])) is not None and c.kind == "claude-code"} for ref, name, at, p in models],
         "features": [{"name": f, "label": label, "model": chosen.model(f), "answered": worker.answers[f][0], "out": worker.answers[f][1]} for f, label in service.FEATURES.items()],
-        "versions": BUILDS, "builds": [{**{k: b[k] for k in ("id", "kind", "books", "state", "why", "files")}, "settings": worker.settings_of(b), "title": _titled(b, worker), "place": waiting.index(b["id"]) + 1 if b["id"] in waiting else None} for b in reversed(worker.builds)],
+        "versions": BUILDS, "builds": [{**{k: b[k] for k in ("id", "kind", "books", "state", "why", "files")}, "settings": worker.settings_of(b), "layout": worker._laid(b), "title": _titled(b, worker), "place": waiting.index(b["id"]) + 1 if b["id"] in waiting else None} for b in reversed(worker.builds)],
         "recipes": {n: p.recipe.settings() for n, p in PRESETS.items()}, "saved": getattr(worker, "saved", {}), "choices": {"kinds": dict(KINDS), "readers": dict(READERS), "headings": dict(HEADING_RULES)},
+        "layouts": {"design": dict(DESIGNS), "art": dict(ART_WORDS), "most_columns": MOST_COLUMNS},
         "api": batches(worker), "hold": control.hold, "twins": [{"pdf": n, "book": a, "first": f, "how": h, "kept": n in control.kept_copies} for n, a, f, h in worker.twins],
         "paused": control.paused, "halt": worker.halt(), "away": [w for w in worker.away.values() if w],
         "now": {"book": now["book"], "stage": now["stage"], "seconds": round(time.time() - now["since"]), "pages": pages, "build": now.get("build"), "books": now.get("books"), "built": built} if now else None,
@@ -466,12 +471,19 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                     worker.again(str(asked.get("step", "")), books)
                     _steps[1] = None  # looked at again at once
                 elif asked["action"] == "save_settings":
-                    worker.save_settings(str(asked.get("name", "")), asked.get("settings"))
+                    worker.save_settings(str(asked.get("name", "")), asked.get("settings"), asked.get("layout"))
                 elif asked["action"] == "forget_settings":
                     worker.forget_settings(str(asked.get("name", "")))
                 elif asked["action"] == "build":
-                    held = asked.get("settings")
-                    worker.build(str(asked.get("kind", "")), books, str(asked.get("name", "")), held if isinstance(held, dict) else None)
+                    held, laid = asked.get("settings"), asked.get("layout")
+                    worker.build(str(asked.get("kind", "")), books, str(asked.get("name", "")), held if isinstance(held, dict) else None, laid if isinstance(laid, dict) else None)
+                elif asked["action"] == "preview":  # the book's own pages are shown beside it, so only with the password, as its files are (D147)
+                    if not worker.settings.panel_password:
+                        raise ValueError("a preview is drawn here only when the settings give the page a password")
+                    held, laid = asked.get("settings"), asked.get("layout")
+                    picked = books[0] if isinstance(books, list) and books else ""
+                    self._json(200, worker.preview(str(picked), str(asked.get("kind", "")), held if isinstance(held, dict) else None, laid if isinstance(laid, dict) else None))
+                    return
                 else:
                     worker.control.ask(str(asked["action"]), books if isinstance(books, list) else [None], {b.alias for b in list(worker.books) if b.alias})
                     if asked["action"] == "skip" and worker.now.get("book") in books:

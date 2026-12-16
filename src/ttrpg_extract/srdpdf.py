@@ -29,14 +29,21 @@ under it. A turned or wider page has one column.
 Nothing is trusted from what was asked: where each element went is read back
 from the engine (`Story.element_positions`) and checked by `srd.placement`,
 and where the file's words stand is read from the file (`page_words`).
+
+The pages can be laid out in a book's own design (`designkit.Sheet`, D146):
+its page size, the frame of each side of a spread, its gutter, its type, its
+font programs; once every page is written, the sheet draws the book's
+furniture under each upright page and its running head and folio over it, in
+place of the foot line. A page turned or widened for a table stays bare.
 """
 
 from __future__ import annotations
 
 import io
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Protocol
 
 from . import srd
 
@@ -52,26 +59,67 @@ WIDER_PAGES = (1000.0, 1300.0, 1700.0, 2300.0, 3200.0)  # widths, in points, of 
 _TALL = 1_000_000.0
 _SHRINKS = 4  # times a piece is laid out again in a shorter rectangle before what it did is taken
 _FOOT_SIZE = 8.0
+PICTURE_HEIGHT = 0.8
+"""The most of a frame's height a picture is drawn at: room is left for its caption under it."""
 
 
-def lay_out(units: Sequence[srd.Unit], out: Path, *, title: str = "", css: str = srd.CSS, foot: str = "", columns: int = 1) -> srd.Layout:
+class Sheet(Protocol):
+    """A book's design for the layout (`designkit.Sheet`)."""
+
+    page: tuple[float, float]
+    gutter: float
+    css: str
+    setter: srd.Setter
+
+    def frame(self, page: int) -> tuple[float, float, float, float]: ...
+
+    def archive(self): ...
+
+    def dress(self, doc, positions: Sequence[srd.Position]) -> Mapping[str, int]: ...
+
+
+def lay_out(
+    units: Sequence[srd.Unit], out: Path, *, title: str = "", css: str = srd.CSS, foot: str = "", columns: int = 1, sheet: Sheet | None = None, images: Mapping[str, bytes] | None = None
+) -> srd.Layout:
     """Write `units` to `out` as a PDF and say where everything went.
 
     `foot` is printed small at the foot of every page with the page number,
     outside the frame the pieces are laid out in. `columns` is how many
-    columns an upright page has."""
+    columns an upright page has. With a `sheet`, the pages are the book's
+    design and its style sheet replaces `css`, and the sheet dresses them
+    in place of the foot line. `images`: file name -> bytes of each picture
+    a unit's markup names."""
     import pymupdf
 
     if columns < 1:
         raise ValueError("a page has at least one column")
     started = time.time()
-    upright = pymupdf.paper_rect(PAGE)
+    upright = pymupdf.paper_rect(PAGE) if sheet is None else pymupdf.Rect(0, 0, *sheet.page)
     turned = pymupdf.Rect(0, 0, upright.height, upright.width)
     # Pages a table is tried on, in order: upright, turned on its side, then turned and wider and wider.
     boxes = (upright, turned, *(pymupdf.Rect(0, 0, width, upright.width) for width in WIDER_PAGES))
+    gutter = GUTTER if sheet is None else sheet.gutter
+    archive = sheet.archive() if sheet is not None else None
+    if images:
+        archive = archive if archive is not None else pymupdf.Archive()
+        for name, data in images.items():
+            archive.add(data, name)
+    css = sheet.css if sheet is not None else css
+    setter = sheet.setter if sheet is not None else None
+
+    def frame_of(page_box, number: int):
+        """The frame of page `number`: the sheet's for its side of the spread on an upright page; the margin's on any other."""
+        if sheet is not None and page_box is upright:
+            return pymupdf.Rect(sheet.frame(number))
+        return page_box + (MARGIN, MARGIN, -MARGIN, -MARGIN)
+
+    def make(markup: str):
+        return pymupdf.Story(html=f"<body>{markup}</body>", user_css=css, archive=archive)
+
     box = upright
-    frame = box + (MARGIN, MARGIN, -MARGIN, -MARGIN)
-    frames: dict[int, tuple[float, float, float, float]] = {}  # the frame of every page that is not upright
+    frame = first = frame_of(box, 1)
+    frames: dict[int, tuple[float, float, float, float]] = {}  # the frame of every page that is not upright, or whose side's frame is not the first page's
+    turned_pages: list[int] = []
     filled: dict[int, list[list[float]]] = {}  # page -> the rectangles drawn in
     buffer = io.BytesIO()
     writer = pymupdf.DocumentWriter(buffer)
@@ -90,8 +138,8 @@ def lay_out(units: Sequence[srd.Unit], out: Path, *, title: str = "", css: str =
         """(left, right) of column `k` of `n` in the frame `within`."""
         if n == 1:
             return within.x0, within.x1
-        width = (within.width - GUTTER * (n - 1)) / n
-        left = within.x0 + k * (width + GUTTER)
+        width = (within.width - gutter * (n - 1)) / n
+        left = within.x0 + k * (width + gutter)
         return left, left + width
 
     def column():
@@ -100,16 +148,20 @@ def lay_out(units: Sequence[srd.Unit], out: Path, *, title: str = "", css: str =
         return pymupdf.Rect(left, state["band"], right, frame.y1)
 
     def open_page() -> None:
+        nonlocal frame
         if state["dev"] is None:
             if state["pages"] >= PAGE_CAP:
                 raise RuntimeError(f"the layout passed {PAGE_CAP} pages; stopped")
             state["dev"] = writer.begin_page(box)
             state["pages"] += 1
+            frame = frame_of(box, state["pages"])
             state["top"] = state["band"] = frame.y0
             state["col"] = 0
             state["feet"] = [frame.y0] * columns
-            if box is not upright:
+            if box is not upright or tuple(frame) != tuple(first):
                 frames[state["pages"]] = tuple(frame)
+            if box is not upright:
+                turned_pages.append(state["pages"])
 
     def close_page() -> None:
         if state["dev"] is not None:
@@ -148,7 +200,7 @@ def lay_out(units: Sequence[srd.Unit], out: Path, *, title: str = "", css: str =
         if box is not to:
             close_page()
             box = to
-            frame = box + (MARGIN, MARGIN, -MARGIN, -MARGIN)
+            frame = frame_of(box, state["pages"] + 1)
 
     def stage(page, wide: bool = False) -> None:
         """What comes next goes on a page of the size `page`: in a column of it, or (`wide`) across its frame."""
@@ -192,7 +244,7 @@ def lay_out(units: Sequence[srd.Unit], out: Path, *, title: str = "", css: str =
     def measure(markup: str, element_id: str, within=None) -> tuple[float, float]:
         """(height, right edge) of `markup` laid out by itself at the width of `within`, or of the column being filled."""
         left, right_edge = (within.x0, within.x1) if within is not None else strip(frame, across(), 0)
-        story = pymupdf.Story(html=f"<body>{markup}</body>", user_css=css)
+        story = make(markup)
         _, done = story.place(pymupdf.Rect(left, 0, right_edge, _TALL))
         right = [0.0]
 
@@ -204,7 +256,7 @@ def lay_out(units: Sequence[srd.Unit], out: Path, *, title: str = "", css: str =
         return pymupdf.Rect(done).height, right[0]
 
     def place_text(unit: srd.Unit) -> None:
-        story = pymupdf.Story(html=f"<body>{unit.html}</body>", user_css=css)
+        story = make(unit.html)
         while unit.opens and state["dev"] is not None and room() < KEEP_WITH_NEXT and not whole_column():
             advance()  # more than once under a table laid across the frame, where every column is as short as the first
         more = 1
@@ -252,14 +304,14 @@ def lay_out(units: Sequence[srd.Unit], out: Path, *, title: str = "", css: str =
         probe = srd.chunk_id(node_id, 0)
         tries = []
         if columns > 1:
-            left, right_edge = strip(upright + (MARGIN, MARGIN, -MARGIN, -MARGIN), columns, 0)
+            left, right_edge = strip(first, columns, 0)
             tries.append((upright, pymupdf.Rect(left, 0, right_edge, _TALL), False, srd.TABLE_CLASSES))
         for page in boxes:
             sizes = srd.TABLE_CLASSES if page in (upright, turned) else srd.TABLE_CLASSES[-1:]
-            tries.append((page, page + (MARGIN, MARGIN, -MARGIN, -MARGIN), columns > 1 and page is upright, sizes))
+            tries.append((page, first if page is upright else frame_of(page, 0), columns > 1 and page is upright, sizes))
         found = (srd.TABLE_CLASSES[-1], boxes[-1], False)
         for page, within, wide, sizes in tries:
-            fits = next((cls for cls in sizes if measure(srd.table_html(probe, unit.rows, cls), probe, within)[1] <= within.x1 + srd.FRAME_TOLERANCE), None)
+            fits = next((cls for cls in sizes if measure(srd.table_html(probe, unit.rows, cls, setter), probe, within)[1] <= within.x1 + srd.FRAME_TOLERANCE), None)
             if fits is not None:
                 found = (fits, page, wide)
                 break
@@ -276,7 +328,7 @@ def lay_out(units: Sequence[srd.Unit], out: Path, *, title: str = "", css: str =
 
         def height(start: int, count: int) -> float:
             element = srd.chunk_id(node_id, start)
-            return measure(srd.table_html(element, rows[start : start + count], cls), element)[0]
+            return measure(srd.table_html(element, rows[start : start + count], cls, setter), element)[0]
 
         start = 0
         whole = height(0, len(rows))
@@ -304,7 +356,7 @@ def lay_out(units: Sequence[srd.Unit], out: Path, *, title: str = "", css: str =
                     continue
                 count = 1  # one row taller than a page: drawn, and the frame check will name it
             element = srd.chunk_id(node_id, start)
-            story = pymupdf.Story(html=f"<body>{srd.table_html(element, rows[start : start + count], cls)}</body>", user_css=css)
+            story = make(srd.table_html(element, rows[start : start + count], cls, setter))
             more, done = story.place(pymupdf.Rect(col.x0, state["top"], col.x1, frame.y1))
             positions.extend(placed(story, col))
             story.draw(state["dev"])
@@ -319,9 +371,40 @@ def lay_out(units: Sequence[srd.Unit], out: Path, *, title: str = "", css: str =
                 settle(pymupdf.Rect(done).y1)
         turn(upright)
 
+    def place_picture(unit: srd.Unit) -> None:
+        """A picture whole, in a column: as wide as the book prints it, made
+        smaller to fit the column and `PICTURE_HEIGHT` of the frame; begun in
+        the next column when what is left of this one cannot hold it."""
+        stage(upright)
+        element = unit.node_ids[0]
+        left, right = strip(frame, across(), 0)
+        width, height = unit.size
+        if width <= 0 or height <= 0:
+            failures.append((element, "the picture has no size"))
+            return
+        scale = min(1.0, (right - left) / width, PICTURE_HEIGHT * frame.height / height)
+        width, height = width * scale, height * scale
+        while state["dev"] is not None and room() < height + GAP and not whole_column():
+            advance()  # more than once under a table laid across the frame, where every column is as short as the first
+        open_page()
+        col = column()
+        story = make(srd.picture_html(element, unit.image, width, height))
+        more, done = story.place(pymupdf.Rect(col.x0, state["top"], col.x1, frame.y1))
+        if more:
+            failures.append((element, "the picture does not fit a whole column; it is not drawn"))
+            return
+        positions.extend(placed(story, col))
+        story.draw(state["dev"])
+        done = pymupdf.Rect(done)
+        drew(col, state["top"], done.y1)
+        settle(done.y1)
+
     for at, unit in enumerate(units):
         if unit.kind == "table":
             place_table(unit)
+            continue
+        if unit.kind == "picture":
+            place_picture(unit)
             continue
         following = units[at + 1] if at + 1 < len(units) else None
         heads_table = unit.bare and following is not None and following.kind == "table"
@@ -332,7 +415,7 @@ def lay_out(units: Sequence[srd.Unit], out: Path, *, title: str = "", css: str =
             cls, page, wide = table_class(following, following.node_ids[0])
             stage(page, wide)
             element = srd.chunk_id(following.node_ids[0], 0)
-            under, _ = measure(srd.table_html(element, following.rows, cls), element)
+            under, _ = measure(srd.table_html(element, following.rows, cls, setter), element)
             head, _ = measure(unit.html, unit.node_ids[0])
             need = head + GAP + under
             if need > frame.height:
@@ -344,7 +427,7 @@ def lay_out(units: Sequence[srd.Unit], out: Path, *, title: str = "", css: str =
             if heads_table and state["dev"] is not None:
                 # A heading with a table right under it: begun where some of the table can follow it.
                 element = srd.chunk_id(following.node_ids[0], 0)
-                under, _ = measure(srd.table_html(element, following.rows, ""), element)
+                under, _ = measure(srd.table_html(element, following.rows, "", setter), element)
                 if room() < KEEP_WITH_NEXT + min(under, HEAD_AND_TABLE):
                     close_page()
         place_text(unit)
@@ -356,9 +439,13 @@ def lay_out(units: Sequence[srd.Unit], out: Path, *, title: str = "", css: str =
     writer.close()
 
     doc = pymupdf.open("pdf", buffer.getvalue())
-    for number, page in enumerate(doc, 1):
-        line = f"{foot}   {number}" if foot else str(number)
-        page.insert_text((MARGIN, page.rect.y1 - MARGIN / 2), line, fontsize=_FOOT_SIZE, fontname="helv", color=(0.5, 0.5, 0.5))
+    dressed = None
+    if sheet is not None:
+        dressed = dict(sheet.dress(doc, positions))
+    else:
+        for number, page in enumerate(doc, 1):
+            line = f"{foot}   {number}" if foot else str(number)
+            page.insert_text((MARGIN, page.rect.y1 - MARGIN / 2), line, fontsize=_FOOT_SIZE, fontname="helv", color=(0.5, 0.5, 0.5))
     if title:
         doc.set_metadata({"title": title})
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -366,7 +453,7 @@ def lay_out(units: Sequence[srd.Unit], out: Path, *, title: str = "", css: str =
     doc.close()
     return srd.Layout(
         pages=state["pages"],
-        frame=tuple(upright + (MARGIN, MARGIN, -MARGIN, -MARGIN)),
+        frame=tuple(first),
         frames=frames,
         positions=tuple(positions),
         chunks={k: tuple(v) for k, v in chunks.items()},
@@ -376,25 +463,35 @@ def lay_out(units: Sequence[srd.Unit], out: Path, *, title: str = "", css: str =
         filled={page: tuple(tuple(r) for r in runs) for page, runs in filled.items()},
         across=state["across"],
         blank=state["blank"],
+        turned_pages=tuple(turned_pages) if sheet is not None else None,
+        dressed=dressed,
     )
 
 
-def _clip(page):
-    """The page less the foot line."""
+READ_BEYOND = 3.0
+"""Points past a page's frame the words of a page in a book's design are read: its running head and folio stand further out."""
+
+
+def _clip(page, layout: srd.Layout | None = None, number: int = 0):
+    """The page less the foot line; in a book's design, the page's frame and a little more, its furniture's words apart."""
+    import pymupdf
+
+    if layout is not None and layout.dressed is not None:
+        return pymupdf.Rect(layout.frames.get(number, layout.frame)) + (-READ_BEYOND, -READ_BEYOND, READ_BEYOND, READ_BEYOND)
     return page.rect + (0, 0, 0, -MARGIN * 0.75)
 
 
-def page_texts(pdf: Path) -> tuple[str, ...]:
-    """The text of each page of a written file, inside the frame: the foot line is not read."""
+def page_texts(pdf: Path, layout: srd.Layout | None = None, whole: bool = False) -> tuple[str, ...]:
+    """The text of each page of a written file, inside the frame: the foot line, or a design's running head and folio, is not read. `whole`: every word of the page."""
     import pymupdf
 
     with pymupdf.open(str(pdf)) as doc:
-        return tuple(page.get_text(clip=_clip(page)) for page in doc)
+        return tuple(page.get_text() if whole else page.get_text(clip=_clip(page, layout, n)) for n, page in enumerate(doc, 1))
 
 
-def page_words(pdf: Path) -> tuple[tuple[tuple[float, float, float, float], ...], ...]:
-    """The box of every word of each page of a written file, the foot line apart: where the words stand, and not what they are."""
+def page_words(pdf: Path, layout: srd.Layout | None = None) -> tuple[tuple[tuple[float, float, float, float], ...], ...]:
+    """The box of every word of each page of a written file, the foot line or a design's furniture apart: where the words stand, and not what they are."""
     import pymupdf
 
     with pymupdf.open(str(pdf)) as doc:
-        return tuple(tuple((w[0], w[1], w[2], w[3]) for w in page.get_text("words", clip=_clip(page))) for page in doc)
+        return tuple(tuple((w[0], w[1], w[2], w[3]) for w in page.get_text("words", clip=_clip(page, layout, n))) for n, page in enumerate(doc, 1))

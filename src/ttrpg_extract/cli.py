@@ -768,48 +768,138 @@ def cmd_sort(args: argparse.Namespace, root: Path) -> int:
     return _locate(args, root, sorting, paths.sort_dir, "sort", "sorting", "kinds")
 
 
+def _asked_recipe(args: argparse.Namespace):
+    """The settings a build prints by, from a preset's name or given whole
+    (D140), with `args.kind` set to the preset they are; None, said why, when
+    they are not taken."""
+    from . import sorting
+
+    try:
+        recipe = sorting.Recipe.of(json.loads(args.settings)) if args.settings else sorting.recipe_of(args.kind)
+    except (ValueError, TypeError) as error:
+        _say(f"REFUSED: {error}{'; --kind custom is given with --settings' if args.kind == sorting.CUSTOM and not args.settings else ''}; nothing was written")
+        return None
+    args.kind = sorting.preset_of(recipe)
+    return recipe
+
+
+def _ready_to_cut(root: Path, book: str, recipe, layout) -> tuple[tuple | None, str]:
+    """((book, calibration, sort run found, its name, readings, inks,
+    redactions), '') when the book can be cut by these settings and laid out
+    by `layout`, or (None, why not). Writes nothing. A build with the stored
+    redactions is Markdown only, so its layout is not looked at (D144)."""
+    from . import booklayout, sorting
+
+    if book not in paths.stored_books(root):
+        return None, f"{book} has no extraction and profile"
+    cal = _calibration(root, book)
+    found, run = sorting.stored(root, cal)
+    readings, why = _srd_readings(root, book, cal) if recipe.labels else ([], "")
+    inks, no_inks = _symbol_inks(root, book, cal)
+    if readings is None or inks is None:
+        return None, f"{book}: {why if readings is None else no_inks}"
+    if found is None and not readings:
+        return None, f"{book}: {run}"
+    redactions = None
+    if recipe.redact:
+        redactions, said = _srd_redactions(root, book, cal)
+        if not redactions:
+            return None, f"{book}: {said if redactions is None else 'it has no stored redaction (srd-redact stores one)'}"
+    elif why := booklayout.unready(cal, root, layout):  # a setting with no data behind it refuses (D147)
+        return None, f"{book}: {why}"
+    return (book, cal, found, run, readings, inks, redactions), ""
+
+
+def _cut_composed(root: Path, cal: Calibration, found, readings, inks, recipe):
+    """(the cut, its composition, nodes printed, the composition mended): what
+    an export and its preview both lay out, the same way."""
+    from . import sorting, srd
+
+    unread, _note = _outline_unread(root, cal.book.book, cal, None)
+    made = sorting.cut(cal, found, recipe, readings, _sections(root, cal.book.book, cal) if recipe.subjects else None)
+    comp = srd.compose(cal, unread or {}, made.cut, inks)
+    _say(srd.render_composition(comp))
+    return made, comp, len(comp.nodes), srd.mend(cal, comp)
+
+
+def cmd_preview(args: argparse.Namespace, root: Path) -> int:
+    """The first pages of one book's build, cut and laid out as the export
+    command would by the same settings, drawn as pictures under the book's
+    data directory, each beside the book's page it begins with (D147)."""
+    import time
+
+    from . import booklayout
+
+    recipe = _asked_recipe(args)
+    if recipe is None:
+        return EXIT_REFUSED
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", args.name):
+        _say("REFUSED: a name holds small letters, figures and hyphens only")
+        return EXIT_REFUSED
+    if recipe.redact:
+        _say("REFUSED: a build with the stored redactions is Markdown only: it has no pages to preview; nothing was drawn")
+        return EXIT_REFUSED
+    ready, why = _ready_to_cut(root, args.book, recipe, args.layout)
+    if ready is None:
+        _say(f"REFUSED: {why}; nothing was drawn")
+        return EXIT_REFUSED
+    book, cal, found, run, readings, inks, _redactions = ready
+    began = time.monotonic()
+    _made, _comp, _printed, mended = _cut_composed(root, cal, found, readings, inks, recipe)
+    if not mended.comp.nodes:
+        _say(f"REFUSED: {book}: nothing is left to print in this version; nothing was drawn")
+        return EXIT_REFUSED
+    layout = args.layout
+    pdf, why_no_pdf = _source_pdf(args, root, book)
+    seen = booklayout.preview(
+        cal, mended.comp, args.name, root=root, pages=args.pages, title=f"{book}: preview", foot=f"{book}: preview",
+        folios={p: cal.folio(p) for p in {n.page for n in mended.comp.nodes}},
+        design=booklayout.read_design(cal, root)[0] if layout.design == "book" else None, pdf=pdf,
+        why_no_pdf=why_no_pdf or "no PDF was given", art=layout.art, furniture=layout.furniture, columns=layout.columns,
+    )
+    home = paths.srd_dir(root, book) / "preview" / args.name
+    short = layout.design == "book" and not seen.built.report.get("kit", {}).get("pdf")  # as the build itself would report it (`layout_short`)
+    store.write_json(home / "preview.json", {
+        "book": book, "kind": args.kind, "settings": recipe.settings(), "layout": layout.settings(),
+        "pages": [p.name for p in seen.pages], "sources": [x.name if x else None for x in seen.sources],
+        "why_no_source": seen.why_no_source, "nodes": seen.nodes, "of": len(mended.comp.nodes), "clean": seen.built.clean and not short, "short": short,
+        "seconds": round(time.monotonic() - began, 1),
+    })
+    if said := booklayout.render(seen.built):
+        _say(said)
+    _say(f"preview written: {len(seen.pages)} page(s) of {seen.nodes} of {len(mended.comp.nodes)} node(s), {sum(x is not None for x in seen.sources)} beside the book's, clean {seen.built.clean and not short}{', the design drawn without what the book PDF lends' if short else ''}, {home}")
+    return EXIT_OK
+
+
 def cmd_export(args: argparse.Namespace, root: Path) -> int:
     """One version of one or several books (`sorting.VERSIONS`), as Markdown
     and, with PyMuPDF, as a PDF. Each book's own file is checked as `srd`
     checks one; several are then put one after the other under one name."""
     import shutil
 
-    from . import naming, navigation, sorting, srd, srdmd
+    from . import booklayout, naming, navigation, sorting, srd, srdmd
 
     try:
         import pymupdf
     except ImportError:
         pymupdf = None
-    try:  # the settings, from a preset's name or given whole (D140)
-        recipe = sorting.Recipe.of(json.loads(args.settings)) if args.settings else sorting.recipe_of(args.kind)
-    except (ValueError, TypeError) as error:
-        _say(f"REFUSED: {error}{'; --kind custom is given with --settings' if args.kind == sorting.CUSTOM and not args.settings else ''}; nothing was written")
+    recipe = _asked_recipe(args)
+    if recipe is None:
         return EXIT_REFUSED
-    args.kind = sorting.preset_of(recipe)
+    layout = args.layout  # how it is laid out, apart from what it prints (D147)
+    if recipe.redact and layout != booklayout.PLAIN:
+        _say("REFUSED: a build with the stored redactions is Markdown only and is not laid out: give it the plain layout; nothing was written")
+        return EXIT_REFUSED
     suffix = args.kind if args.kind != sorting.CUSTOM else f"custom-{hashlib.sha256(json.dumps(recipe.settings(), sort_keys=True).encode()).hexdigest()[:6]}"
+    suffix += f"-{layout.tag()}" if layout.tag() else ""  # a build laid out otherwise does not overwrite this one's files
     books = list(dict.fromkeys([args.book, *(args.more or ())]))
     ready = []
     for book in books:  # all of them are looked at before anything is written
-        if book not in paths.stored_books(root):
-            _say(f"REFUSED: {book} has no extraction and profile")
+        one, why = _ready_to_cut(root, book, recipe, layout)
+        if one is None:
+            _say(f"REFUSED: {why}; nothing was written")
             return EXIT_REFUSED
-        cal = _calibration(root, book)
-        found, run = sorting.stored(root, cal)
-        readings, why = _srd_readings(root, book, cal) if recipe.labels else ([], "")
-        inks, no_inks = _symbol_inks(root, book, cal)
-        if readings is None or inks is None:
-            _say(f"REFUSED: {book}: {why if readings is None else no_inks}; nothing was written")
-            return EXIT_REFUSED
-        if found is None and not readings:
-            _say(f"REFUSED: {book}: {run}; nothing was written")
-            return EXIT_REFUSED
-        redactions = None
-        if recipe.redact:
-            redactions, said = _srd_redactions(root, book, cal)
-            if not redactions:
-                _say(f"REFUSED: {book}: {said if redactions is None else 'it has no stored redaction (srd-redact stores one)'}; nothing was written")
-                return EXIT_REFUSED
-        ready.append((book, cal, found, run, readings, inks, redactions))
+        ready.append(one)
     out, name = paths.exports_dir(root), args.name or f"{'-'.join(books)[:60]}-{args.kind}"
     if name != Path(name).name or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
         _say("REFUSED: a name holds small letters, figures and hyphens only")
@@ -817,13 +907,9 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
     out.mkdir(parents=True, exist_ok=True)
     counted, worst, texts, sheets, notes = {}, EXIT_OK, [], [], 0
     for book, cal, found, run, readings, inks, redactions in ready:
-        _say(f"-- {book}: {args.kind}, by {run if found is not None else 'stored readings only'}")
-        unread, _note = _outline_unread(root, book, cal, None)
-        made = sorting.cut(cal, found, recipe, readings, _sections(root, book, cal) if recipe.subjects else None)
-        comp = srd.compose(cal, unread or {}, made.cut, inks)
-        _say(srd.render_composition(comp))
-        printed, mended = len(comp.nodes), srd.mend(cal, comp)
-        comp, one = mended.comp, argparse.Namespace(**{**vars(args), "book": book, "columns": 1, "examples_stay": "example" in recipe.kinds})
+        _say(f"-- {book}: {args.kind}{', ' + layout.describe() if layout.describe() else ''}, by {run if found is not None else 'stored readings only'}")
+        made, comp, printed, mended = _cut_composed(root, cal, found, readings, inks, recipe)
+        comp, one = mended.comp, argparse.Namespace(**{**vars(args), "book": book, "columns": None, "examples_stay": "example" in recipe.kinds})
         counted[book] = {"run": run if found is not None else None, "flow": comp.flow, "printed": printed, "left_out": dict(Counter(comp.left_out.values()).most_common()), "stale": made.stale}
         if not comp.nodes:
             _say(f"{book}: nothing is left to print in this version")
@@ -863,7 +949,7 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
             whole.set_toc(marks)
             whole.save(out / f"{name}.pdf", garbage=3, deflate=True)
     files += [f"{name}.pdf"] if sheets else []
-    store.write_json(out / f"{name}.json", {"kind": args.kind, "settings": recipe.settings(), "books": counted, "files": files, "checks_clean": worst == EXIT_OK})
+    store.write_json(out / f"{name}.json", {"kind": args.kind, "settings": recipe.settings(), "layout": layout.settings(), "books": counted, "files": files, "checks_clean": worst == EXIT_OK})
     _say(f"export written: {', '.join(str(out / f) for f in files)}")
     return worst
 
@@ -1426,20 +1512,39 @@ def _srd_composed(args: argparse.Namespace, root: Path, cal: Calibration):
 
 
 def _srd_pdf(args, root: Path, cal: Calibration, comp, mended, made, printed: int, name: str, title: str, folios: dict[int, int]) -> int:
-    """The composition laid out as a PDF, and the checks of the written file."""
+    """The composition laid out as a PDF (`booklayout.lay_out`), and the checks of the written file.
+    `--layout book` lays it out in the book's design, read from what is stored, with the font programs and
+    furniture of the book's PDF when one is found (`--pdf`, `--pdf-dir`, or TTRPG_EXTRACT_PDFS)."""
     import dataclasses
 
-    from . import gates, srd, srdcut, srdpdf
+    from . import booklayout, design, srd, srdcut
 
-    if args.columns > 1:
-        name = f"{name}-{args.columns}col"  # beside the file of one column, and not over it
+    held = getattr(args, "layout", None)
+    laid = held if isinstance(held, booklayout.Settings) else booklayout.Settings.of(held)
+    read, why_not = booklayout.read_design(cal, root) if laid.design == "book" else (None, "")
+    if why_not:
+        _say(f"design      none: {why_not}; laid out plain")
+    if read is not None:
+        _say(design.render(read))
+    asked = getattr(args, "columns", None)  # the srd command's --columns; a build's are in its layout, and its name says them
+    columns = asked or laid.columns or (read.columns if read is not None else 1)
+    if asked and asked > 1 and (read is None or asked != read.columns):
+        name = f"{name}-{asked}col"  # beside the file of the book's own columns, and not over it
     out = paths.srd_dir(root, args.book) / f"{name}.pdf"
-    layout = srdpdf.lay_out(srd.units(comp, folios), out, title=title, foot=name, columns=args.columns)
-    placed = srd.placement(comp, layout)
-    texts = srdpdf.page_texts(out)
-    back = srd.read_back(comp, layout, texts, srdpdf.page_words(out))
-    repeating = gates.stamp_lines_in(cal, "\n".join(texts))
+    pdf, why = _source_pdf(args, root, cal.book.book) if read is not None else (None, "")
+    built = booklayout.lay_out(
+        cal, comp, out, root=root, title=title, foot=name, folios=folios, design=read, pdf=pdf,
+        why_no_pdf=why or "no PDF was given (--pdf, --pdf-dir or " + paths.PDF_DIR_ENV + ")", columns=columns,
+        art=laid.art, furniture=laid.furniture,
+    )
+    short = laid.design == "book" and (read is None or not built.report.get("kit", {}).get("pdf"))
+    if short:  # the design was asked for and is drawn without what the book's PDF lends, or not at all
+        _say(f"layout      short: {why_not or built.report.get('kit', {}).get('why') or 'the book PDF lent nothing'}")
+    layout, placed, back, texts, repeating = built.layout, built.placed, built.back, built.texts, built.purchaser_lines
     _say(srd.render_checks(comp, layout, placed, back, repeating))
+    said = booklayout.render(built)
+    if said:
+        _say(said)
     checked = srdcut.check(comp, texts) if made is not None else None
     bare = srdcut.bare_headings(cal, comp) if made is not None else None
     lost = srdcut.untitled(cal, comp) if made is not None else None
@@ -1478,20 +1583,16 @@ def _srd_pdf(args, root: Path, cal: Calibration, comp, mended, made, printed: in
             "read_back": dataclasses.asdict(back),
             "purchaser_lines_found": repeating,
             "nodes": {n.id: n.block_id for n in comp.nodes},
+            **({"design_not_read": why_not} if why_not else {}),
+        "layout_asked": laid.settings(),
+        "layout_short": short,
+            **built.report,
         },
     )
     _say(f"srd written: {out}")
     clean = (
-        not layout.failures
-        and placed.placed_once == placed.nodes
-        and not placed.rows_wrong
-        and not placed.outside
-        and not placed.off_column
-        and not placed.overlaps
-        and not back.words_astray
-        and back.text_found == back.text_nodes
-        and back.cells_found == back.cells
-        and not repeating
+        built.clean  # every gate of the written file (`booklayout.Built.clean`)
+        and not short
         and (checked is None or (not checked.found and (not checked.labels or getattr(args, "examples_stay", False))))
     )
     return EXIT_OK if clean else EXIT_GATE
@@ -1657,14 +1758,35 @@ def cmd_source(args: argparse.Namespace, root: Path) -> int:
     return EXIT_OK if found.clean and not tagstore.unplaced(found_tags, items) else EXIT_GATE
 
 
+LAYOUT_HELP = (
+    'how it is laid out: plain (default), a letter page in a serif; book, each book\'s own page, columns, type, colours and furniture, '
+    'read from its stream, with its fonts and furniture taken from its PDF; or the settings as JSON: '
+    '{"design": "plain"|"book", "art": "none"|"kept", "furniture": true, "columns": null|1-3} (booklayout.Settings)'
+)
+PDFS_HELP = f'each book\'s PDF, as JSON: {{"book": "path"}}; by default the one under the folder {paths.PDF_DIR_ENV} names'
+
+
+def _layout_arg(text: str):
+    """`--layout`: plain, book, or the settings as JSON (`booklayout.Settings`)."""
+    from . import booklayout
+
+    try:
+        return booklayout.Settings.of(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
+
+
 def _source_pdf(args: argparse.Namespace, root: Path, book: str) -> tuple[Path | None, str]:
     """(the book's PDF, ''), (None, why the folder gives none), or (None, '')
     when neither `--pdf`, `--pdf-dir` nor TTRPG_EXTRACT_PDFS names a place."""
     from . import pictures
 
-    if args.pdf:
+    if getattr(args, "pdf", None):
         return Path(args.pdf), ""
-    folder = args.pdf_dir or os.environ.get(paths.PDF_DIR_ENV)
+    if getattr(args, "pdfs", None):  # each book's own file, as the service holds it
+        given = json.loads(args.pdfs).get(book)
+        return (Path(given), "") if given else (None, "no PDF is given for this book in --pdfs")
+    folder = getattr(args, "pdf_dir", None) or os.environ.get(paths.PDF_DIR_ENV)
     if not folder:
         return None, ""
     return pictures.one_pdf(Path(folder), pictures.origin_name(paths.docling_json_path(root, book)))
@@ -2395,6 +2517,16 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--kind", default=CUSTOM, choices=(*VERSIONS, CUSTOM), help="a preset; with --settings, the settings decide")
     sp.add_argument("--settings", help='the settings, as JSON: {"kinds": [...], "readers": [...], "unread": false, "example_labels": false, "labels": false, "headings": "printed"} (sorting.Recipe)')
     sp.add_argument("--name", help="the file's name, without an ending; by default the books' names and the kind")
+    sp.add_argument("--layout", type=_layout_arg, default="plain", help=LAYOUT_HELP)
+    sp.add_argument("--pdfs", help=PDFS_HELP)
+
+    sp = add("preview", cmd_preview, "the first pages of one book's build, cut and laid out as export would, drawn as pictures beside the book's own pages")
+    sp.add_argument("--kind", default=CUSTOM, choices=(*VERSIONS, CUSTOM), help="a preset; with --settings, the settings decide")
+    sp.add_argument("--settings", help="the settings, as JSON (see export)")
+    sp.add_argument("--layout", type=_layout_arg, default="plain", help=LAYOUT_HELP)
+    sp.add_argument("--pdfs", help=PDFS_HELP)
+    sp.add_argument("--pages", type=int, default=3, choices=range(1, 9), metavar="1-8", help="pages to draw (3)")
+    sp.add_argument("--name", default="preview", help="the folder under the book's srd/preview the pictures are written in")
 
     sp = add("snips", cmd_snips, "a table locating each rule passage, value and keyword of one book or several, a line each, from their tag stores; no model")
     sp.add_argument("--with", dest="more", nargs="+", help="further books, put after the first in this order")
@@ -2418,7 +2550,9 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--pages", help="lay out only these pdf pages of the book, e.g. 9-60")
     sp.add_argument("--markdown", action="store_true", help="write one Markdown file and no PDF: needs no layout and no PDF library, and the written file is read back block by block")
     sp.add_argument("--redact", action="store_true", help="with --markdown: apply the book's stored redactions, and print each rewording with a footnote of its original with REDACTED over each listed name")
-    sp.add_argument("--columns", type=int, default=1, choices=(1, 2, 3), help="columns to an upright page of the PDF; a table too wide for a column is laid across the page, and the file is named for it")
+    sp.add_argument("--columns", type=int, choices=(1, 2, 3), help="columns to an upright page of the PDF; a table too wide for a column is laid across the page, and the file is named for it; by default 1, or the book's in its design")
+    sp.add_argument("--layout", type=_layout_arg, default="plain", help=LAYOUT_HELP)
+    sp.add_argument("--pdf-dir", help=f"with --layout book: a folder holding the book's PDF under the name Docling recorded (or set {paths.PDF_DIR_ENV})")
 
     sp = add("source", cmd_source, "write the book's source document: its flow as one Markdown file with a metadata line before each entry, a manifest of what is not printed, and a read-back")
     sp.add_argument("--outline-run", help="which collected outline run says what is left unread, when there are several")

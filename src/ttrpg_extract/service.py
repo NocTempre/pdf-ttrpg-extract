@@ -579,6 +579,12 @@ Runner = Callable[[str, str, Sequence[str]], int]
 """(book, stage, the command's arguments) -> its exit code."""
 
 
+PREVIEW_NAME = "build-tab"
+"""The folder under a book's srd/preview the Build tab's preview is drawn in."""
+PREVIEW_SECONDS = 300
+"""A preview is stopped when it takes longer."""
+
+
 class Service:
     """One pass over the inbox, and what is needed to make the next."""
 
@@ -602,8 +608,10 @@ class Service:
         self.builds_path = self.root / "_service" / "builds.json"
         self.builds: list[dict] = store.read_json(self.builds_path) if self.builds_path.exists() else []  # type: ignore[assignment]
         self.saved_path = self.root / "_service" / "saved-settings.json"
-        self.saved: dict[str, dict] = store.read_json(self.saved_path) if self.saved_path.exists() else {}  # type: ignore[assignment]
+        self.saved: dict[str, dict] = {n: self._kept(v) for n, v in (store.read_json(self.saved_path) if self.saved_path.exists() else {}).items()}  # type: ignore[union-attr]
         self.process: subprocess.Popen | None = None
+        self.show = self._show  # draws a preview, apart from the step that runs (D147)
+        self._previewing = threading.Lock()
         self.cutting = False
         self.twins: list[tuple[str, str, str, str]] = []  # files refused: name, the book they are, the book's own file, `copy` or `watermark` (D136)
         self.books: list[Book] = []
@@ -1104,10 +1112,22 @@ class Service:
             self.before.pop(book, None)
             self.control.change(lambda b=book: self.control.use.pop(b, None))
 
-    def save_settings(self, name: str, settings: object) -> None:
+    @staticmethod
+    def _kept(held: object) -> dict:
+        """What a name holds: {"settings", "layout"}. A name saved before it
+        held a layout (D145) is laid out plain."""
+        from .booklayout import PLAIN
+
+        if isinstance(held, Mapping) and isinstance(held.get("settings"), Mapping):
+            return {"settings": dict(held["settings"]), "layout": dict(held.get("layout") or PLAIN.settings())}
+        return {"settings": dict(held) if isinstance(held, Mapping) else {}, "layout": PLAIN.settings()}
+
+    def save_settings(self, name: str, settings: object, layout: object = None) -> None:
         """Keep a build's settings under a name the Build tab offers again: a
         reader of the owner's own, such as a class's SRD or what a domain's
-        holder reads, made of kinds, readers and subjects (D145)."""
+        holder reads, made of kinds, readers and subjects (D145), with how it
+        is laid out (D147; plain with the stored redactions, Markdown only)."""
+        from .booklayout import PLAIN, Settings
         from .sorting import Recipe
 
         name = " ".join(str(name).split())
@@ -1115,7 +1135,9 @@ class Service:
             raise ValueError("a name for settings is 1 to 60 characters")
         if not isinstance(settings, Mapping):
             raise ValueError("no settings were given")
-        self.saved = {**self.saved, name: Recipe.of(settings).settings()}
+        recipe = Recipe.of(settings)
+        laid = PLAIN if recipe.redact else Settings.of(layout)
+        self.saved = {**self.saved, name: {"settings": recipe.settings(), "layout": laid.settings()}}
         store.write_json(self.saved_path, self.saved)
 
     def forget_settings(self, name: str) -> None:
@@ -1123,10 +1145,13 @@ class Service:
         self.saved = {k: v for k, v in self.saved.items() if k != name}
         store.write_json(self.saved_path, self.saved)
 
-    def build(self, kind: str, books: Sequence[str], name: str = "", settings: Mapping | None = None) -> None:
+    def build(self, kind: str, books: Sequence[str], name: str = "", settings: Mapping | None = None, layout: Mapping | str | None = None) -> None:
         """Ask for one version of one or several books, by a preset's name or
-        by its settings (D140). A book whose passages are not sorted goes to
-        the top of the queue, and the build waits."""
+        by its settings (D140), laid out by `layout` (D147; plain when none,
+        and always plain with the stored redactions, which are Markdown only).
+        A book whose passages are not sorted, or that lacks what the layout
+        reads, goes to the top of the queue, and the build waits."""
+        from .booklayout import PLAIN, Settings
         from .sorting import APART, BUILDS, Recipe, preset_of, recipe_of
 
         known = {b.alias for b in self.books if b.alias}
@@ -1135,22 +1160,109 @@ class Service:
             raise ValueError("no such version")
         if not books or not all(isinstance(b, str) and b in known for b in books):
             raise ValueError("no book is picked, or one is not known")
-        held = None
+        held, laid = None, None
         if kind not in APART:
             recipe = Recipe.of(settings) if settings is not None else recipe_of(kind)
-            kind, held = preset_of(recipe), recipe.settings()
+            kind, held, laid = preset_of(recipe), recipe.settings(), (PLAIN if recipe.redact else Settings.of(layout)).settings()
         base = re.sub(r"[^a-z0-9]+", "-", (str(name) or "-".join(self.label(b) for b in books)).lower()).strip("-")[:60].strip("-") or "build"
         ident = f"{base}-{kind}"
-        if any(b["id"] == ident and (b["books"] != books or self.settings_of(b) != held) for b in self.builds):  # two books of one title, or one name given twice: a build replaces only its own
-            told = " ".join(books) + (json.dumps(held, sort_keys=True) if kind == "custom" else "")
+        if any(b["id"] == ident and (b["books"] != books or self.settings_of(b) != held or self._laid(b) != laid) for b in self.builds):  # two books of one title, or one name given twice: a build replaces only its own
+            told = " ".join(books) + (json.dumps(held, sort_keys=True) if kind == "custom" else "") + (json.dumps(laid, sort_keys=True) if laid and laid != PLAIN.settings() else "")
             ident = f"{base[:52].strip('-')}-{hashlib.sha256(told.encode()).hexdigest()[:6]}-{kind}"
-        self.builds = [*(b for b in self.builds if b["id"] != ident), {"id": ident, "kind": kind, "books": books, "settings": held, "state": "waiting", "why": "", "files": []}]
+        self.builds = [*(b for b in self.builds if b["id"] != ident), {"id": ident, "kind": kind, "books": books, "settings": held, "layout": laid, "state": "waiting", "why": "", "files": []}]
         store.write_json(self.builds_path, self.builds)
-        late = [b for b in books if self.unsorted(b, kind, held)]
+        late = [b for b in books if self.unsorted(b, kind, held) or self.unlaid(b, laid)]
         if late:
             self.control.ask("include", late, known)
             self.control.ask("first", late, known)
         self.control.wake.set()
+
+    @staticmethod
+    def layout_of(build: Mapping) -> dict | None:
+        """How a build is laid out (D147); one asked for before a build held
+        it is plain, and a TiddlyWiki has none. A layout this program no
+        longer takes raises ValueError."""
+        from .booklayout import Settings
+        from .sorting import APART
+
+        return None if build["kind"] in APART else Settings.of(build.get("layout")).settings()
+
+    @staticmethod
+    def _laid(build: Mapping) -> dict | None:
+        """`layout_of`, or what is held when this program no longer takes it."""
+        try:
+            return Service.layout_of(build)
+        except ValueError:
+            return build.get("layout")
+
+    def unlaid(self, book: str, layout: Mapping | None) -> str:
+        """Why a book cannot be laid out so yet, or '': its design is read by
+        the stream step, and its pictures cropped by the source step."""
+        if not layout:
+            return ""
+        if layout.get("design") == "book" and not stream.finished(paths.stream_dir(self.root, book), paths.blocks_path(self.root, book)):
+            failed = self._failed(book).get("stream")
+            return f"its design is not read: the stream step stopped: {failed['why']}" if failed else "its design is not read yet: the stream step reads it"
+        if layout.get("art") == "kept" and not (paths.source_dir(self.root, book) / "assets" / "pictures.json").exists():
+            failed = self._failed(book).get("source")
+            return f"its pictures are not cropped: the source step stopped: {failed['why']}" if failed else "its pictures are not cropped yet: the source step crops them"
+        return ""
+
+    def preview(self, book: str, kind: str, settings: Mapping | None = None, layout: Mapping | str | None = None) -> dict:
+        """The first pages of one book's build by these settings, drawn as
+        pictures beside the book's own pages, by a command of its own, one at
+        a time and apart from the step that runs (D147). A book that is not
+        ready is said so; nothing is queued for a preview."""
+        from urllib.parse import quote
+
+        from .booklayout import Settings
+        from .sorting import APART, PRESETS, Recipe, preset_of, recipe_of
+
+        known = {b.alias: b for b in self.books if b.alias}
+        if book not in known:
+            raise ValueError("no book is picked, or one is not known")
+        if kind not in (*PRESETS, "custom"):
+            raise ValueError("a TiddlyWiki or the rule snips have no pages to preview" if kind in APART else "no such version")
+        recipe = Recipe.of(settings) if settings is not None else recipe_of(kind)
+        if recipe.redact:
+            raise ValueError("a build with the stored redactions is Markdown only: it has no pages to preview")
+        kind, held, laid = preset_of(recipe), recipe.settings(), Settings.of(layout).settings()
+        if why := self.unsorted(book, kind, held) or self.unlaid(book, laid):
+            raise ValueError(f"{self.label(book)}: {why}")
+        if not self._previewing.acquire(blocking=False):
+            raise ValueError("a preview is being drawn; ask again when it is shown")
+        home = paths.srd_dir(self.root, book) / "preview" / PREVIEW_NAME
+        try:
+            (home / "preview.json").unlink(missing_ok=True)
+            code = self.show(book, [
+                "preview", "--book", book, "--kind", kind, *(["--settings", json.dumps(held)] if kind == "custom" else []),
+                "--layout", json.dumps(laid), "--pdfs", json.dumps({book: str(known[book].pdf)}), "--name", PREVIEW_NAME,
+            ])
+        finally:
+            self._previewing.release()
+        said = home / "preview.json"
+        if code != EXIT_OK or not said.is_file():
+            raise ValueError(self._why(book, "preview", EXIT_REFUSED if code is None else code))
+        found: dict = store.read_json(said)  # type: ignore[assignment]
+        at, stamp = f"/files/{quote(book)}/srd/preview/{PREVIEW_NAME}/", said.stat().st_mtime_ns  # a new preview is a new address, never one the browser holds
+        return {
+            "book": book, "pages": [f"{at}{n}?v={stamp}" for n in found["pages"]], "sources": [f"{at}{n}?v={stamp}" if n else None for n in found["sources"]],
+            "why_no_source": found["why_no_source"], "nodes": found["nodes"], "of": found["of"], "clean": found["clean"], "seconds": found["seconds"],
+        }
+
+    def _show(self, book: str, arguments: Sequence[str]) -> int | None:
+        """A preview's command, with its own log and a time it must end by; None when it was stopped for taking longer."""
+        log = self._log(book, "preview")
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "w", encoding="utf-8") as fh:
+            try:
+                return subprocess.run(
+                    [sys.executable, "-X", "utf8", "-m", "ttrpg_extract.cli", "--data-dir", str(self.root), *arguments],
+                    stdout=fh, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUNBUFFERED": "1"}, timeout=PREVIEW_SECONDS, check=False,
+                ).returncode
+            except subprocess.TimeoutExpired:
+                fh.write(f"REFUSED: the preview took longer than {PREVIEW_SECONDS} s and was stopped\n")
+                return None
 
     @staticmethod
     def settings_of(build: Mapping) -> dict | None:
@@ -1183,11 +1295,14 @@ class Service:
 
     def _build(self) -> None:
         """Make each version asked for whose books are ready."""
+        from .booklayout import PLAIN
+
         for one in [b for b in self.builds if b["state"] == "waiting"]:
             if self.control.paused:
                 return
             try:
-                one["why"] = self.halt() or "; ".join(f"{b}: {why}" for b in one["books"] if (why := self.unsorted(b, one["kind"], self.settings_of(one))))
+                laid = self.layout_of(one)
+                one["why"] = self.halt() or "; ".join(f"{b}: {why}" for b in one["books"] if (why := self.unsorted(b, one["kind"], self.settings_of(one)) or self.unlaid(b, laid)))
             except ValueError as error:  # settings this program no longer takes
                 one.update(state="stopped", why=f"its settings: {error}")
                 store.write_json(self.builds_path, self.builds)
@@ -1203,6 +1318,8 @@ class Service:
                     code = self.run("_exports", stage, [stage, "--book", first, *with_more, "--name", one["id"]])
                 else:
                     held = ["--settings", json.dumps(self.settings_of(one))] if one["kind"] == "custom" else []
+                    held += ["--layout", json.dumps(laid)] if laid and laid != PLAIN.settings() else []
+                    held += ["--pdfs", json.dumps({b.alias: str(b.pdf) for b in self.books if b.alias in one["books"]})] if laid and laid["design"] == "book" else []
                     code = self.run("_exports", "export", ["export", "--book", first, *with_more, "--kind", one["kind"], *held, "--name", one["id"]])
             except CutShort:
                 one["why"] = "stopped by you; build it again when you want it"

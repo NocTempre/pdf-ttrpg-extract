@@ -147,6 +147,43 @@ def _line_box(words: Sequence[audit.Word]) -> audit.Box:
     return (min(w[0][0] for w in words), min(w[0][1] for w in words), max(w[0][2] for w in words), max(w[0][3] for w in words))
 
 
+def page_painted(cal: Calibration, pdf_path: Path, page_no: int, dpi: int = 72):
+    """(the whole page drawn at `dpi` with every purchaser's line painted
+    out, lines painted, '') or (None, 0, why not): the PDF must be the one the
+    book was extracted from, and a page where a line holding one is left
+    unpainted is not drawn. The lines are found as a crop finds them: the
+    extraction's blocks that hold one, and the page's own text lines."""
+    from PIL import ImageDraw  # lazy, with pypdfium2
+
+    pdf = audit._Pdf(pdf_path)
+    try:
+        fp = cal.book.fingerprint
+        if pdf.page_count != fp.page_count or pdf.title != fp.title:
+            return None, 0, "the PDF is not the one the book was extracted from"
+        size = cal.book.page_sizes.get(page_no)
+        why = "the extraction holds no size for the page" if size is None else pdf.unusable(page_no, size, moved=True)
+        if why:
+            return None, 0, why
+        words = pdf.words(page_no, size[1], pdf.origin(page_no))
+        stamps = gates.stamp_lines(cal)
+        paint = _stamped_boxes(cal, stamps).get(page_no, []) + stamped_lines(stamps, words)
+        left = [w for w in words if not audit.is_covered(w[0], paint)]
+        if stamps and any(gates.stamps_in(stamps, " ".join(w[1] for w in line)) for line in audit.reading_lines(left)):
+            return None, 0, "a purchaser's line on the page could not be painted out"
+        page = pdf._doc[page_no - 1]
+        try:
+            image = page.render(scale=dpi / 72.0).to_pil().convert("RGB")
+        finally:
+            page.close()
+        scale, pad = dpi / 72.0, audit.MASK_PAD
+        draw = ImageDraw.Draw(image)
+        for x0, top, x1, bottom in paint:
+            draw.rectangle([math.floor((x0 - pad) * scale), math.floor((top - pad) * scale), math.ceil((x1 + pad) * scale), math.ceil((bottom + pad) * scale)], fill=_MASK_RGB)
+        return image, len(paint), ""
+    finally:
+        pdf.close()
+
+
 def crop_all(
     cal: Calibration, pdf_path: Path, groups: Iterable[Sequence[str]], out_dir: Path, dpi: int = DPI,
     layers: Mapping[str, Sequence[str]] | None = None, whole: Mapping[str, str] | None = None,
@@ -290,12 +327,7 @@ def _layers(cal: Calibration, pdf, wanted: Mapping[str, Sequence[str]], out_dir:
     page shows it, with what is clear in it. One the page prints turned is
     turned back with the crop. No words are in them. A JPEG is written as a
     JPEG, any other as a PNG (D131)."""
-    from PIL import Image
-
     from . import stream
-
-    flips = {2: Image.Transpose.FLIP_LEFT_RIGHT, 3: Image.Transpose.ROTATE_180, 4: Image.Transpose.FLIP_TOP_BOTTOM, 5: Image.Transpose.TRANSPOSE,
-             6: Image.Transpose.ROTATE_270, 7: Image.Transpose.TRANSVERSE, 8: Image.Transpose.ROTATE_90}
 
     on: dict[int, list[str]] = {}
     for pid, idents in wanted.items():
@@ -314,17 +346,7 @@ def _layers(cal: Calibration, pdf, wanted: Mapping[str, Sequence[str]], out_dir:
                     ident = stream.picture_id(obj)
                     if ident in drawn or not any(ident in wanted[p] for p in pids):
                         continue
-                    shown = obj.get_bitmap(render=True, scale_to_original=True).to_pil()
-                    w, h = shown.size
-                    # pdfium leaves a picture's outermost pixels part clear where they fall between the page's;
-                    # one with clear pixels inside is cut out by a mask.
-                    masked = shown.mode == "RGBA" and w > 4 and h > 4 and shown.crop((2, 2, w - 2, h - 2)).getchannel("A").getextrema()[0] < 255
-                    way = stream.placed_as(stream._times(obj.get_matrix().get(), at))
-                    if not masked and way:
-                        shown = obj.get_bitmap(render=False).to_pil().convert("RGB")
-                        if way in flips:
-                            shown = shown.transpose(flips[way])
-                    drawn[ident] = (shown, obj.get_filters(skip_simple=True))
+                    drawn[ident] = (alone(obj, at), obj.get_filters(skip_simple=True))
                 except Exception:  # a picture pdfium cannot draw costs only itself  # noqa: BLE001
                     continue
             for pid in pids:
@@ -350,6 +372,32 @@ def _layers(cal: Calibration, pdf, wanted: Mapping[str, Sequence[str]], out_dir:
             textpage.close()
             page.close()
     return out
+
+
+def alone(obj, at):
+    """One picture of a page as the page shows it, and nothing else of the
+    page: the PDF's own pixels decoded by pdfium (a CMYK JPEG is not shown
+    inverted), turned or mirrored as the page puts it; one cut out by a mask,
+    or set slanted, drawn by pdfium with what is clear in it. `at` is the
+    matrix of the forms it stands in (`stream.objects`). No text of the page
+    is drawn into it."""
+    from PIL import Image
+
+    from . import stream
+
+    flips = {2: Image.Transpose.FLIP_LEFT_RIGHT, 3: Image.Transpose.ROTATE_180, 4: Image.Transpose.FLIP_TOP_BOTTOM, 5: Image.Transpose.TRANSPOSE,
+             6: Image.Transpose.ROTATE_270, 7: Image.Transpose.TRANSVERSE, 8: Image.Transpose.ROTATE_90}
+    shown = obj.get_bitmap(render=True, scale_to_original=True).to_pil()
+    w, h = shown.size
+    # pdfium leaves a picture's outermost pixels part clear where they fall between the page's;
+    # one with clear pixels inside is cut out by a mask.
+    masked = shown.mode == "RGBA" and w > 4 and h > 4 and shown.crop((2, 2, w - 2, h - 2)).getchannel("A").getextrema()[0] < 255
+    way = stream.placed_as(stream._times(obj.get_matrix().get(), at))
+    if not masked and way:
+        shown = obj.get_bitmap(render=False).to_pil().convert("RGB")
+        if way in flips:
+            shown = shown.transpose(flips[way])
+    return shown
 
 
 def stitch(cal: Calibration, group: Sequence[str], cuts: Sequence, dpi: int):
