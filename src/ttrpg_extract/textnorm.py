@@ -151,12 +151,12 @@ def keyed(text: str) -> Keyed:
     return "".join(letters), frozenset(edges)
 
 
-def holds_words(haystack: str | Keyed, needle: str | Keyed) -> bool:
+def holds_words(haystack: str | Keyed, needle: str | Keyed, plural: bool = True) -> bool:
     """True when `needle`'s words stand in `haystack` whole and in order:
     spaces and signs between them aside, but starting where a word of the
-    haystack starts and ending where one ends, or where a plural's "s" or
-    "es" ends it: an index's "Vorl, Grey" names "grey vorls". "gate" is not
-    in "investigate". An empty needle is never held."""
+    haystack starts and ending where one ends, or, unless `plural` is False,
+    where a plural's "s" or "es" ends it: an index's "Vorl, Grey" names "grey
+    vorls". "gate" is not in "investigate". An empty needle is never held."""
     have, edges = keyed(haystack) if isinstance(haystack, str) else haystack
     want = (keyed(needle) if isinstance(needle, str) else needle)[0]
     if not want:
@@ -164,7 +164,7 @@ def holds_words(haystack: str | Keyed, needle: str | Keyed) -> bool:
     start = have.find(want)
     while start >= 0:
         end = start + len(want)
-        if start in edges and (end in edges or (have[end : end + 1] == "s" and end + 1 in edges) or (have[end : end + 2] == "es" and end + 2 in edges)):
+        if start in edges and (end in edges or plural and ((have[end : end + 1] == "s" and end + 1 in edges) or (have[end : end + 2] == "es" and end + 2 in edges))):
             return True
         start = have.find(want, start + 1)
     return False

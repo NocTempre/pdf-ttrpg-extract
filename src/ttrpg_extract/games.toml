@@ -1,0 +1,115 @@
+# Each game's notation: how its stat lines and the rules it writes into prose
+# are printed. A game's generic notation, never a book's words (D149, R7-B).
+#
+# [games.NAME]
+#   needs  = how many different fields a passage must print to be a stat line
+#   fields = label -> pattern of the label with the form of its value
+#   marks  = kind -> pattern of the game's rules written into running prose
+#   cut    = words that may stand in a bracket beside marks and still be cut
+#            with them (a page reference: `(CR pg 55)`)
+#   keep   = patterns of what else a layout sets on one line, unbroken, in a
+#            stat line set in (each field's label and value always are)
+#   concepts = concept -> pattern: what a stat stands for, in words every game
+#            shares, so that a block of one game is known to stand for what a
+#            block of another prints (armour, hits, attack, move, abilities,
+#            alignment, level)
+#
+# Fields two games share (AC, ATK, AL) count for both, so `needs` is set above
+# what the shared ones alone reach. Patterns are Python regular expressions.
+
+[games.shadowdark]
+needs = 4
+cut = ["pg", "page", "p"]
+
+keep = ['\([^()]{1,24}\)']
+
+[games.shadowdark.fields]
+AC = '\bAC\s*\d'
+HP = '\bHP\s*\d'
+ATK = '\bATK\s+\S'
+MV = '\bMV\s+(?:near|far|close|double|triple|none|\d)'
+S = '\bS\s*[+\-−–]\s*\d'
+D = '\bD\s*[+\-−–]\s*\d'
+C = '\bC\s*[+\-−–]\s*\d'
+I = '\bI\s*[+\-−–]\s*\d'
+W = '\bW\s*[+\-−–]\s*\d'
+Ch = '\bCh\s*[+\-−–]\s*\d'
+AL = '\bAL\s*[LNC]\b'
+LV = '\bLV\s*\d'
+
+[games.shadowdark.marks]
+difficulty = '\bDC\s*\d+'
+ability = '\b(?:STR|DEX|CON|INT|WIS|CHA)\b'
+advantage = '\b(?:DIS)?ADV\b'
+range = '\((?:near|far|close|double near)\)'
+rulebook = '\bCR\s*pg\.?\s*\d+'
+
+[games.shadowdark.concepts]
+armour = '\bAC\s*\d'
+hits = '\bHP\s*\d'
+attack = '\bATK\s+\S'
+move = '\bMV\s+\S'
+abilities = '\b(?:S|D|C|I|W|Ch)\s*[+\-−–]\s*\d'
+alignment = '\bAL\s*[LNC]\b'
+level = '\bLV\s*\d'
+
+[games.acks]
+needs = 4
+cut = []
+
+keep = ['\([^()]{1,24}\)']
+
+[games.acks.fields]
+Spd = '\bSpd\s*\d'
+AC = '\bAC\s*\d'
+HD = '\bHD\s*\d'
+hp = '\bhp\s*\d'
+ATK = '\bATK\s*\d'
+D = '\bD\s*\d+\s*d\s*\d'
+Save = '\bSave\s*[A-Z]{1,2}\s*\d'
+ML = '\bML\s*[+\-−–]?\s*\d'
+AL = '\bAL\s*(?:[LNC]\b|Lawful|Neutral|Chaotic)'
+XP = '\bXP\s*\d'
+
+[games.acks.marks]
+
+[games.acks.concepts]
+armour = '\bAC\s*\d'
+hits = '\b(?:hp|HD)\s*\d'
+attack = '\bATK\s*\d|\bD\s*\d+\s*d\s*\d'
+move = '\bSpd\s*\d'
+abilities = '\b(?:STR|INT|WIL|WIS|DEX|CON|CHA)\s*\d'
+alignment = '\bAL\s*(?:[LNC]\b|Lawful|Neutral|Chaotic)'
+level = '\bLevel\s*\d+\b|\b\d+(?:st|nd|rd|th)\s+Level\b'
+
+[games.ose]
+needs = 4
+cut = ["p", "page"]
+
+keep = ['\([^()]{1,24}\)']
+
+[games.ose.fields]
+AC = '\bAC\s*-?\d+\s*\[\d+\]'
+HD = '\bHD\s*\d'
+Att = '\bAtt\s+\S'
+THAC0 = '\bTHAC0\s*\d'
+MV = "\\bMV\\s*\\d+'"
+SV = '\bSV\s*D\s*\d'
+ML = '\bML\s*\d'
+AL = '\bAL\s*(?:Lawful|Neutral|Chaotic)'
+XP = '\bXP\s*\d'
+NA = '\bNA\s*\d'
+TT = '\bTT\s*[A-Z]'
+
+[games.ose.marks]
+save = '\bsave\s+versus\s+(?:death|wands|paralysis|breath|spells)'
+thac0 = '\bTHAC0\b'
+
+[games.ose.concepts]
+armour = '\bAC\s*-?\d'
+hits = '\bHD\s*\d|\bhp\s*\d'
+attack = '\bAtt\s+\S|\bTHAC0\s*\d'
+move = "\\bMV\\s*\\d"
+abilities = '\b(?:STR|INT|WIS|DEX|CON|CHA)\s*\d'
+alignment = '\bAL\s*(?:Lawful|Neutral|Chaotic)'
+level = '\bLevel\s*\d+\b|\b\d+(?:st|nd|rd|th)\s+Level\b'

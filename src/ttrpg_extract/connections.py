@@ -50,6 +50,8 @@ PRESETS = (
     {"name": "OpenAI", "kind": "openai", "url": "https://api.openai.com/v1", "own": False},
     {"name": "OpenRouter", "kind": "openai", "url": "https://openrouter.ai/api/v1", "own": False},
     {"name": "Google Gemini", "kind": "openai", "url": "https://generativelanguage.googleapis.com/v1beta/openai", "own": False},
+    {"name": "Groq", "kind": "openai", "url": "https://api.groq.com/openai/v1", "own": False},
+    {"name": "xAI", "kind": "openai", "url": "https://api.x.ai/v1", "own": False},
     {"name": "Ollama", "kind": "openai", "url": "http://ADDRESS:11434/v1", "own": True},
     {"name": "llama.cpp", "kind": "openai", "url": "http://ADDRESS:8080/v1", "own": True},
     {"name": "LM Studio", "kind": "openai", "url": "http://ADDRESS:1234/v1", "own": True},
@@ -58,6 +60,32 @@ PRESETS = (
     {"name": "Another OpenAI-compatible API", "kind": "openai", "url": "https://", "own": False},
 )
 """What the page offers to start from. `own`: an answer costs nothing beyond the machine or the plan."""
+
+KEY_SHAPES = (("sk-ant-", "Anthropic, another account"), ("sk-or-", "OpenRouter"), ("AIza", "Google Gemini"), ("gsk_", "Groq"), ("xai-", "xAI"), ("sk-", "OpenAI"))
+"""How a key begins -> the preset it is most likely for, the first that fits.
+Only the page reads it, to offer that preset when a key is pasted; the key
+itself is never sent anywhere to be recognised. "sk-" alone is taken last,
+since several providers use it."""
+
+OPTIONS = {
+    "anthropic": {"way": "batch", "efforts": ("low", "medium", "high", "xhigh", "max"), "plan": False,
+                  "says": "Sent as batches, at half price, and answered within a day, mostly within the hour."},
+    "openai": {"way": "turns", "efforts": (), "plan": False,
+               "says": "Asked one request at a time and stored as each answer comes."},
+    "claude-code": {"way": "turns", "efforts": (), "plan": True,
+                    "says": "Runs the claude program with the plan it is signed in to, and uses up that plan's limits."},
+}
+"""What a kind of connection offers a task, read by the page in place of
+assuming Anthropic: how requests go (`batch` or `turns`), the efforts a
+model there can be asked at (none: the model's own), and whether answers use
+up a plan rather than cost by the token. The service does not yet send an
+effort: every run is at the model's own default."""
+
+
+def preset_of_key(key: str) -> dict | None:
+    """The preset a key most likely belongs to, by how it begins, or None."""
+    name = next((n for start, n in KEY_SHAPES if key.strip().startswith(start)), None)
+    return next((p for p in PRESETS if p["name"] == name), None)
 
 PLAN_MODELS = ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5")
 
@@ -231,10 +259,20 @@ def serves(c: Connection, http: tagger.HttpCall | None = None) -> list[str]:
     return sorted({str(m["id"]) for m in rows if isinstance(m, dict) and m.get("id")}) if isinstance(rows, list) else []
 
 
+NO_IMAGES = (
+    "Claude Code is given each request as text, and this step's requests carry the page's picture; "
+    "nothing was asked. Pick a model on the Anthropic API or on a server that reads pictures"
+)
+
+
 class ClaudeCodeTagger:
     """Asks the Claude Code program, one run a request, with no tools, no
     files and none of its owner's settings. It answers on whatever sign-in it
-    holds; an API key in the environment is taken out, since it would go first."""
+    holds; an API key in the environment is taken out, since it would go first.
+    A request that carries a page image is not asked (`NO_IMAGES`)."""
+
+    takes_images = False
+    """Read by a command before it writes a run: a run of requests with pictures is refused there."""
 
     def __init__(self, model: str, *, spec: tagger.PromptSpec, at_once: int = 1, timeout: float = 900.0, run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> None:
         self.model, self.spec, self.at_once, self.timeout, self._run = model, spec, at_once, timeout, run
@@ -285,6 +323,10 @@ class ClaudeCodeTagger:
 
         left, out, total = list(requests), [], {}
         self.down, self.last_usage = {}, total
+        if any(r.image is not None for r in left):
+            # The program is given the request as text on its input; how it would take a picture there is not tried, so none is dropped silently.
+            self.down["claude"] = NO_IMAGES
+            return ()
         with ThreadPoolExecutor(self.at_once) as pool:
             while left and not self.down and not (stop and stop()):
                 now, left = left[: self.at_once], left[self.at_once :]

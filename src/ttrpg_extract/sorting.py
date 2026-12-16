@@ -98,6 +98,7 @@ class Recipe:
     only: str = ""
     subjects: frozenset[str] = frozenset()
     redact: bool = False
+    compact: bool = False
 
     def problem(self) -> str:
         """Why these settings make no build, or ''."""
@@ -111,6 +112,8 @@ class Recipe:
             return f"the heading rule is one of: {', '.join(HEADING_RULES)}"
         if any(not textnorm.keyed(s)[0] or len(s) > 60 for s in self.subjects):
             return "a subject is a word or a few, with a letter or a figure, of 60 characters at most"
+        if self.compact and self.redact:
+            return "terse lines are not redacted: a redaction is made for the book's words, which the lines replace"
         return ""
 
     def settings(self) -> dict:
@@ -126,8 +129,8 @@ class Recipe:
         if not all(isinstance(held.get(k, ()), (list, tuple)) for k in ("kinds", "readers", "subjects")):
             raise ValueError("kinds, readers and subjects are lists")
         made = cls(**{k: frozenset(" ".join(str(x).split()) for x in v) if k == "subjects" else frozenset(v) if k in ("kinds", "readers") else v for k, v in held.items()})
-        if not all(isinstance(getattr(made, k), bool) for k in ("unread", "example_labels", "labels", "redact")) or not isinstance(made.only, str) or not all(isinstance(x, str) for x in (*made.kinds, *made.readers)):
-            raise ValueError("unread, example_labels and labels are true or false, and only is words")
+        if not all(isinstance(getattr(made, k), bool) for k in ("unread", "example_labels", "labels", "redact", "compact")) or not isinstance(made.only, str) or not all(isinstance(x, str) for x in (*made.kinds, *made.readers)):
+            raise ValueError("unread, example_labels, labels, redact and compact are true or false, and only is words")
         if why := made.problem():
             raise ValueError(why)
         return made
@@ -153,6 +156,8 @@ PRESETS: Mapping[str, Preset] = {
                       Recipe(kinds=frozenset(KINDS) - {"front"}, readers=frozenset({"judge", "spoiler"}))),
     "lore": Preset("Lore: the setting with no rules, spoilers and the judge's lore with it",
                    Recipe(kinds=frozenset({"lore"}), readers=_ALL_READERS, example_labels=True, headings="under", only="this build holds lore only")),
+    "ultra": Preset("Ultra-lite: the player's rules said in terse lines, with no examples, no lore and nothing for the judge",
+                    Recipe(kinds=frozenset({"rule"}), readers=frozenset({"anyone"}), example_labels=True, labels=True, headings="walls", compact=True)),
 }
 """The named versions, each a recipe (D139)."""
 
@@ -172,7 +177,7 @@ def describe(recipe: Recipe) -> str:
         return PRESETS[name].title
     readers = "every reader" if recipe.readers == set(READERS) else " and ".join(r for r in READERS if r in recipe.readers)
     about = (f"; only under headings naming {', '.join(sorted(recipe.subjects, key=str.casefold))}" if recipe.subjects else "") + (
-        "; with the setting's names taken out, as Markdown" if recipe.redact else "")
+        "; with the setting's names taken out, as Markdown" if recipe.redact else "") + ("; said in terse lines" if recipe.compact and preset_of(replace(recipe, subjects=frozenset())) == CUSTOM else "")
     if (name := preset_of(replace(recipe, subjects=frozenset(), redact=False))) != CUSTOM:
         return PRESETS[name].title + about
     return f"Own settings: {', '.join(k for k in KINDS if k in recipe.kinds)}, for {readers}" + (", with what no answer covers" if recipe.unread else "") + about

@@ -762,6 +762,28 @@ def cmd_ties(args: argparse.Namespace, root: Path) -> int:
     return _locate(args, root, modelties, paths.ties_dir, "ties", "tie", "ties")
 
 
+def cmd_fixes(args: argparse.Namespace, root: Path) -> int:
+    """The LLM corrections step (D150): each page with a finding, shown as its
+    blocks, its OCR lines, its picture and the book's own words, and the
+    repairs a model proposes there, checked. Corrections cover every block,
+    so the outline's unread parts are read too. Nothing is written to a profile."""
+    from . import modelfixes
+
+    args.read_all = True
+    return _locate(args, root, modelfixes.bound(root), paths.fixes_dir, "fixes", "corrections", "the LLM corrections")
+
+
+def cmd_depicts(args: argparse.Namespace, root: Path) -> int:
+    """What each picture shows (D153): each picture of the flow, shown as its
+    crop and its captions, and the kinds and subject words a model gives,
+    checked for their form. A picture is no passage the outline leaves
+    unread, so every one is read."""
+    from . import modeldepicts
+
+    args.read_all = True
+    return _locate(args, root, modeldepicts.bound(root), paths.depicts_dir, "depicts", "picture", "what the pictures show", unit="picture(s)")
+
+
 def cmd_sort(args: argparse.Namespace, root: Path) -> int:
     from . import sorting
 
@@ -807,19 +829,36 @@ def _ready_to_cut(root: Path, book: str, recipe, layout) -> tuple[tuple | None, 
             return None, f"{book}: {said if redactions is None else 'it has no stored redaction (srd-redact stores one)'}"
     elif why := booklayout.unready(cal, root, layout):  # a setting with no data behind it refuses (D147)
         return None, f"{book}: {why}"
-    return (book, cal, found, run, readings, inks, redactions), ""
+    compaction = None
+    if recipe.compact:  # terse lines come from a stored, verified run, or the build is refused (D148)
+        from . import compact
+
+        compaction, said = compact.stored(root, cal)
+        if compaction is None:
+            return None, f"{book}: {said}"
+        if compaction.read is None:  # every section would print the book's words under a title that says terse lines
+            return None, f"{book}: its terse lines (run {compaction.run}) are not read again yet (`reread`)"
+    return (book, cal, found, run, readings, inks, redactions, compaction), ""
 
 
-def _cut_composed(root: Path, cal: Calibration, found, readings, inks, recipe):
-    """(the cut, its composition, nodes printed, the composition mended): what
-    an export and its preview both lay out, the same way."""
+def _cut_composed(root: Path, cal: Calibration, found, readings, inks, recipe, compaction=None):
+    """(the cut, its composition, nodes printed, the composition mended, the
+    terse lines put in or None): what an export and its preview both lay
+    out, the same way. Terse lines go in before mending (D148)."""
     from . import sorting, srd
 
     unread, _note = _outline_unread(root, cal.book.book, cal, None)
     made = sorting.cut(cal, found, recipe, readings, _sections(root, cal.book.book, cal) if recipe.subjects else None)
     comp = srd.compose(cal, unread or {}, made.cut, inks)
     _say(srd.render_composition(comp))
-    return made, comp, len(comp.nodes), srd.mend(cal, comp)
+    terse = None
+    if compaction is not None:
+        from . import compact
+
+        terse = compact.apply(cal, comp, made.cut, compaction)
+        _say(compact.render_applied(compaction, terse))
+        comp = terse.comp
+    return made, comp, len(comp.nodes), srd.mend(cal, comp), terse
 
 
 def cmd_preview(args: argparse.Namespace, root: Path) -> int:
@@ -843,9 +882,9 @@ def cmd_preview(args: argparse.Namespace, root: Path) -> int:
     if ready is None:
         _say(f"REFUSED: {why}; nothing was drawn")
         return EXIT_REFUSED
-    book, cal, found, run, readings, inks, _redactions = ready
+    book, cal, found, run, readings, inks, _redactions, compaction = ready
     began = time.monotonic()
-    _made, _comp, _printed, mended = _cut_composed(root, cal, found, readings, inks, recipe)
+    _made, _comp, _printed, mended, _terse = _cut_composed(root, cal, found, readings, inks, recipe, compaction)
     if not mended.comp.nodes:
         _say(f"REFUSED: {book}: nothing is left to print in this version; nothing was drawn")
         return EXIT_REFUSED
@@ -906,11 +945,14 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
         return EXIT_REFUSED
     out.mkdir(parents=True, exist_ok=True)
     counted, worst, texts, sheets, notes = {}, EXIT_OK, [], [], 0
-    for book, cal, found, run, readings, inks, redactions in ready:
+    for book, cal, found, run, readings, inks, redactions, compaction in ready:
         _say(f"-- {book}: {args.kind}{', ' + layout.describe() if layout.describe() else ''}, by {run if found is not None else 'stored readings only'}")
-        made, comp, printed, mended = _cut_composed(root, cal, found, readings, inks, recipe)
+        made, comp, printed, mended, terse = _cut_composed(root, cal, found, readings, inks, recipe, compaction)
         comp, one = mended.comp, argparse.Namespace(**{**vars(args), "book": book, "columns": None, "examples_stay": "example" in recipe.kinds})
         counted[book] = {"run": run if found is not None else None, "flow": comp.flow, "printed": printed, "left_out": dict(Counter(comp.left_out.values()).most_common()), "stale": made.stale}
+        if terse is not None:
+            counted[book]["terse"] = {"run": compaction.run, "read_again": compaction.reread_run or None, "sections": terse.terse, "in_the_books_words": dict(terse.book_words),
+                                      "lines": terse.lines, "lines_withheld": terse.lines_withheld, "letters": list(terse.letters)}
         if not comp.nodes:
             _say(f"{book}: nothing is left to print in this version")
             continue
@@ -957,7 +999,7 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
 def cmd_wiki(args: argparse.Namespace, root: Path) -> int:
     """A TiddlyWiki of one book or several, cross-linked within them, from
     their source documents and their matched contents and index."""
-    from . import naming, sourcedoc, wiki
+    from . import abbreviations, naming, snips, sourcedoc, wiki
 
     books, ready = list(dict.fromkeys([args.book, *(args.more or ())])), []
     for book in books:  # all of them are looked at before anything is written
@@ -974,8 +1016,16 @@ def cmd_wiki(args: argparse.Namespace, root: Path) -> int:
         nav = store.read_json(found) if found.exists() else None
         if nav is not None and nav.get("extraction") != cal.book.extraction_id:
             nav = None
+        found = paths.abbreviations_path(root, book)
+        short = store.read_json(found) if found.exists() else None
+        if short is not None and (short.get("version") != abbreviations.VERSION or short.get("extraction") != cal.book.extraction_id):
+            short = None
+        items, _ = snips.load(root, book, cal)  # a book without a tag store is built without its keywords
+        keywords = None if items is None else [
+            {k: r[k] for k in ("text", "block", "basis", "folio")}
+            for r in snips.rows(snips.Book(book, naming.labelled(root, book), cal, items, nav, _sections(root, book, cal))).rows if r["what"] == "keyword"]
         _say(f"-- {book}: read")
-        ready.append(wiki.Book(book, naming.labelled(root, book), cal, entries, written.parent, nav))
+        ready.append(wiki.Book(book, naming.labelled(root, book), cal, entries, written.parent, nav, short, keywords))
     out, name = paths.exports_dir(root), args.name or f"{'-'.join(books)[:60]}-wiki"
     if name != Path(name).name or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
         _say("REFUSED: a name holds small letters, figures and hyphens only")
@@ -995,7 +1045,7 @@ def cmd_wiki(args: argparse.Namespace, root: Path) -> int:
         _say(f"wiki written: {out / f'{name}.html'}, to open in a browser, and its tiddlers alone in {name}.tiddlers.json")
     else:
         _say(f"wiki written: {out / f'{name}.tiddlers.json'}; import it into a TiddlyWiki. No HTML file: TiddlyWiki's empty file is not at {empty} (deploy/install.sh fetches it)")
-    store.write_json(out / f"{name}.json", {"kind": "wiki", "books": {b.alias: {"index": bool((b.navigation or {}).get("index"))} for b in ready}, "files": files, "checks_clean": True, **dict(made.counts)})
+    store.write_json(out / f"{name}.json", {"kind": "wiki", "version": wiki.VERSION, "books": {b.alias: {"index": bool((b.navigation or {}).get("index")), "abbreviations": bool((b.abbreviations or {}).get("abbreviations")), "keywords": b.keywords is not None} for b in ready}, "files": files, "checks_clean": True, **dict(made.counts)})
     return EXIT_OK
 
 
@@ -1040,6 +1090,27 @@ def cmd_audience(args: argparse.Namespace, root: Path) -> int:
     if chosen is None:
         return EXIT_REFUSED
     return _locate(args, root, audience.bound(chosen), paths.audience_dir, "audience", "audience", "audiences", unit="run(s) of sections")
+
+
+def cmd_compact(args: argparse.Namespace, root: Path) -> int:
+    """Ask a model for each section's terse lines (D148), or collect them."""
+    from . import compact
+
+    return _locate(args, root, compact, paths.compact_dir, "compact", "compaction", "the terse lines of each section", unit="run(s) of sections")
+
+
+def cmd_reread(args: argparse.Namespace, root: Path) -> int:
+    """Ask a second reader what the stored terse lines lose (D148), or collect its answers."""
+    from . import compact, reread
+
+    if args.collect:
+        return _locate(args, root, reread.bound(compact.Compaction("", {})), paths.reread_dir, "reread", "second reading", "what the terse lines lose", unit="run(s) of sections")
+    made, why = compact.stored(root, _calibration(root, args.book))
+    if made is None:
+        _say(f"REFUSED: {args.book}: {why}; nothing was sent")
+        return EXIT_REFUSED
+    _say(f"reading   compaction run {made.run}")
+    return _locate(args, root, reread.bound(made), paths.reread_dir, "reread", "second reading", "what the terse lines lose", unit="run(s) of sections")
 
 
 def _audience_list(name: str):
@@ -1175,6 +1246,10 @@ def _locate(args: argparse.Namespace, root: Path, kind, home_dir, command: str, 
     _say(json.dumps(tagger.estimate(requests, spec), indent=1, sort_keys=True))
     if not requests or _held_back(cal, requests):
         return EXIT_REFUSED
+    tagger.check_images(requests, spec)  # a page image that cannot be sent refuses the run before anything is written
+    if any(r.image is not None for r in requests) and not getattr(getattr(worker, "worker", worker), "takes_images", True):
+        _say(f"REFUSED: {sum(r.image is not None for r in requests)} request(s) carry the page's picture and this connection is not given pictures; nothing was written or sent")
+        return EXIT_REFUSED
     if not args.yes_spend:
         _say(f"this would send {len(requests)} {unit} of book text to {args.model}; pass --yes-spend to submit")
         return EXIT_REFUSED
@@ -1196,6 +1271,7 @@ def _locate(args: argparse.Namespace, root: Path, kind, home_dir, command: str, 
             "extraction": cal.book.extraction_id,
             "outline": outline_run,
             "left_unread": left_unread,
+            **getattr(kind, "batch_extra", {}),
         },
     )
     _say(f"submitted batch {batch_id}; run {command} --collect with the same model and run name when it has ended")
@@ -1818,6 +1894,12 @@ def _source_audit(args: argparse.Namespace, root: Path, cal: Calibration, source
     except audit.AuditError as error:
         pdf, why = None, str(error)
         report = audit.write_audit(cal, nothing, (), out, **given)
+    # The pictures paint out the furniture this profile rules; a step that sends a picture checks it was made from these (D150).
+    store.write_json(
+        paths.source_audit_record(root, cal.book.book),
+        # "crops": this run's crops' record names the profile it was cut with when cut from a PDF (D153).
+        {"extraction": cal.book.extraction_id, "profile": sourcedoc.profile_digest(cal), "pdf": pdf is not None, "scale": AUDIT_SCALE, "jpeg": AUDIT_JPEG, "crops": True},
+    )
     lost = report.states.get(audit.MISSING, 0)
     _say(
         f"audit       {len(report.pages)} page(s), {report.blocks} block(s), {lost} in no entry and not listed; "
@@ -2364,6 +2446,138 @@ def cmd_search(args: argparse.Namespace, root: Path) -> int:
     return EXIT_OK
 
 
+def _stat_block_tags(root: Path, book: str, cal: Calibration) -> set[str]:
+    """The blocks a stored run tagged as a stat block, on this extraction."""
+    found: set[str] = set()
+    path = paths.tagstore_dir(root, book) / "tags.jsonl"
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            tag = json.loads(line)
+            if tag.get("family") == "role" and tag.get("value") == "stat_block" and tag.get("extraction") == cal.book.extraction_id:
+                found.update(tag.get("blocks", ()))
+    return found
+
+
+def cmd_convert(args: argparse.Namespace, root: Path) -> int:
+    """Set another game's version of each mechanic in a book in place of its
+    own, and lay the book out as printed, page for page (D156). The other
+    game's versions are looked up in the book's own pages (`--catalog-pages`,
+    an appendix); each item located in the text is given its equivalent
+    (`convert.plan`), what no resolver settles is a case for the owner, and
+    `rulings.json` in the book's convert folder holds the owner's answers
+    (item id -> catalog block ids). With `--drop` the catalog's pages are
+    left out of the written book and the folios run on. The layout is fitted
+    to the book (`asprinted.fit`); `--ocr` reads the written pages back with
+    OCR and checks what a reader sees: every piece set in is read, and none
+    taken out."""
+    import dataclasses
+
+    from . import asprinted, booklayout, convert, mechanics, ocrcheck, srd
+
+    catalog_pages = _parse_pages(args.catalog_pages)
+    if not catalog_pages:
+        _say("REFUSED: --catalog-pages names the pages that hold the other game's versions; nothing was written")
+        return EXIT_REFUSED
+    cal = _calibration(root, args.book)
+    home = paths.convert_dir(root, args.book)
+    home.mkdir(parents=True, exist_ok=True)
+    rulings_file = home / "rulings.json"
+    ruled = {k: tuple(v) for k, v in json.loads(rulings_file.read_text(encoding="utf-8")).items()} if rulings_file.exists() else {}
+    found = mechanics.locate(cal, skip_pages=catalog_pages)
+    catalog = convert.catalog(cal, args.to, catalog_pages)
+    drop = catalog_pages if args.drop else ()
+    plan = convert.plan(cal, found, [catalog], source=args.source, target=args.to, drop_pages=drop, ruled=ruled, tagged=_stat_block_tags(root, args.book, cal), inline=args.inline)
+    store.write_json(home / "plan.json", plan.model_dump(mode="json"))
+    _say(convert.render(plan, cal))
+    drop = plan.drop_pages  # the catalog's pages nothing was left on
+    swap = convert.swapped(srd.compose(cal), plan)
+    _say(f"swapped     {swap.moved} set in ({swap.again} twice), {swap.cleared} taken out, {swap.cut} cut, {swap.dropped} left out with their pages; unplaced {len(swap.unplaced)}, uncut {len(swap.uncut)}")
+    comp = swap.comp
+    only = _parse_pages(args.pages)
+    if only:
+        comp = dataclasses.replace(comp, nodes=tuple(n for n in comp.nodes if n.page in only))
+    if not comp.nodes:
+        _say("REFUSED: no piece of the book is on the pages asked for; nothing was written")
+        return EXIT_REFUSED
+    design, why = booklayout.read_design(cal, root)
+    pdf, why_pdf = _source_pdf(args, root, args.book)
+    if design is None or pdf is None:
+        _say(f"REFUSED: a layout as printed needs the book's design and its PDF ({why or why_pdf or 'give --pdf or --pdf-dir'}); nothing was written")
+        return EXIT_REFUSED
+    pages = sorted({n.page for n in comp.nodes})
+    first = pages[0]
+    name = f"{args.book}-{args.to}" + (f"-p{pages[0]}-{pages[-1]}" if only else "")
+    out = home / f"{name}.pdf"
+    changed = set(swap.touched) | set(plan.kept_pages)
+    # A catalog page kept for what was left on it is set again from its top: it no longer holds what was set elsewhere.
+    start = {}
+    for page in plan.kept_pages:
+        head = next((n for n in comp.nodes if n.page == page and n.kind != "table"), None)
+        if head is not None and any(x.id in plan.taken_ids for x in cal.page_flow(page)):
+            start[head.id] = booklayout.Correction(flow=True)
+    built, history, fixes = asprinted.fit(
+        cal, comp, out, design=design, pdf=pdf, rounds=args.rounds, changed=changed, start=start, flow_from={n.id for n in comp.nodes if n.stands_for}, root=root, title=f"{args.book}: {args.to} in place of {args.source}",
+        art="kept", first_folio=cal.folio(first), art_pages=range(first, pages[-1] + 1), drop_pages=drop,
+    )
+    last = history[-1].summary()
+    _say(f"fit         {len(history)} round(s), {len(fixes)} piece(s) corrected; pages exact {last['exact']} of {last['pages']}, lines the same {last['lines_same']} of {last['lines']}; not exact {last['why']}")
+    _say(f"gates       clean {built.clean}: placed once {built.placed.placed_once} of {built.placed.nodes}, moved {len(built.moved or ())}, replacements out of place {len(built.unheld_faults)}, spill {dict(built.layout.spill)}, failures {len(built.layout.failures)}")
+    report = {"book": args.book, "extraction": cal.book.extraction_id, "plan": plan.counts, "cases": len(plan.cases), "swapped": {"set_in": swap.moved, "taken_out": swap.cleared, "cut": swap.cut, "unplaced": list(swap.unplaced), "uncut": list(swap.uncut)}, "changed_pages": sorted(changed), "clean": built.clean, **built.report}
+    if args.ocr:
+        written = _written_pages(built, pages, drop)
+        expected = _expected_pieces(cal, comp, plan, swap, pages)
+        try:
+            engine = ocrcheck.ocr.Rapid(cuda=args.device == "cuda")
+        except ImportError:
+            _say("REFUSED: --ocr needs RapidOCR, which is in the `ocr` extra; the book was written and not read back")
+            return EXIT_REFUSED
+        read = ocrcheck.check(out, expected, written, engine)
+        said = read.summary()
+        report["ocr_check"] = said
+        _say(f"ocr         {said['engine']} at {said['dpi']} dpi, {said['pages']} page(s): kept read {said['kept_read']} of {said['kept']}, set in read {said['put_read']} of {said['put']}, taken out still seen {said['cleared_seen']} of {said['cleared']}")
+        for page, ids in list(said["unread"].items())[:20]:
+            _say(f"  unread  p{page}: {', '.join(ids[:8])}")
+        for page, ids in list(said["seen"].items())[:20]:
+            _say(f"  seen    p{page}: {', '.join(ids[:8])}")
+    store.write_json(out.with_suffix(".report.json"), report)
+    _say(f"written     {out}")
+    ok = built.clean and (not args.ocr or report["ocr_check"]["put_read"] == report["ocr_check"]["put"] and not report["ocr_check"]["cleared_seen"])
+    return EXIT_OK if ok else EXIT_GATE
+
+
+def _written_pages(built, pages: Sequence[int], drop: Sequence[int]) -> dict[int, list[int]]:
+    """Book page -> the pages of the written file laid out from it."""
+    laid_from = getattr(built.sheet, "laid_from", {}) or {}
+    first = pages[0]
+    out: dict[int, list[int]] = {}
+    for page in pages:
+        if page in drop:
+            continue
+        index = page - first - sum(1 for d in drop if first < d < page) + 1
+        out[page] = [w for w, k in sorted(laid_from.items()) if k == index]
+    return out
+
+
+def _expected_pieces(cal: Calibration, comp, plan, swap, pages: Sequence[int]):
+    """Every text piece laid out, as the book's own or set in by the plan; and every block the plan took out."""
+    from . import ocrcheck
+
+    put = {b for r in plan.replacements for b in r.put_ids}
+    cleared = {b for r in plan.replacements if r.resolver != "cut" for b in r.clear_ids} - put
+    out = [
+        ocrcheck.Expected(n.id, n.page, n.text if n.kind != "table" else " ".join(c for row in n.rows for c in row), "put" if n.block_id in put else "kept")
+        for n in comp.nodes
+        if n.kind != "picture"
+    ]
+    for bid in sorted(cleared):
+        block = cal.by_id.get(bid)
+        if block is not None and block.page in pages and block.text.strip():
+            out.append(ocrcheck.Expected(bid, block.page, block.text, "cleared"))
+    return out
+
+
 # -- parser --------------------------------------------------------------
 
 
@@ -2471,6 +2685,10 @@ def _parser() -> argparse.ArgumentParser:
         ("parts", cmd_parts, "ask a model to locate rule parts in running text, or collect a finished batch"),
         ("ties", cmd_ties, "ask a model to locate each amount with what it is of and what it holds under, or collect a finished batch"),
         ("sort", cmd_sort, "ask a model what each passage is and who may read it (anyone, the judge, or a spoiler), or collect a finished batch"),
+        ("fixes", cmd_fixes, "the LLM corrections: ask a model shown each page with a finding (its blocks, OCR lines and picture) to propose repairs, or collect a finished batch; nothing is written to a profile"),
+        ("depicts", cmd_depicts, "ask a model shown each picture's crop and caption what it depicts (a creature, a map, a character...) with short subject words, or collect a finished batch"),
+        ("compact", cmd_compact, "ask a model to say each section's sentences again as terse lines, each citing the sentences it says (D148), or collect a finished batch"),
+        ("reread", cmd_reread, "ask a second reader what the stored terse lines lose, change or add (D148), or collect a finished batch"),
         (
             "audience",
             cmd_audience,
@@ -2666,6 +2884,19 @@ def _parser() -> argparse.ArgumentParser:
     sp = add("readings", cmd_readings, "compare the extraction with the OCR reading and list where they disagree; corrects nothing")
     sp.add_argument("--limit", type=int, default=40, help="findings to print; all are stored")
 
+    sp = add("convert", cmd_convert, "set another game's version of each mechanic in place of the book's own, and lay the book out as printed, page for page")
+    sp.add_argument("--from", dest="source", default="shadowdark", help="the game the book's mechanics are written for (games.toml)")
+    sp.add_argument("--to", default="acks", help="the game to set in their place (games.toml)")
+    sp.add_argument("--catalog-pages", required=True, help="the book's pages that hold the other game's versions, e.g. 242-272")
+    sp.add_argument("--drop", action="store_true", help="leave the catalog's pages out of the written book; the folios run on")
+    sp.add_argument("--pages", help="lay out only these pages of the book, e.g. 120-160")
+    sp.add_argument("--pdf", help="the book's PDF (else --pdf-dir or " + paths.PDF_DIR_ENV + ")")
+    sp.add_argument("--pdf-dir", help="a folder of the books' PDFs")
+    sp.add_argument("--rounds", type=int, default=3, help="layouts at most while the fit still moves a piece")
+    sp.add_argument("--inline", choices=("stats", "matching", "all"), default="stats", help="what of a catalog entry is set in the text: its stat lines cut to a monster's block (the short build), each block that stands for a stat the text printed, or the whole entry; the rest stays in the catalog")
+    sp.add_argument("--ocr", action="store_true", help="read the written pages back with OCR and check what a reader sees")
+    sp.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="for --ocr")
+
     sp = sub.add_parser("abbreviations", help="list what each book says its short forms stand for, and which it never says, beside the other books'")
     sp.set_defaults(func=cmd_abbreviations)
     sp.add_argument("--book", help="read this book again and take the others as stored; without it, read every book")
@@ -2697,13 +2928,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     from .extract import ExtractionError
     from .index import IndexRefusedError
     from .marking import MarkingError
-    from .tagger import KeyRefusedError
+    from .tagger import ImageError, KeyRefusedError
 
     args = _parser().parse_args(argv)
     try:
         root = paths.data_dir(args.data_dir)
         return args.func(args, root)
-    except (paths.DataDirError, store.StoreError, IndexRefusedError, CoherenceError, ExtractionError, AuditError, MarkingError, KeyRefusedError, ConnectionsError) as exc:
+    except (paths.DataDirError, store.StoreError, IndexRefusedError, CoherenceError, ExtractionError, AuditError, MarkingError, KeyRefusedError, ConnectionsError, ImageError) as exc:
         _say(f"REFUSED: {exc}")
         return EXIT_REFUSED
     except ValidationError as exc:

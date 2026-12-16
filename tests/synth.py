@@ -297,12 +297,13 @@ def stored_design(root, book: BookBlocks, *, pdf_name: str = "vorlbook.pdf", **d
     return cal, pdf
 
 
-def store_crops(root, book: BookBlocks, ids, px: tuple[int, int] = (300, 120), dpi: int = 150, whole: bool = False) -> None:
+def store_crops(root, book: BookBlocks, ids, px: tuple[int, int] = (300, 120), dpi: int = 150, whole: bool = False, profile: str = "") -> None:
     """A crop of each picture of `ids`, stored as the `source` step stores
     them for the book's extraction: an image of `px` at `dpi`, of one flat
     colour. `whole`: each taken whole from the PDF, as `source` takes a
     picture that is alone under its box: the file is the picture as the PDF
-    holds it (red), and the crop of the page (blue) stands beside it."""
+    holds it (red), and the crop of the page (blue) stands beside it.
+    `profile`: the profile digest the record names, as `source` writes it."""
     import hashlib
     import io
     from pathlib import Path
@@ -329,4 +330,4 @@ def store_crops(root, book: BookBlocks, ids, px: tuple[int, int] = (300, 120), d
         (home / layer_rel).write_bytes(layer.getvalue())
         crop = {"file": rel, "sha256": digest, "px": list(px), "dpi": dpi}
         made.append(pictures.Picture(block_id, layer_rel, sha256=hashlib.sha256(layer.getvalue()).hexdigest()[:16], px=px, dpi=dpi, crop=crop))
-    pictures.store(home, book.extraction_id, made)
+    pictures.store(home, book.extraction_id, made, profile)

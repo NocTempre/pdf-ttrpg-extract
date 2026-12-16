@@ -295,7 +295,9 @@ def crop_all(
             _taken(cal, done[g], found.get(g[0], ()), None if g[0] in lettered else (whole or {}).get(g[0])) if done[g].file else done[g]
             for g in wanted
         )
-        store(out_dir, cal.book.extraction_id, pictures)
+        from .sourcedoc import profile_digest
+
+        store(out_dir, cal.book.extraction_id, pictures, profile_digest(cal))
         return pictures, ""
     finally:
         pdf.close()
@@ -421,8 +423,11 @@ def stitch(cal: Calibration, group: Sequence[str], cuts: Sequence, dpi: int):
     return image, tuple(placed)
 
 
-def store(out_dir: Path, extraction: str, pictures: Sequence[Picture]) -> None:
-    record = {"extraction": extraction, "pictures": {p.block_id: p.asset() for p in pictures}}
+def store(out_dir: Path, extraction: str, pictures: Sequence[Picture], profile: str = "") -> None:
+    """Write the record. `profile` (`sourcedoc.profile_digest`) names the
+    profile whose purchaser's lines were painted out, so a step that sends a
+    crop can refuse one cut before a ruling (D153)."""
+    record = {"extraction": extraction, **({"profile": profile} if profile else {}), "pictures": {p.block_id: p.asset() for p in pictures}}
     path = out_dir / "assets" / RECORD
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(record, indent=1, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")

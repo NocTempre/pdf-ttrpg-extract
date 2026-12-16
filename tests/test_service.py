@@ -63,6 +63,7 @@ class Commands:
         (home / "audit").mkdir(parents=True, exist_ok=True)
         for name in (f"{book}.md", f"{book}.manifest.json", "audit/index.html"):
             (home / name).write_text("{}")
+        paths.source_audit_record(self.root, book).write_text('{"crops": true}')
 
     def _abbreviations(self, book):
         paths.abbreviations_path(self.root, book).write_text("{}")
@@ -405,11 +406,12 @@ class Asks(Commands):
     """The stand-in with the steps that ask a model beyond the outline."""
 
     def _home(self, book, kind):
-        from ttrpg_extract import modelparts, modelties, prompt, sorting
+        from ttrpg_extract import compact, modeldepicts, modelfixes, modelparts, modelties, prompt, reread, sorting
 
         if kind == "tag":
             return paths.tags_dir(self.root, book, prompt.PROMPT_VERSION)
-        module, folder = {"parts": (modelparts, paths.parts_dir), "ties": (modelties, paths.ties_dir), "sort": (sorting, paths.sort_dir)}[kind]
+        module, folder = {"fixes": (modelfixes, paths.fixes_dir), "depicts": (modeldepicts, paths.depicts_dir), "parts": (modelparts, paths.parts_dir), "ties": (modelties, paths.ties_dir), "sort": (sorting, paths.sort_dir),
+                          "compact": (compact, paths.compact_dir), "reread": (reread, paths.reread_dir)}[kind]
         return folder(self.root, book, module.spec().version, MODEL)
 
     def _requests(self, book):
@@ -422,10 +424,11 @@ class Asks(Commands):
 
     def __getattr__(self, name):
         kind = name.removeprefix("_").removesuffix("_collect")
-        if kind not in ("tag", "parts", "ties", "sort"):
+        if kind not in ("tag", "fixes", "depicts", "parts", "ties", "sort", "compact", "reread"):
             raise AttributeError(name)
 
         def send(book):
+            self.sent = {**getattr(self, "sent", {}), kind: list(self.given)}
             store.write_json(self._home(book, kind) / "batch.json", {"batch_id": "b2", "model": MODEL})
 
         def collect(book):
@@ -478,6 +481,35 @@ def test_rule_parts_wait_for_the_outline(place):
     s.once()
     s.once()
     assert stages(c).count("parts") == 1 and s.answers["parts"] == [1, 0]
+
+
+def outlined(place, **models):
+    put(place)
+    s, c = asking(place, **models)
+    s.once()
+    (c._folder(s.books[0].alias) / "raw.jsonl").parent.mkdir(parents=True, exist_ok=True)
+    (c._folder(s.books[0].alias) / "raw.jsonl").write_text("{}")
+    c.calls.clear()
+    return s, c
+
+
+def test_the_second_reading_is_sent_once_the_terse_lines_are_collected_and_redoing_them_sets_both_aside(place):
+    from ttrpg_extract import service
+
+    s, c = outlined(place, compact_model=MODEL, reread_model=MODEL)
+    s.once()
+    s.once()
+    done = stages(c)
+    assert done.count("compact") == 1 and done.count("reread") == 1 and done.index("compact-collect") < done.index("reread")
+    assert service.REDO["compact"][0] == ("compact", "reread") and "reread-collect" in service.REDO["compact"][1]
+
+
+def test_the_second_reading_waits_while_there_are_no_terse_lines(place):
+    s, c = outlined(place, compact_model=MODEL, reread_model=MODEL)
+    c.fail["compact"] = (2, "REFUSED: a line repeats")
+    s.once()
+    assert "compact" in stages(c) and "reread" not in stages(c)
+    assert "no reread: it reads the terse lines again, and none are collected" in s.books[0].notes
 
 
 def test_a_refused_tag_step_gives_its_money_back_and_the_book_goes_on(place):
@@ -902,3 +934,122 @@ def test_a_name_holds_its_settings_and_how_they_are_laid_out(place):
     store.write_json(s.saved_path, {"Before": srd})  # a name saved before it held a layout
     again, _ = make(place)
     assert again.saved["Before"] == {"settings": srd, "layout": booklayout.PLAIN.settings()}
+
+
+def test_corrections_wait_for_the_pages_drawn_from_this_profile_need_no_outline_and_read_every_block(place):
+    put(place)
+    s, c = asking(place, fixes_model=MODEL)
+    s.once()
+    alias = s.books[0].alias
+    assert "fixes" not in stages(c) and "no fixes: it waits for the page images" in s.books[0].notes
+    s.once()
+    assert stages(c).count("fixes") == 1 and "--read-all" in c.sent["fixes"] and "--all" in c.sent["fixes"]
+    assert s.purse.held(alias) > 0, "its money is counted"
+    assert "fixes-collect" in stages(c) and s.answers["fixes"] == [1, 0]
+    c.calls.clear()
+    s.once()
+    assert "fixes" not in stages(c), "an answered book is not asked again"
+
+
+def test_several_tasks_at_one_model_change_nothing_when_one_is_refused_and_keep_answers_unless_asked_again(place):
+    put(place)
+    s, c = asking(place, tag_model=MODEL)
+    s.once()
+    s.once()
+    alias = s.books[0].alias
+    assert s.has_answer(alias, "tag") and not s.has_answer(alias, "parts")
+    with pytest.raises(ValueError, match="no such task"):
+        s.tasks([alias], ["parts", "poems"], MODEL)
+    assert alias not in s.control.picks
+    s.tasks([alias], ["tag", "parts"], MODEL, again=False)
+    assert s.control.picks[alias] == {"tag": MODEL, "parts": MODEL} and s.control.redo.get(alias) == ["parts"]
+    assert s.estimate([alias], ["tag"], MODEL, again=False)["kept"] == 1
+    s.tasks([alias], ["tag"], MODEL)
+    assert "tag" in s.control.redo[alias]
+
+
+def test_the_most_a_batch_could_cost_counts_its_pictures():
+    purse = service.Purse.__new__(service.Purse)
+    purse.settings = service.Settings(prices={MODEL: (1.0, 5.0)})
+    plain = purse.at_most(MODEL, {"total_chars": 2000, "requests": 1}, 100)
+    assert purse.at_most(MODEL, {"total_chars": 2000, "requests": 1, "image_tokens": 1500}, 100) == pytest.approx(plain + 1500 / 1e6)
+
+
+def crops_record(s, alias, files=True, profile=True):
+    """What `source` writes beside the crops of a book's pictures, as the service reads it."""
+    from ttrpg_extract import pictures
+
+    record = paths.source_dir(s.root, alias) / "assets" / pictures.RECORD
+    record.parent.mkdir(parents=True, exist_ok=True)
+    held = {"#/pictures/0": {"file": "assets/pictures/0.png"} if files else {"file": None, "why": "no crop"}}
+    store.write_json(record, {"extraction": "x", **({"profile": "p"} if profile else {}), "pictures": held})
+
+
+def test_pictures_wait_for_crops_naming_a_profile_and_the_ocr_need_no_outline_and_read_every_block(place):
+    put(place)
+    s, c = asking(place, depicts_model=MODEL)
+    s.once()
+    alias = s.books[0].alias
+    assert "depicts" not in stages(c) and "no depicts: it waits for the crops of its pictures, cut with the PDF" in s.books[0].notes
+    crops_record(s, alias, profile=False)
+    assert s._depicts_lack(alias) == "the crops of its pictures, cut with the PDF", "a record that names no profile may be older than a ruling"
+    crops_record(s, alias)
+    assert s._depicts_lack(alias) == ""
+    s.once()
+    assert stages(c).count("depicts") == 1 and "--read-all" in c.sent["depicts"] and "--all" in c.sent["depicts"]
+    assert "depicts-collect" in stages(c) and s.has_answer(alias, "depicts")
+
+
+def test_pictures_wait_for_the_ocr_and_say_so_when_the_settings_turn_it_off(place):
+    put(place)
+    s, c = asking(place, ocr=False)
+    s.once()
+    alias = s.books[0].alias
+    crops_record(s, alias)
+    assert s._depicts_lack(alias) == "the OCR, which the settings turn off"
+
+
+def test_a_book_with_no_crop_has_no_picture_to_ask_and_its_step_stands_done(place):
+    from ttrpg_extract import panel
+
+    put(place)
+    s, c = asking(place, depicts_model=MODEL)
+    s.once()
+    alias = s.books[0].alias
+    crops_record(s, alias, files=False)
+    assert s.no_pictures(alias)
+    c.calls.clear()
+    s.once()
+    assert "depicts" not in stages(c) and not any(n.startswith("no depicts") for n in s.books[0].notes)
+    assert panel.steps(s, alias, {})[0]["depicts"] == ["done", "no picture to ask"]
+
+
+def test_corrections_wait_again_when_the_profile_is_newer_than_the_pages_drawn(place):
+    import os
+
+    put(place)
+    s, c = asking(place)
+    s.once()
+    alias = s.books[0].alias
+    assert s._fixes_lack(alias) == ""
+    profile = paths.profile_path(s.root, alias)
+    later = os.path.getmtime(profile) + 60
+    os.utime(profile, (later, later))
+    assert s._fixes_lack(alias) == "the page images", "a picture painted with older furniture is not sent"
+
+
+def test_a_source_drawn_before_its_pictures_kept_a_record_is_drawn_again_once(place):
+    put(place)
+    s, c = asking(place)
+    s.once()
+    alias = s.books[0].alias
+    paths.source_audit_record(s.root, alias).unlink()
+    c.calls.clear()
+    s.once()
+    s.once()
+    assert stages(c).count("source") == 1
+    paths.source_audit_record(s.root, alias).write_text("{}")  # drawn before its crops' record named a profile (D153)
+    c.calls.clear()
+    s.once()
+    s.once()
+    assert stages(c).count("source") == 1

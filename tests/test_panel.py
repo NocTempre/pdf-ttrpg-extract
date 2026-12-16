@@ -171,8 +171,10 @@ def test_each_book_has_its_steps_and_links_to_its_files(place):  # noqa: F811
     s.choose({"tag_model": "claude-opus-5-5"})
     rows = {b["book"]: b for b in panel.state(s)["books"]}
     a, b = rows["aaa"]["steps"], rows["bbb"]["steps"]
-    assert [a[k][0] for k in ("extracted", "images", "ocr", "corrected")] == ["done", "done", "done", "later"]
-    assert dict((n, v[0]) for n, v, _ in a["tagged"]) == {"outline": "off", "mechanics": "waiting", "rule parts": "off", "amounts": "off", "passages": "off"} and a["done"][0] == "waiting"
+    assert [a[k][0] for k in ("extracted", "images", "ocr")] == ["done", "done", "done"]
+    assert {f: a[f][0] for f in ("outline", "fixes", "depicts", "tag", "parts", "ties", "sort", "compact", "reread")} == {"outline": "off", "fixes": "off", "depicts": "off", "tag": "waiting", "parts": "off", "ties": "off", "sort": "off", "compact": "off", "reread": "off"} and a["done"][0] == "waiting"
+    assert set(a["models"]) == {"outline", "fixes", "depicts", "tag", "parts", "ties", "sort", "compact", "reread"}
+    assert all(k in a for k in (c["key"] for c in panel.COLUMNS)), "every column has its step"
     assert b["extracted"][0] == "waiting" and rows["bbb"]["links"] == []
     assert ["Markdown", "/files/aaa/source/aaa.md"] in rows["aaa"]["links"] and ["Page images", "/files/aaa/source/audit/index.html"] in rows["aaa"]["links"]
     s.choose({"tag_model": ""})
@@ -401,3 +403,98 @@ def test_a_preview_shows_the_books_pages_so_it_is_drawn_only_with_the_password(p
         finally:
             server.shutdown()
             server.server_close()
+
+
+def test_the_most_a_level_could_cost_is_summed_and_what_cannot_be_sized_says_why(place):  # noqa: F811
+    s, _ = two(place, prices={"some-model": (1.0, 5.0)})
+    s.control.ask("skip", "bbb", {"bbb"})
+    s.once()
+    said = s.estimate(["aaa", "bbb"], ["outline", "fixes", "parts"], "some-model")
+    why = {(b, f): w for b, f, w in said["unknown"]}
+    assert why[("aaa", "outline")] == "the outline is sized when it is sent"
+    assert why[("bbb", "parts")] == "the book is not extracted yet"
+    assert ("aaa", "fixes") not in why or why[("aaa", "fixes")].startswith("it waits for")
+    assert said["usd"] >= 0 and not said["free"]
+    with pytest.raises(ValueError, match="no such model"):
+        s.estimate(["aaa"], ["parts"], "unpriced")
+    with pytest.raises(ValueError, match="no such task"):
+        s.estimate(["aaa"], ["poems"], "some-model")
+
+
+def test_every_task_asked_of_a_model_has_a_column_and_every_need_names_a_column():
+    keys = [c["key"] for c in panel.COLUMNS]
+    assert {f for f, _ in service.KEPT} <= {c["key"] for c in panel.COLUMNS if c["llm"]}
+    assert all(set(c["needs"]) | set(c["uses"]) <= set(keys) for c in panel.COLUMNS)
+    assert all(keys.index(n) < keys.index(c["key"]) for c in panel.COLUMNS for n in c["needs"]), "a column stands after what it needs"
+
+
+def test_a_build_is_deleted_with_its_own_files_and_clearing_leaves_the_waiting_and_the_running(place):  # noqa: F811
+    s, _ = two(place)
+    made = paths.exports_dir(s.root)
+    made.mkdir()
+    for name in ("a.pdf", "a.json", "shared.csv", "b.md", "b.json", "c.md", "c.json"):
+        (made / name).write_text("x")
+    (s.root / "outside.txt").write_text("x")
+    s.builds = [
+        {"id": "a", "kind": "srd", "books": ["aaa"], "state": "done", "why": "", "files": ["a.pdf", "shared.csv", "../outside.txt"]},
+        {"id": "b", "kind": "srd", "books": ["aaa"], "state": "stopped", "why": "", "files": ["shared.csv", "b.md"]},
+        {"id": "c", "kind": "srd", "books": ["aaa"], "state": "done", "why": "", "files": ["c.md"]},
+        {"id": "w", "kind": "srd", "books": ["bbb"], "state": "waiting", "why": "", "files": []},
+    ]
+    assert s.drop_build("a") == 2 and not (made / "a.pdf").exists() and not (made / "a.json").exists()
+    assert (made / "shared.csv").exists(), "a file another build lists stays"
+    assert (s.root / "outside.txt").exists(), "only a bare name in the folder of builds is deleted"
+    with pytest.raises(ValueError, match="no such build"):
+        s.drop_build("a")
+    s.now = {"build": "b"}
+    with pytest.raises(ValueError, match="being built"):
+        s.drop_build("b")
+    assert s.clear_builds() == 1 and [b["id"] for b in s.builds] == ["b", "w"], "the one being built and the one waiting stay"
+    s.now = {}
+    assert s.clear_builds() == 1 and [b["id"] for b in s.builds] == ["w"]
+    assert not (made / "shared.csv").exists() and store.read_json(s.builds_path) == s.builds
+
+
+@pytest.mark.parametrize(("address", "local"), [("127.0.0.1", True), ("::1", True), ("::ffff:127.0.0.1", True), ("10.0.0.5", False), ("::ffff:10.0.0.2", False), ("nonsense", False)])
+def test_only_a_page_open_on_this_very_machine_opens_its_file_explorer(address, local):
+    assert panel._loopback(address) is local
+
+
+def test_a_linked_file_is_shown_where_it_is_and_no_path_of_the_callers_own_is_taken(place):  # noqa: F811
+    s, _ = two(place, panel_password="a word", folder_out=place / "books-out", out_seen_as="\\\\nas\\books\\out")
+    (place / "books-out").mkdir()
+    s.once()
+    shown = []
+    there = panel.reveal(s, "/files/aaa/source/aaa.md", local=True, opener=lambda p: shown.append(p) or True)
+    assert there == {"path": "\\\\nas\\books\\out\\aaa\\source\\aaa.md", "where": "out", "opened": True}, "sent, under the name the owner's machine gives the out folder"
+    (s.root / "aaa" / "source" / "aaa.md").write_text("changed since")
+    here = panel.reveal(s, "/files/aaa/source/aaa.md", local=False, opener=lambda p: shown.append(p) or True)
+    assert here["where"] == "service" and here["path"].endswith("aaa.md") and not here["opened"], "changed since it was sent, and the page is open elsewhere"
+    assert shown == [(s.root / "aaa" / "source" / "aaa.md").resolve()]
+    for bad in ("/files/aaa/blocks.json", "/files/aaa/source/../blocks.json", "C:/Windows", str(s.root / "aaa" / "blocks.json"), ""):
+        with pytest.raises(ValueError, match="no such file"):
+            panel.reveal(s, bad, local=True, opener=lambda p: shown.append(p) or True)
+    assert len(shown) == 1
+
+
+def test_files_are_shown_and_builds_deleted_from_the_page_only_with_the_password(place):  # noqa: F811
+    s, _ = two(place)
+    s.once()
+    s.builds = [{"id": "a", "kind": "srd", "books": ["aaa"], "state": "done", "why": "", "files": []}]
+    server = panel.start(s, 0, "127.0.0.1")
+
+    def ask(body):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}/ask", json.dumps(body).encode(), {"X-Panel": "1"}), timeout=10) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as error:
+            return error.code, json.loads(error.read())
+
+    try:
+        for body in ({"action": "reveal", "file": "/files/aaa/source/aaa.md"}, {"action": "drop_build", "id": "a"}, {"action": "clear_builds"}):
+            code, said = ask(body)
+            assert code == 400 and "password" in said["error"]
+        assert [b["id"] for b in s.builds] == ["a"]
+    finally:
+        server.shutdown()
+        server.server_close()

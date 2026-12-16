@@ -17,7 +17,7 @@ import hashlib
 import json
 from typing import Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 SCHEMA_VERSION = 1
 
@@ -206,6 +206,10 @@ class BookProfile(Model):
         default_factory=dict,
         description="Code point of a letter the extraction holds where the page prints a ligature ('U+019F') -> the letters printed there ('ti'). A fresh layout prints the letters; the stored text, and every offset into it, stays as it is.",
     )
+    codes: dict[str, str] = Field(
+        default_factory=dict,
+        description="A code the book's file prints unexpanded ('\\AT') -> the label it stands for ('ATK'). A layout prints the label in the font the book sets that label in elsewhere; the stored text stays as it is.",
+    )
     leader_run: int = Field(
         default=0,
         ge=0,
@@ -332,6 +336,54 @@ class Linking(Model):
 Window = Literal["fixed", "passage"]
 
 
+class PageImage(Model):
+    """The picture of a page a request carries by reference (the corrections
+    step, D150). The bytes are not in the request: a worker reads them from the
+    book's folder when it sends, and refuses when they are not the bytes this
+    names. So a requests file stays small and its digest stays the digest of
+    what was asked."""
+
+    path: str = Field(description="POSIX path relative to the book's folder, e.g. 'source/audit/page-0012.jpg'.")
+    sha256: str
+    media_type: Literal["image/jpeg", "image/png"]
+    size: int = Field(description="Bytes.")
+    width: int = Field(description="Pixels.")
+    height: int = Field(description="Pixels.")
+
+
+class OcrLineShown(Model):
+    """One OCR line of a page as a corrections request carries it."""
+
+    text: str
+    block_id: str | None = Field(default=None, description="The block the line was placed in; None for a line in no block.")
+    agrees: bool = Field(description="Its letters stand in its block's letters (`readings`); a line that does not is shown to the model.")
+
+
+class RepairFinding(Model):
+    """What deterministic code found on a page, the reason a corrections request exists."""
+
+    kind: str = Field(description="differs, undecodable, no_text, loose, outside, unfinished, split_table, split_picture, label_as_heading.")
+    block_id: str | None = None
+    other_id: str | None = Field(default=None, description="The part after a page turn, for a split.")
+
+
+class RepairNotes(Model):
+    """What a corrections request shows beside its blocks, so that the request
+    alone renders and verifies: nothing is read from files at either time."""
+
+    kinds: dict[str, str] = Field(description="Citable block id -> its kind (`Calibration.kind`) when the request was made.")
+    findings: tuple[RepairFinding, ...]
+    ocr: tuple[OcrLineShown, ...] = Field(default=(), description="Every OCR line of the page outside furniture, in the engine's order.")
+    abbreviations: tuple[str, ...] = Field(default=(), description="'SHORT: what it stands for', for the short forms printed on the page.")
+    terms: tuple[str, ...] = Field(default=(), description="Terms the book's own index places on this page.")
+    keywords: tuple[str, ...] = Field(default=(), description="Keywords the book registers that are printed on this page.")
+
+
+_UNSET_LEFT_OUT = ("image", "repair")
+"""Fields of `PageRequest` written only when set, so every request made before
+they existed dumps, and digests, exactly as it did."""
+
+
 class PageRequest(Model):
     """One page handed to the tagger.
 
@@ -343,7 +395,7 @@ class PageRequest(Model):
     """
 
     request_id: str = Field(
-        description="'<book>-p<page:04d>' for a tag request, '<book>-r<page:04d>' for a rule-parts request, '<book>-t<page:04d>' for a tie request, '<book>-outline' for the outline request (page 0: the whole book), '<book>-a<n:05d>' for an audience request (n: the place of its first heading among the book's headed sections; page: the page that heading is on). Also the batch custom_id."
+        description="'<book>-p<page:04d>' for a tag request, '<book>-r<page:04d>' for a rule-parts request, '<book>-t<page:04d>' for a tie request, '<book>-outline' for the outline request (page 0: the whole book), '<book>-a<n:05d>' for an audience request (n: the place of its first heading among the book's headed sections; page: the page that heading is on), '<book>-f<page:04d>' for a corrections request, '<book>-g<n:05d>' for a picture request (n: the picture's place in the book's blocks; page: its page). Also the batch custom_id."
     )
     book: str
     page: int
@@ -355,6 +407,16 @@ class PageRequest(Model):
     context_after: tuple[Block, ...] = ()
     window: Window = Field(default="fixed", description="How the context was chosen.")
     cues: dict[str, Cue] = Field(default_factory=dict, description="Citable block id -> the opening the layout shows there.")
+    image: PageImage | None = Field(default=None, description="The page's picture, by reference, for a corrections request; the picture's crop, for a picture request.")
+    repair: RepairNotes | None = Field(default=None, description="OCR lines, findings, and the book's own words for the page; for a corrections request.")
+
+    @model_serializer(mode="wrap")
+    def _leave_out_unset(self, handler):
+        out = handler(self)
+        for name in _UNSET_LEFT_OUT:
+            if out.get(name, 0) is None:
+                del out[name]
+        return out
 
 
 BlockRole = Literal["definition", "example", "note", "sidebar", "caption", "table", "stat_block"]
@@ -639,6 +701,162 @@ class AudiencePage(Model):
     names_dropped: dict[AudienceNameDropReason, int] = Field(
         default_factory=dict, description="Names left out of tags that were kept."
     )
+    error: str | None = None
+
+
+# --------------------------------------------------------------------------
+# Compaction: a section's sentences said in fewer words, each line citing the
+# sentences it says, and a second reading of them (D148)
+# --------------------------------------------------------------------------
+
+CompactWhy = Literal["example", "explanation", "repeat", "broken"]
+
+
+class TerseCutClaim(_Claim):
+    """A sentence the model leaves out of a section's terse form."""
+
+    sentence: int = Field(description="The sentence's number in its section, as the message shows it.")
+    why: str = Field(
+        json_schema_extra={"enum": list(get_args(CompactWhy))},
+        description="example: a worked example, or a piece of one. explanation: the author's advice, reasons, or a restating that adds no rule. "
+        "repeat: an earlier section of this message already says it. broken: words the extraction broke apart that state nothing.",
+    )
+    twin: str = Field(default="", description="For repeat: the id of the heading of the earlier section that says it. Empty otherwise.")
+
+
+class TerseLineClaim(_Claim):
+    """A line of a section's terse form and the sentences it says."""
+
+    sentences: list[int] = Field(description="The numbers of the sentences of its section this line says, and no others.")
+    text: str = Field(description="What those sentences say in fewer words: every figure, condition, exception and 'not' kept, and nothing added.")
+
+
+class TerseSectionClaim(_Claim):
+    """One section's terse form: every sentence of it in a line or cut."""
+
+    block_id: str = Field(description="The id of the section's heading, copied from the message.")
+    lines: list[TerseLineClaim] = Field(default_factory=list)
+    cuts: list[TerseCutClaim] = Field(default_factory=list)
+
+
+class RunTerse(_Claim):
+    """Everything the model may say about the sections of one compaction request: the tool's input."""
+
+    sections: list[TerseSectionClaim] = Field(default_factory=list)
+
+
+class TerseLine(Model):
+    """A line after verification: the sentences it says, each as (block id,
+    the sentence's number in that block's printed line), and its words."""
+
+    says: tuple[tuple[str, int], ...]
+    text: str
+
+
+class TerseCut(Model):
+    """A sentence left out of a section's terse form, with why; `twin` is
+    the heading of the section that already says a repeat."""
+
+    block_id: str
+    sentence: int
+    why: str
+    twin: str = ""
+
+
+TerseHeld = Literal[
+    "", "sentence_not_in_section", "line_says_nothing", "sentence_unaccounted", "cut_and_said", "repeat_without_twin",
+    "repeat_opens_section", "repeat_not_said_there", "figure_lost", "figure_added", "negation_lost", "longer",
+]
+"""Why a section's book words print instead of its terse lines: the first check its answer did not meet, '' when it met every one."""
+
+
+class TerseSection(Model):
+    """One section's answer after verification. Its lines print in a build
+    only when `held` is '' and a second reading found nothing lost."""
+
+    heading_id: str
+    lines: tuple[TerseLine, ...] = ()
+    cuts: tuple[TerseCut, ...] = ()
+    sources: tuple[tuple[str, str], ...] = Field(default=(), description="(block id, its printed line as the request held it), in order: what a build compares.")
+    held: TerseHeld = ""
+    letters: int = Field(default=0, description="Letters of the section's sentences.")
+    terse: int = Field(default=0, description="Letters of its lines.")
+    conditions: int = Field(default=0, description="Lines whose sentences hold a condition word ('if', 'only', 'until'...) that the line does not: no check reads these, the second reader alone.")
+
+
+TerseDropReason = Literal["malformed", "unknown_block_id", "not_a_heading", "repeated"]
+
+
+class TersePage(Model):
+    """One compaction request's sections after verification."""
+
+    request_id: str
+    page: int
+    model: str
+    sections: tuple[TerseSection, ...] = ()
+    shown: int = Field(default=0, description="Sections the request held.")
+    claimed: int = Field(default=0, description="Sections in the response, before verification.")
+    dropped: dict[TerseDropReason, int] = Field(default_factory=dict)
+    error: str | None = None
+
+
+RereadKind = Literal["lost", "changed", "added", "cut_wrongly"]
+
+
+class LossClaim(_Claim):
+    """Something a terse form does not say as its source does."""
+
+    sentences: list[int] = Field(description="The numbers of the source sentences it is about; for added, those of the line it stands in.")
+    kind: str = Field(
+        json_schema_extra={"enum": list(get_args(RereadKind))},
+        description="lost: a rule, figure, condition or exception the lines do not say. changed: the lines say it otherwise. "
+        "added: a line says what no sentence it cites says. cut_wrongly: a sentence left out that states a rule.",
+    )
+    note: str = Field(description="A few words on what it is.")
+
+
+class ReadSectionClaim(_Claim):
+    """One section read: listed whether or not anything is found in it."""
+
+    block_id: str = Field(description="The id of the section's heading, copied from the message.")
+    losses: list[LossClaim] = Field(default_factory=list)
+
+
+class RunReread(_Claim):
+    """Everything the second reader may say of one request: the tool's input."""
+
+    sections: list[ReadSectionClaim] = Field(default_factory=list)
+
+
+class Loss(Model):
+    kind: str
+    sentences: tuple[int, ...]
+    note: str
+
+
+class ReadSection(Model):
+    """A section the second reader listed, after verification. `shown` is a
+    digest of the lines and cuts the request showed it with: it holds for
+    those, and for no other answer of the section."""
+
+    heading_id: str
+    shown: str
+    losses: tuple[Loss, ...] = ()
+
+
+RereadDropReason = Literal["malformed", "unknown_block_id", "not_a_heading", "repeated", "loss_out_of_section", "unknown_kind"]
+
+
+class RereadPage(Model):
+    """One second-reading request after verification. A section it does not list was not read."""
+
+    request_id: str
+    page: int
+    model: str
+    sections: tuple[ReadSection, ...] = ()
+    shown: int = 0
+    claimed: int = 0
+    dropped: dict[RereadDropReason, int] = Field(default_factory=dict)
     error: str | None = None
 
 
@@ -1065,3 +1283,74 @@ class SrdRedaction(Model):
     rows: dict[str, dict[int, tuple[str, ...]]] = Field(default_factory=dict, description="table id -> row left out, from 0 -> its cells.")
     columns: dict[str, dict[int, tuple[str, ...]]] = Field(default_factory=dict, description="table id -> column left out, from 0 -> its cells, top to bottom.")
     dropped: dict[str, int] = Field(default_factory=dict, description="why -> answer lines dropped.")
+
+
+# -- a module converted to another game in place (D149) ----------------------
+
+MechKind = Literal["stats", "treasure", "notation"]
+ResolverName = Literal["name", "entry", "room", "cut", "ruled"]
+
+
+class MechItem(Model):
+    """One mechanical item a book prints, located by its game's notation
+    (`mechanics.locate`): a stat line with the abilities after it, a room's
+    treasure, or running text that writes a game's rules into prose."""
+
+    item_id: str = Field(description="'m:' and the first block's id.")
+    kind: MechKind
+    game: str = Field(description="The game whose notation it is printed in (games.toml).")
+    block_ids: tuple[str, ...] = Field(description="Its blocks in reading order; a creature's own heading is not among them.")
+    page: int
+    name: str = Field(default="", description="What its own heading names, a count such as (3) left off; '' when it has none.")
+    heading_id: str | None = Field(default=None, description="Its own heading: the nearest heading before it.")
+    room_id: str | None = Field(default=None, description="The heading of the entry it stands in: the nearest heading set in capitals before it.")
+    marks: tuple[str, ...] = Field(default=(), description="For notation: the kinds of mark printed.")
+    cuts: tuple[str, ...] = Field(default=(), description="For notation: brackets holding only marks, as printed, that may be cut whole.")
+
+
+class Located(Model):
+    schema_version: int = SCHEMA_VERSION
+    book: str
+    extraction: str
+    items: tuple[MechItem, ...] = ()
+
+
+class Replacement(Model):
+    """What takes one item's place, and where it came from."""
+
+    item_id: str
+    resolver: ResolverName = Field(description="How it was found: a creature by name, an entry by name, the entry of its room, a bracket cut, or an owner's ruling.")
+    source_book: str = Field(description="The book whose blocks are set; the same book for an appendix.")
+    source_extraction: str
+    put_ids: tuple[str, ...] = Field(default=(), description="The source book's blocks set in the item's place, in order.")
+    clear_ids: tuple[str, ...] = Field(description="The item's book's blocks taken away.")
+    left_ids: tuple[str, ...] = Field(default=(), description="The source's blocks of the entry that print no stat the cleared blocks print (saves, powers, equipment): left where the source prints them (D156, the owner's ruling).")
+    cut: tuple[str, ...] = Field(default=(), description="For a cut: the brackets taken out of the block's text, as printed.")
+    why: str = ""
+
+
+class ConvertCase(Model):
+    """An item no resolver settled, or a source entry nothing took: for the owner to rule on."""
+
+    kind: str
+    page: int
+    block_id: str
+    item_id: str = ""
+    snippet: str = Field(description="At most 40 characters of the block's text.")
+    why: str
+
+
+class ConvertPlan(Model):
+    schema_version: int = SCHEMA_VERSION
+    book: str
+    extraction: str
+    source_game: str
+    target_game: str
+    drop_pages: tuple[int, ...] = Field(default=(), description="Pages left out of the written book: the catalog's pages with nothing left on them once its entries were set in the text.")
+    inline: Literal["stats", "matching", "all"] = Field(default="stats", description="What of a catalog entry is set in the text: 'stats' its stat lines, cut to the fields a monster's block prints (the short build); 'matching' each block that adds a stat the cleared blocks print; 'all' the whole entry. The rest is left in the catalog (D156).")
+    kept_pages: tuple[int, ...] = Field(default=(), description="The catalog's pages kept, for what was left on them; each is set again from its top, as it no longer holds what was set elsewhere.")
+    taken_ids: tuple[str, ...] = Field(default=(), description="Blocks of the kept catalog pages not printed there: set in the text in their stead, or a heading with nothing left under it.")
+    catalogs: tuple[str, ...] = Field(default=(), description="Where equivalents were looked up, in order: '<book>@<extraction>:<pages>'.")
+    replacements: tuple[Replacement, ...] = ()
+    cases: tuple[ConvertCase, ...] = ()
+    counts: dict[str, int] = Field(default_factory=dict)

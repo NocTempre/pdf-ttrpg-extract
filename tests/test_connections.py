@@ -442,3 +442,15 @@ def test_the_batch_api_is_asked_as_before_and_a_second_account_with_its_own_key(
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "a-sign-in-of-the-machine")
     sent = str(dict(connections.worker("second", "claude-opus-5-5", **how)._client.auth_headers))
     assert KEY in sent and "first" not in sent and "sign-in" not in sent, "under whichever header the SDK uses"
+
+
+def test_a_key_names_the_connection_it_most_likely_belongs_to_by_how_it_begins():
+    from ttrpg_extract import connections as c
+
+    assert c.preset_of_key("sk-ant-api03-x")["kind"] == "anthropic"
+    assert c.preset_of_key(" sk-or-v1-x")["name"] == "OpenRouter"
+    assert c.preset_of_key("AIzaSyx")["name"] == "Google Gemini"
+    assert c.preset_of_key("sk-proj-x")["name"] == "OpenAI" and c.preset_of_key("gsk_x")["name"] == "Groq"
+    assert c.preset_of_key("ollama") is None
+    assert all(any(p["name"] == n for p in c.PRESETS) for _, n in c.KEY_SHAPES), "every shape names a preset"
+    assert set(c.OPTIONS) == set(c.KINDS) and all({"way", "efforts", "plan", "says"} <= set(o) for o in c.OPTIONS.values())

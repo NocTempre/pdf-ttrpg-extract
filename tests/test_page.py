@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import json
 import struct
 import threading
@@ -480,3 +481,131 @@ def test_the_layout_is_offered_only_for_a_version_drawn_as_pages(opened):
         page.locator(f'#kinds input[value="{apart}"]').check()
         sync_api.expect(page.locator("#blay")).to_be_hidden()
         sync_api.expect(page.locator("#bpre")).to_be_disabled()
+
+
+def test_the_terse_lines_setting_makes_the_ultra_lite_and_leaving_it_makes_own_settings(opened):
+    s, _, page = opened
+    page.get_by_role("tab", name="Build").click()
+    page.locator('#kinds input[value="ultra"]').check()
+    sync_api.expect(page.locator("#bf-compact")).to_be_checked()
+    page.uncheck("#bf-compact")
+    sync_api.expect(page.locator('#kinds input[value="custom"]')).to_be_checked()
+    page.check("#bf-compact")
+    sync_api.expect(page.locator('#kinds input[value="ultra"]')).to_be_checked()
+
+
+def test_each_step_is_a_column_the_model_steps_are_tinted_and_the_mouse_shows_what_a_column_needs(opened):
+    _, _, page = opened
+    heads = page.locator("#hq th[data-col]")
+    sync_api.expect(heads).to_have_count(len(panel.COLUMNS))
+    sync_api.expect(page.locator("#hq th.llm")).to_have_text([c["label"] for c in panel.COLUMNS if c["llm"]])
+    assert page.locator('#rows td[data-col="sort"]').first.evaluate("e => e.classList.contains('llm')")
+    page.hover('#hq th[data-col="parts"]')
+    sync_api.expect(page.locator('#hq th[data-col="outline"]')).to_have_class(re.compile(r"\bneed\b"))
+    sync_api.expect(page.locator('#rows td[data-col="outline"]').first).to_have_class(re.compile(r"\bneed\b"))
+    sync_api.expect(page.locator('#hq th[data-col="tag"]')).not_to_have_class(re.compile(r"\bneed\b"))
+    page.hover('#rows td[data-col="fixes"] >> nth=0')
+    sync_api.expect(page.locator('#hq th[data-col="ocr"]')).to_have_class(re.compile(r"\bneed\b"))
+    sync_api.expect(page.locator('#hq th[data-col="navigation"]')).to_have_class(re.compile(r"\buse\b"))
+    sync_api.expect(page.locator('#hq th[data-col="fixes"]')).to_have_class(re.compile(r"\bhere\b"))
+    page.hover("h1")
+    sync_api.expect(page.locator(".need")).to_have_count(0)
+
+
+def test_a_book_that_is_done_or_crossed_out_is_in_the_archive_and_not_in_the_queue(browser, place):  # noqa: F811
+    put(place, "Aaa.pdf", b"%PDF one")
+    put(place, "Bbb.pdf", b"%PDF two")
+    put(place, "Ccc.pdf", b"%PDF three")
+    s, _ = make(place, panel_password="a word", parts_model=MODEL, prices={MODEL: (0.05, 0.25)})
+    s.control.ask("skip", ["ccc"], {"ccc"})
+    s.once()
+    s.choose({"parts_model": ""})
+    s.task(["bbb"], "parts", MODEL)
+    panel._steps[1] = None
+    with shown(browser, s) as page:
+        sync_api.expect(page.locator("#arch")).to_contain_text("Aaa")
+        sync_api.expect(page.locator("#arch")).to_contain_text("Ccc")
+        sync_api.expect(page.locator("#rows")).to_contain_text("Bbb")
+        sync_api.expect(page.locator("#rows")).not_to_contain_text("Aaa")
+        page.click("#pa")
+        sync_api.expect(page.locator("#picked")).to_have_text("1 picked")
+        page.click("#pq")
+        sync_api.expect(page.locator("#picked")).to_have_text("1 picked")
+        sync_api.expect(page.get_by_label("Pick Bbb")).to_be_checked()
+        page.check("#everya")
+        sync_api.expect(page.locator("#picked")).to_have_text("3 picked")
+
+
+def test_the_picked_books_are_asked_every_task_at_one_model_after_a_yes_that_names_the_most_it_costs(opened):
+    s, _, page = opened
+    said = []
+    page.on("dialog", lambda d: (said.append(d.message), d.accept()))
+    page.check("#every")
+    page.select_option("#level", MODEL)
+    page.select_option("#ltasks", "*")
+    page.click("#lgo")
+    sync_api.expect(page.locator("#rows")).to_contain_text("to be done again")
+    assert s.control.picks == {b: {f: MODEL for f in service.FEATURES} for b in ("aaa", "bbb")}
+    assert "for the outline, corrections, pictures, mechanics, rule parts, amounts, passages, terse lines, read again of 2 books" in said[0] and "At most $" in said[0] and "as batches" in said[0]
+    page.select_option("#level", "-")
+    page.select_option("#ltasks", "fixes")
+    page.click("#lgo")
+    for _ in range(50):
+        if s.control.picks["aaa"]["fixes"] == "":
+            break
+        page.wait_for_timeout(100)
+    assert "Ask nothing more for the corrections of 2 books" in said[-1]
+    assert {b: p["fixes"] for b, p in s.control.picks.items()} == {"aaa": "", "bbb": ""} and s.control.picks["aaa"]["tag"] == MODEL
+
+
+def test_a_pasted_key_offers_the_connection_it_looks_like_and_the_kind_says_what_it_offers(browser, place):  # noqa: F811
+    put(place, "Aaa.pdf", b"%PDF one")
+    s, _ = make(place, panel_password="a word")
+    s.once()
+    with shown(browser, s) as page:
+        page.locator("summary", has_text="Models and spending").click()
+        page.select_option("#preset", label="Another OpenAI-compatible API")
+        sync_api.expect(page.locator("#ckind")).to_contain_text("one request at a time")
+        page.fill("#ckey", "sk-or-v1-0123456789")
+        sync_api.expect(page.locator("#cguess")).to_contain_text("looks like one of OpenRouter's")
+        page.get_by_role("button", name="Use OpenRouter").click()
+        sync_api.expect(page.locator("#cname")).to_have_value("OpenRouter")
+        sync_api.expect(page.locator("#curl")).to_have_value("https://openrouter.ai/api/v1")
+        sync_api.expect(page.locator("#ckey")).to_have_value("sk-or-v1-0123456789")
+        sync_api.expect(page.locator("#cguess")).to_be_empty()
+        page.select_option("#preset", label="Anthropic, another account")
+        sync_api.expect(page.locator("#ckind")).to_contain_text("as batches; its models take an effort (low, medium, high, xhigh, max), which the service does not send yet")
+
+
+def test_a_build_is_deleted_and_the_finished_ones_cleared_after_a_yes_and_a_linked_file_says_where_it_is(opened):
+    s, _, page = opened
+    made = paths.exports_dir(s.root)
+    made.mkdir(parents=True, exist_ok=True)
+    for name in ("one-srd.md", "one-srd.json", "two-srd.md", "two-srd.json"):
+        (made / name).write_text("x")
+    s.builds = [
+        {"id": "one-srd", "kind": "srd", "books": ["aaa"], "state": "done", "why": "", "files": ["one-srd.md"]},
+        {"id": "two-srd", "kind": "srd", "books": ["aaa"], "state": "stopped", "why": "", "files": ["two-srd.md"]},
+        {"id": "wait-srd", "kind": "srd", "books": ["bbb"], "state": "waiting", "why": "", "files": []},
+    ]
+    shown = []
+    panel.OPENER[0] = lambda p: shown.append(p) or True
+    try:
+        page.get_by_role("tab", name="Build").click()
+        said = []
+        page.on("dialog", lambda d: (said.append(d.message), d.dismiss() if len(said) == 1 else d.accept()))
+        page.click('[aria-label="Delete build one-srd"]')
+        page.wait_for_timeout(300)
+        assert "and its 1 file(s)" in said[0] and "out folder stays" in said[0] and (made / "one-srd.md").exists(), "no is no"
+        page.click('[aria-label="Delete build one-srd"]')
+        sync_api.expect(page.locator("#builds")).not_to_contain_text("one-srd")
+        assert not (made / "one-srd.md").exists() and not (made / "one-srd.json").exists()
+        page.click('#builds [aria-label="Where is it: Markdown"]')
+        sync_api.expect(page.locator("#toast")).to_contain_text("Opened in the file explorer")
+        assert shown == [(made / "two-srd.md").resolve()], "a page open on the service's own machine opens it there"
+        sync_api.expect(page.locator("#bclear")).to_have_text("Delete the finished and stopped builds (1)")
+        page.click("#bclear")
+        sync_api.expect(page.locator("#builds")).not_to_contain_text("two-srd")
+        assert [b["id"] for b in s.builds] == ["wait-srd"] and not (made / "two-srd.md").exists()
+    finally:
+        panel.OPENER[0] = None

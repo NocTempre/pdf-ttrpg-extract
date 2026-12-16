@@ -65,14 +65,18 @@ ROOM = 2e9
 
 FEATURES = {
     "outline": "Where each book's parts begin",
+    "fixes": "Corrections: where the extraction, the OCR and the page image disagree, what the page prints (stored beside the extraction, not applied)",
+    "depicts": "Pictures: what each shows (a creature, a map, a character, a diagram, an ornament...) and short subject words, to search and filter them by",
     "tag": "Game mechanics: where each is defined and used",
     "parts": "The parts of each rule",
     "ties": "Amounts: what each is of, and when it holds",
     "sort": "What each passage is, and who may read it: anyone, the judge, or nobody before play, a spoiler (the Build tab needs this)",
+    "compact": "Terse lines: each section's sentences said again in fewer words, each line citing them (the ultra-lite needs this, D148)",
+    "reread": "A second reading of the terse lines, naming what they lose; a section is printed in them only when read again with nothing lost",
 }
 """What a model is asked, each by the command of that name, and said for a person."""
 
-KEPT = (("outline", "outline"), ("tag", "tags"), ("parts", "parts"), ("ties", "ties"), ("sort", "sort"))
+KEPT = (("outline", "outline"), ("fixes", "fixes"), ("depicts", "depicts"), ("tag", "tags"), ("parts", "parts"), ("ties", "ties"), ("sort", "sort"), ("compact", "compact"), ("reread", "reread"))
 """Each feature and the folder of a book its runs are kept in."""
 
 PRICES = {"claude-haiku-5-5": (0.05, 0.25), "claude-sonnet-5-5": (1.0, 5.0), "claude-opus-5-5": (2.0, 10.0)}
@@ -88,12 +92,19 @@ SWEEP, POLL = 600.0, 300.0
 """Seconds between looks at what to send and collect while books are worked on, and between two questions about one batch."""
 
 
+LACKS = {"fixes": "_fixes_lack", "depicts": "_depicts_lack"}
+"""The model steps that read the book's folder beside the extraction (its OCR,
+its pictures), each with what says what they still wait for. Each reads every
+block, whatever the outline says, and is sent without one."""
+
+
 REDO: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "all": (("",), ()),
     "images": (("source/{book}.manifest.json",), ("source",)),
     "stream": (("stream",), ("stream",)),
     "ocr": (("ocr", "readings.json"), ("ocr", "readings")),
     **{feature: ((folder,), (feature, f"{feature}-collect", *(("requests",) if feature == "tag" else ()))) for feature, folder in KEPT},
+    "compact": (("compact", "reread"), ("compact", "compact-collect", "reread", "reread-collect")),  # a second reading is of the lines set aside
 }
 """A step a person can have done again -> (what of the book's folder is set aside, the stages whose failures are forgotten). "all" is the whole folder and every failure."""
 
@@ -116,16 +127,21 @@ class Settings:
     ocr_threads: int = 0  # 0: the engine's own choice
     ocr_device: str = "cpu"
     outline_model: str = ""  # no model: the stage is left out
+    fixes_model: str = ""
+    depicts_model: str = ""
     tag_model: str = ""
     parts_model: str = ""
     ties_model: str = ""
     sort_model: str = ""
+    compact_model: str = ""
+    reread_model: str = ""
     limit_usd: float = 0.0  # all spending, ever, of this data directory; 0: no check (D129)
     book_limit_usd: float = 0.0  # of one book; 0: only the limit above
     prices: Mapping[str, tuple[float, float]] = field(default_factory=dict)  # model -> dollars a million tokens, in and out
     aliases: Mapping[str, str] = field(default_factory=dict)  # file name -> the book's short name
     folder_in: Path | None = None  # where PDFs are put, when it is not the inbox itself
     folder_out: Path | None = None  # where finished books are copied to
+    out_seen_as: str = ""  # the 'out' folder as the owner's own machine names it (a share), for the page's "where is it" (D154)
     panel_port: int = 0  # the web page; 0: none
     panel_password: str = field(default="", repr=False)  # without one the page cannot change models or money
     api_key: str = field(default="", repr=False)  # given to the stages that ask a model, and never printed
@@ -222,6 +238,7 @@ def read_settings(path: Path | None) -> Settings:
         aliases={str(k): str(v) for k, v in data.get("aliases", {}).items()},
         folder_in=Path(places["in"]) if places.get("in") else None,
         folder_out=Path(places["out"]) if places.get("out") else None,
+        out_seen_as=str(places.get("out_seen_as", "")),
         panel_port=int(data.get("panel", {}).get("port", 0)),
         panel_password=str(data.get("panel", {}).get("password", "")),
         api_key=str(data.get("api", {}).get("key", "")).strip(),
@@ -265,7 +282,7 @@ class Purse:
 
     def at_most(self, model: str, size: Mapping[str, int], max_tokens: int) -> float:
         into, out = self.settings.price(model) or (0.0, 0.0)
-        return (size["total_chars"] / CHARS_PER_TOKEN * into + size["requests"] * max_tokens * out) / 1e6
+        return ((size["total_chars"] / CHARS_PER_TOKEN + size.get("image_tokens", 0)) * into + size["requests"] * max_tokens * out) / 1e6
 
     def why_not(self, book: str, model: str, usd: float) -> str:
         """Why a batch of at most `usd` may not be sent, or ''. A limit of 0
@@ -873,18 +890,70 @@ class Service:
             if self._out(book, feature):
                 raise ValueError(f"{book}: an answer is still out at the API; cancel it first, or wait until it is back")
 
-    def task(self, books: Sequence[str], feature: str, model: str) -> None:
+    def task(self, books: Sequence[str], feature: str, model: str, again: bool = True) -> None:
         """Ask `model` for one task of some books, whatever is picked for all.
-        A run in use is stored, not lost. '' asks nothing more for it there."""
-        self._there(books, feature)
+        A run in use is stored, not lost. '' asks nothing more for it there.
+        With `again` False a book answered for it keeps its answer, and the
+        model is picked only for when it is asked next."""
+        self.tasks(books, [feature], model, again)
+
+    def tasks(self, books: Sequence[str], features: Sequence[str], model: str, again: bool = True) -> None:
+        """`task` for several tasks at one model: every one is checked
+        before any is changed, so a refusal changes nothing."""
+        self._there(books)
+        if not features or any(f not in FEATURES for f in features):
+            raise ValueError("no such task")
         if model:
             if self.settings.price(model) is None:
                 raise ValueError("there is no such model, or no price is given for it")
-            self._none_out(books, feature)
-        self.control.change(lambda: [self.control.picks.setdefault(b, {}).__setitem__(feature, model) for b in books])
+            for feature in features:
+                self._none_out(books, feature)
+        self.control.change(lambda: [self.control.picks.setdefault(b, {}).__setitem__(f, model) for b in books for f in features])
         if model:
             self.control.ask("include", books, set(books))
-            self._again_task(books, feature)
+            for feature in features:
+                asked = [b for b in books if again or not self.has_answer(b, feature)]
+                if asked:
+                    self._again_task(asked, feature)
+
+    def has_answer(self, book: str, feature: str) -> bool:
+        """Whether a collected answer of the task is in use for the book."""
+        folder = dict(KEPT)[feature]
+        return any((paths.book_dir(self.root, book) / folder).glob("*/raw.jsonl" if feature == "tag" else "*/*/raw.jsonl"))
+
+    def estimate(self, books: Sequence[str], features: Sequence[str], model: str, again: bool = True) -> dict:
+        """The most asking `model` for these tasks of these books could cost,
+        as the purse would put aside for each batch, and the ones that cannot
+        be sized yet with why. Nothing is sent or held."""
+        self._there(books)
+        if any(f not in FEATURES for f in features):
+            raise ValueError("there is no such task")
+        if model and self.settings.price(model) is None:
+            raise ValueError("there is no such model, or no price is given for it")
+        usd, unknown, sized, kept = 0.0, [], 0, 0
+        for book in books:
+            blocks, profile = paths.blocks_path(self.root, book), paths.profile_path(self.root, book)
+            for feature in features:
+                if not again and self.has_answer(book, feature):
+                    kept += 1  # answered, and not asked again
+                    continue
+                if feature == "outline":
+                    unknown.append([book, feature, "the outline is sized when it is sent"])
+                    continue
+                if not (blocks.exists() and profile.exists()):
+                    unknown.append([book, feature, "the book is not extracted yet"])
+                    continue
+                if feature in LACKS and (lacks := getattr(self, LACKS[feature])(book)):
+                    unknown.append([book, feature, f"it waits for {lacks}"])
+                    continue
+                try:
+                    size, cap = self._size(book, feature, _mtime(blocks, profile))
+                except (OSError, ValueError, KeyError, ImportError) as error:
+                    unknown.append([book, feature, f"cannot be sized yet: {type(error).__name__}"])
+                    continue
+                usd += self.purse.at_most(model, size, cap) if model else 0.0
+                sized += 1
+        return {"usd": round(usd, 4), "sized": sized, "unknown": unknown, "kept": kept, "free": self.settings.free(model)}
 
     def _again_task(self, books: Sequence[str], feature: str) -> None:
         self.control.ask("redo", books, set(books), feature)
@@ -1284,6 +1353,14 @@ class Service:
         recipe = Recipe.of(settings) if settings is not None else recipe_of(kind)  # stored readings alone make a build that withholds no reader's passages
         if recipe.redact and not any(paths.srd_redactions_dir(self.root, book).glob("*.json")):
             return "it has no stored redaction: the build takes the setting's names out with the redactions stored by the srd-redact command"
+        if recipe.compact and not any((home / "compact").glob("*/*/raw.jsonl")):
+            if any((home / "compact").glob("*/*/batch.json")):
+                return "its terse lines are being written at the API"
+            return "it has no stored terse lines: they are asked with the compact command and read again with the reread command"
+        if recipe.compact and not any((home / "reread").glob("*/*/raw.jsonl")):
+            if any((home / "reread").glob("*/*/batch.json")):
+                return "its terse lines are being read again at the API"
+            return "its terse lines are not read again yet: a section is printed in them only once a second reading finds nothing lost"
         if any((home / "sort").glob("*/*/raw.jsonl")) or (recipe.labels and recipe.readers == set(READERS) and any(paths.srd_readings_dir(self.root, book).glob("*.json"))):
             return ""
         if any((home / "sort").glob("*/*/batch.json")):
@@ -1334,6 +1411,55 @@ class Service:
             else:
                 one.update(state="stopped", why=one["why"] or self._why("_exports", stage, EXIT_REFUSED if code is None else code))
             store.write_json(self.builds_path, self.builds)
+
+    def drop_build(self, ident: str) -> int:
+        """Delete one build: its entry and its own files in the data directory
+        (a file another build also lists stays). Not while it is being made.
+        A copy already sent to the 'out' folder stays: the service deletes
+        nothing there. Returns the files deleted (D154)."""
+        one = next((b for b in self.builds if b["id"] == ident), None)
+        if one is None:
+            raise ValueError("no such build")
+        if self.now.get("build") == ident:
+            raise ValueError("it is being built; stop it first")
+        keep = {f for b in self.builds if b is not one for f in b.get("files", ())}
+        home = paths.exports_dir(self.root)
+        gone = 0
+        for name in {*one.get("files", ()), f"{ident}.json"} - keep:
+            if not name or "/" in name or "\\" in name or name in (".", "..") or Path(name).name != name:
+                continue  # only a bare name directly in the folder of builds
+            made = home / name
+            if made.is_file():
+                made.unlink()
+                gone += 1
+        self.builds = [b for b in self.builds if b is not one]
+        store.write_json(self.builds_path, self.builds)
+        self.say(f"build {ident} deleted, {gone} file(s)")
+        return gone
+
+    def clear_builds(self) -> int:
+        """Delete every build that is done or stopped, and its files; one
+        waiting or being made stays. Returns the builds deleted."""
+        cleared = [b["id"] for b in self.builds if b["state"] in ("done", "stopped") and self.now.get("build") != b["id"]]
+        for ident in cleared:
+            self.drop_build(ident)
+        return len(cleared)
+
+    def where(self, found: Path) -> dict:
+        """Where a file of the data directory is, for a person to find it: in
+        the 'out' folder, under the name the owner's machine gives it, when
+        the file was sent there as it is now; else on the service's disk."""
+        try:
+            name = found.relative_to(self.root).as_posix()
+        except ValueError:
+            return {"path": str(found), "where": "service"}
+        stat = found.stat() if found.is_file() else None
+        sent = self.outward is not None and stat is not None and self.outward.sent.get(name) == [stat.st_size, stat.st_mtime_ns]
+        if self.outward is not None and (sent or (found.is_dir() and (self.settings.folder_out / name).is_dir())):
+            top = self.settings.out_seen_as or str(self.settings.folder_out)
+            sep = "\\" if "\\" in top else "/"
+            return {"path": top.rstrip("/\\") + sep + name.replace("/", sep), "where": "out"}
+        return {"path": str(found), "where": "service"}
 
     def queue(self) -> list[str]:
         """The books in the order they are worked on, those left out apart."""
@@ -1440,7 +1566,11 @@ class Service:
         manifest = paths.source_dir(root, alias) / f"{alias}.manifest.json"
         # The stream says which tables and pictures the page prints turned (D131).
         made_from = _mtime(blocks, profile, *answered, *self._stored_tags(alias), paths.stream_dir(root, alias) / "style.json")
-        if _mtime(manifest) < made_from:
+        # A source drawn before its pictures kept a record of what they were drawn from is drawn again, once: a free step (D150).
+        # So is one drawn before its crops' record named a profile, which the picture step waits for (D153).
+        drawn = paths.source_audit_record(root, alias)
+        record = store.read_json(drawn) if drawn.exists() else None
+        if _mtime(manifest) < made_from or not (isinstance(record, dict) and record.get("crops")):
             if not self.do(book, "source", ["source", "--book", alias, *pdf], made_from, fine=(EXIT_OK, EXIT_GATE)):
                 return
         if _mtime(paths.abbreviations_path(root, alias)) < (newest := _mtime(blocks, profile)):
@@ -1466,7 +1596,9 @@ class Service:
     def _size(self, alias: str, feature: str, reads: int) -> tuple[dict[str, int], int]:
         """(what the batch would send, its output cap). The outline may leave
         blocks out of it, so this is the most."""
-        from . import modelparts, modelties, prompt, sorting
+        import importlib
+
+        from . import prompt
         from .models import PageRequest
 
         key = (alias, feature, reads)
@@ -1474,9 +1606,17 @@ class Service:
             if feature == "tag":
                 size = tagger.estimate(store.read_jsonl(paths.tags_dir(self.root, alias, prompt.PROMPT_VERSION) / "requests.jsonl", PageRequest)), TAG_TOKENS
             else:
-                kind = {"parts": modelparts, "ties": modelties, "sort": sorting}[feature]
                 cal = Calibration(store.load_blocks(self.root, alias), store.load_profile(self.root, alias))
-                size = tagger.estimate(kind.build_requests(cal), kind.spec()), kind.DEFAULT_MAX_TOKENS
+                if feature == "reread":  # what the stored terse lines would be read again by
+                    from . import compact, reread
+
+                    made, _ = compact.stored(self.root, cal)
+                    asked = reread.build_requests(cal, made) if made is not None else ()
+                    size = tagger.estimate(asked, reread.spec()), reread.DEFAULT_MAX_TOKENS
+                else:
+                    kind = importlib.import_module({"fixes": ".modelfixes", "depicts": ".modeldepicts", "parts": ".modelparts", "ties": ".modelties", "sort": ".sorting", "compact": ".compact"}[feature], __package__)
+                    asked = kind.build_requests(cal, root=self.root) if feature in LACKS else kind.build_requests(cal)  # its OCR and pictures are read from the book's folder
+                    size = tagger.estimate(asked, kind.spec()), kind.DEFAULT_MAX_TOKENS
             self.sizes[key] = size
         return self.sizes[key]
 
@@ -1503,8 +1643,17 @@ class Service:
             model = self.model(alias, feature)
             if not model or self.halt():
                 continue
-            if feature != "tag" and not any((home / "outline").glob("*/*/raw.jsonl")):
+            if feature not in ("tag", *LACKS) and not any((home / "outline").glob("*/*/raw.jsonl")):
                 self._note(book, f"no {feature}", "it goes by the book's outline, and there is none")
+                continue
+            if feature == "depicts" and self.no_pictures(alias):
+                self._note(book, "no depicts", "")  # nothing to ask: the step stands done
+                continue
+            if feature in LACKS and (lacks := getattr(self, LACKS[feature])(alias)):
+                self._note(book, f"no {feature}", f"it waits for {lacks}")
+                continue
+            if feature == "reread" and not any((home / "compact").glob("*/*/raw.jsonl")):
+                self._note(book, "no reread", "it reads the terse lines again, and none are collected")
                 continue
             if self.stopped(book, feature, reads):
                 book.waits = False
@@ -1522,7 +1671,7 @@ class Service:
             ident = f"{feature}/{alias}/{model}"
             ident = f"{ident}/{1 + sum(i.startswith(ident + '/') for i in self.purse.rows())}"
             self.purse.reserve(ident, alias, feature, model, usd)
-            command = [feature, "--book", alias, *self._to(model, feature != "tag"), "--max-tokens", str(cap), "--yes-spend", *([] if feature == "tag" else ["--all"])]
+            command = [feature, "--book", alias, *self._to(model, feature != "tag"), "--max-tokens", str(cap), "--yes-spend", *([] if feature == "tag" else ["--all"]), *(["--read-all"] if feature in LACKS else [])]
             went = self.do(book, feature, command, reads, halts=False)
             sent = next(iter(sorted((home / folder).glob(f"{deep}batch.json"))), None)
             if went and sent is not None:
@@ -1536,6 +1685,50 @@ class Service:
                 self.purse.release(ident)
             book.waits = False
         self._note(book, "sent to a model, no answer yet", ", ".join(out))
+
+    def _fixes_lack(self, alias: str) -> str:
+        """What the corrections step reads and is not there yet: the pages
+        drawn again from this extraction and profile, so a picture is painted
+        with today's furniture (`_asks` runs before `source` in `advance`),
+        and the book's OCR when the settings read it. A book whose PDF gave
+        no pictures is asked without them (`modelfixes`), and does not wait
+        for them for good. '' when all is there."""
+        drawn = paths.source_audit_record(self.root, alias)  # what the pictures were drawn from (`modelfixes.images_current` checks it in full)
+        lacks = [what for what, there in (
+            ("the page images", drawn.exists() and _mtime(drawn) >= _mtime(paths.blocks_path(self.root, alias), paths.profile_path(self.root, alias))),
+            ("the OCR", not self.settings.ocr or ocr.finished(paths.ocr_dir(self.root, alias), {})),
+        ) if not there]
+        return " and ".join(lacks)
+
+    def _crops(self, alias: str) -> dict | None:
+        """The record of the book's crops (`pictures.RECORD`) when `source`
+        wrote it after the extraction and profile last changed, else None."""
+        from . import pictures
+
+        record = paths.source_dir(self.root, alias) / "assets" / pictures.RECORD
+        made = store.read_json(record) if record.is_file() else None
+        fresh = _mtime(record) >= _mtime(paths.blocks_path(self.root, alias), paths.profile_path(self.root, alias)) if record.is_file() else False
+        return made if isinstance(made, dict) and fresh else None
+
+    def no_pictures(self, alias: str) -> bool:
+        """The book's current crops record holds no crop: it prints no
+        picture, or none could be cut. The picture step has nothing to ask."""
+        made = self._crops(alias)
+        return made is not None and "profile" in made and not any(p.get("file") for p in made.get("pictures", {}).values())
+
+    def _depicts_lack(self, alias: str) -> str:
+        """What the picture step reads and is not there yet: crops of the
+        book's pictures cut from this extraction with this profile
+        (`modeldepicts.crops_current` checks it in full; `_asks` runs before
+        `source` in `advance`), and the book's OCR, without which no crop is
+        sent (`modeldepicts.NO_OCR`). '' when all is there; a book with no
+        crop is not asked at all (`no_pictures`)."""
+        made = self._crops(alias)
+        lacks = [what for what, there in (
+            ("the crops of its pictures, cut with the PDF", made is not None and "profile" in made),
+            ("the OCR, which the settings turn off" if not self.settings.ocr else "the OCR", self.settings.ocr and ocr.finished(paths.ocr_dir(self.root, alias), {})),
+        ) if not there]
+        return " and ".join(lacks)
 
     def _collect(self, book: Book, feature: str, sent: Path) -> bool:
         """Ask about one batch, at most every few minutes; True when its answers are stored."""

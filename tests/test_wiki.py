@@ -59,7 +59,10 @@ def test_each_section_and_term_is_a_tiddler_and_every_value_is_a_string(tmp_path
     assert {t["created"] for t in made.tiddlers} == {"20261215093005123"}, "YYYYMMDDhhmmssXXX, UTC"
     assert len(by) == len(made.tiddlers), "no two tiddlers share a title"
     # The same heading twice is told apart by the heading above it.
-    assert {"Abilities (Grey Vorls)", "Abilities (Tarrows)"} <= set(by) and "Abilities" not in by
+    assert {"Abilities (Grey Vorls)", "Abilities (Tarrows)"} <= set(by)
+    # ... and gathered under its bare name, which each of them links to.
+    assert by["Abilities"]["tags"] == f"[[{wiki.SHARED}]]" and by["Abilities"]["text"].endswith("''Every section of this name:'' [[Abilities (Grey Vorls)]] · [[Abilities (Tarrows)]]")
+    assert by["Abilities (Tarrows)"]["text"].endswith("''Every section of this name:'' [[Abilities]]") and by[wiki.SHARED]["text"] == "* [[Abilities]]"
     assert by["Abilities (Grey Vorls)"]["tags"] == "[[Grey Vorls]]" and by["Grey Vorls"]["tags"] == "[[The Book of Tarrows]]"
     assert by["Grey Vorls"]["list"] == "[[Abilities (Grey Vorls)]]" and by[wiki.ROOT]["list"] == "[[The Book of Tarrows]]"
     assert '<<toc-selective-expandable tag:"""The Book of Tarrows""">>' in by["The Book of Tarrows"]["text"]
@@ -69,6 +72,8 @@ def test_each_section_and_term_is_a_tiddler_and_every_value_is_a_string(tmp_path
     assert "|!Roll|!Result|\n|1|Tumbles|\n|2|Sits|" in text
     assert "''See:'' [[Gate]] · [[Tumbles]]" in text, "links to the index's terms its words name"
     assert by["Tumbles"]["tags"] == wiki.INDEX and "* [[Abilities (Grey Vorls)]], page 1" in by["Tumbles"]["text"]
+    # A section that names a term and is not where the index points is named in the term, apart from the index's own.
+    assert by["Tumbles"]["text"].endswith("''Named in:'' [[Abilities (Tarrows)]]") and "Grey Vorls)]]" not in by["Tumbles"]["text"].split("Named in")[1]
     assert by[wiki.INDEX]["text"] == "* [[Gate]]\n* [[Tumbles]]"
     assert by["Abilities (Grey Vorls)"]["book"] == "vv" and by["Abilities (Grey Vorls)"]["page"] == "1"
     report = wiki.render(made, [one])
@@ -82,6 +87,9 @@ def test_two_books_share_their_index_terms(tmp_path):
     # "Grey Vorls" stands in both books, under the same heading: told apart by book and folio.
     assert {"Grey Vorls (The Book of Tarrows, p. 1)", "Grey Vorls (The Book of Snibbets, p. 1)"} <= set(by)
     assert by["Tumbles"]["text"].count("* [[") == 4 and by["Tumbles"]["text"].count("(The Book of Snibbets") == 2, "one term, its sections in each book"
+    # A heading in both books is gathered across them, a line a book.
+    assert by["Grey Vorls"]["text"].endswith("''Every section of this name:''\n\n* //The Book of Tarrows//: [[Grey Vorls (The Book of Tarrows, p. 1)]]\n* //The Book of Snibbets//: [[Grey Vorls (The Book of Snibbets, p. 1)]]")
+    assert by["Tumbles"]["text"].endswith("''Named in:''\n\n* //The Book of Tarrows//: [[Abilities (Tarrows)]]\n* //The Book of Snibbets//: [[Abilities (Snibbets)]]")
 
 
 def test_markup_at_a_line_start_and_a_pipe_in_a_cell_are_kept_as_printed():
@@ -192,3 +200,131 @@ def test_every_link_tag_and_list_entry_names_a_tiddler(tmp_path):
     links = [m for t in made.tiddlers for m in re.findall(r"\[\[(?:[^|\]]*\|)?([^\]]+)\]\]", t["text"])]
     named = [n for t in made.tiddlers for f in ("tags", "list") for n in _named(t.get(f, ""))]
     assert links and named and set(links) <= titles and set(named) <= titles
+
+
+def contents_book(tmp_path, short: bool = False):
+    """Contents on page 1, two parts that name each other, and an index whose one term is also a heading;
+    `short`: a short form said in the first part, printed in the second, and an index term for its words."""
+    b = BookBuilder("cb")
+    contents_head = b.heading("Contents")
+    contents_line = b.text("Tumbling 3 Vorl Herding 4")
+    b.page_turn()
+    b.text("A page of credits.")
+    b.page_turn()
+    b.heading("TUMBLING")
+    b.text("A vorl tumbles past the gate; vorl herding brings it home at dusk.")
+    if short:
+        b.text("Each vorl has Vorl Points (VP) that a fall takes away.")
+    b.page_turn()
+    b.heading("Vorl Herding")
+    b.text("Grey vorls are herded at dusk, and tumbling ones are herded twice.")
+    if short:
+        b.text("A herded vorl gets back 2 VPs at dusk.")
+    b.page_turn()
+    index_head = b.heading("Index")
+    index_line = b.text("Tumbling 3 Vorl, Grey 4" + (" Vorl Points 3" if short else ""))
+    built = b.build()
+    cal = Calibration(built, profile_for(built))
+    unread = {contents_head.id: "contents", contents_line.id: "contents", index_head.id: "index", index_line.id: "index"}
+    source = sourcedoc.make(cal, unread, made_from={"outline": "synthetic", "profile": sourcedoc.profile_digest(cal)})
+    out = tmp_path / "cb" / "source" / "cb.md"
+    sourcedoc.write(source, out, title="cb: source document")
+    _, entries = sourcedoc.read(out)
+    from ttrpg_extract import abbreviations
+
+    record = abbreviations.record(cal, abbreviations.read(cal)) if short else None
+    return wiki.Book("cb", "Contents Book", cal, entries, out.parent, navigation.make(cal, None, unread), record)
+
+
+def test_a_heading_its_words_name_links_back_and_a_term_is_joined_to_the_heading_of_its_name(tmp_path):
+    made = wiki.make([contents_book(tmp_path)], WHEN)
+    by = {t["title"]: t for t in made.tiddlers}
+    tumbling, herding, term = by["TUMBLING"]["text"], by["Vorl Herding"]["text"], by["Tumbling"]["text"]
+    assert "''See:'' [[Vorl Herding]]" in tumbling and "[[Tumbling]]" not in tumbling.split("''See:''")[1].split("\n")[0], "a section does not see its own name"
+    assert tumbling.endswith("''Index:'' [[Tumbling]]"), "the section links to the term of its name"
+    assert "''See:'' [[Tumbling]]" in herding and herding.endswith("''Named in:'' [[TUMBLING]]"), "the heading named lists the section that names it"
+    assert term.startswith(wiki.PRAGMA + "\n\n* [[TUMBLING]], page 3\n\n''Every section of this name:'' [[TUMBLING]]"), "the term holds the heading of its name"
+    assert term.endswith("''Named in:'' [[Vorl Herding]]")
+    assert made.counts["joined"] == 1 and made.counts["names"] == 0 and made.counts["back"] == 2
+    # The index finds "Vorl, Grey" turned about at its comma, which no whole-word match of the section's words does:
+    # the section links back to it all the same.
+    assert "* [[Vorl Herding]], page 4" in by["Vorl, Grey"]["text"] and "[[Vorl, Grey]]" not in herding.split("''See:''")[1].split("\n")[0]
+    assert "''Indexed under:'' [[Vorl, Grey]]" in herding and made.counts["indexed"] == 1
+
+
+def test_every_link_from_a_section_is_answered_by_its_target(tmp_path):
+    for books in ([written(tmp_path / "a", "vv", "Tarrows"), written(tmp_path / "a", "ww", "Snibbets")], [contents_book(tmp_path / "b")],
+                  [contents_book(tmp_path / "c", short=True)], [with_keywords(contents_book(tmp_path / "d", short=True))]):
+        made = wiki.make(books, WHEN)
+        by = {t["title"]: t for t in made.tiddlers}
+        pairs = [(t["title"], target) for t in made.tiddlers if "''See:''" in t["text"]
+                 for target in re.findall(r"\[\[([^\]|]+)\]\]", t["text"].split("''See:''")[1].split("\n")[0])]
+        # ... and every link from a term or a gathered name, the index's own included.
+        pairs += [(t["title"], target) for t in made.tiddlers if any(g in t.get("tags", "") for g in (wiki.INDEX, wiki.SHARED, wiki.ABBREVIATIONS, wiki.KEYWORDS))
+                  for target in re.findall(r"\[\[([^\]|]+)\]\]", t["text"])]
+        assert pairs and all(f"[[{source}]]" in by[target]["text"] for source, target in pairs), [p for p in pairs if f"[[{p[0]}]]" not in by[p[1]]["text"]]
+
+
+def test_a_short_form_is_a_tiddler_linked_both_ways_with_where_it_is_said_and_printed(tmp_path):
+    made = wiki.make([contents_book(tmp_path, short=True)], WHEN)
+    by = {t["title"]: t for t in made.tiddlers}
+    vp = by["VP"]
+    assert vp["tags"] == wiki.ABBREVIATIONS and by[wiki.ABBREVIATIONS]["text"] == "* [[VP]]" and made.counts["abbreviations"] == 1
+    assert "* Vorl Points ([[Vorl Points]]); said in [[TUMBLING]], page 3" in vp["text"], "what it stands for, its gathered name, and where it is said"
+    assert vp["text"].endswith("''Printed in:'' [[Vorl Herding]]"), "a plural is printed too; the section that says it is not listed again"
+    assert by["TUMBLING"]["text"].endswith("''Abbreviations:'' [[VP]]") and "''Abbreviations:'' [[VP]]" in by["Vorl Herding"]["text"]
+    assert by["Vorl Points"]["text"].endswith("''Short form:'' [[VP]]"), "the term its words name links to the short form"
+    report = wiki.render(made, [contents_book(tmp_path / "again", short=True)])
+    assert "1 abbreviation(s)" in report and "VP" not in report and "vorl" not in report.lower()
+
+
+def with_keywords(book):
+    """The book with keyword rows as `snips.rows` gives them: "dusk" defined in Vorl Herding and printed under
+    TUMBLING, and "tumbling", which the index already holds, printed in Vorl Herding."""
+    import dataclasses
+
+    block = {b.text.split(";")[0].split(",")[0]: b.id for b in book.cal.flow}
+    tumbles, herded = block["A vorl tumbles past the gate"], block["Grey vorls are herded at dusk"]
+    rows = [{"text": "dusk", "block": tumbles, "basis": "first", "folio": "3"},
+            {"text": "Dusk", "block": herded, "basis": "defined", "folio": "4"},
+            {"text": "tumbling", "block": herded, "basis": "index", "folio": "4"}]
+    return dataclasses.replace(book, keywords=rows)
+
+
+def test_a_keyword_the_tag_store_located_is_gathered_and_linked_both_ways(tmp_path):
+    made = wiki.make([with_keywords(contents_book(tmp_path, short=True))], WHEN)
+    by = {t["title"]: t for t in made.tiddlers}
+    assert by["dusk"]["tags"] == wiki.KEYWORDS and by[wiki.KEYWORDS]["text"] == "* [[dusk]]"
+    assert by["dusk"]["text"] == wiki.PRAGMA + "\n\n''Defined in:'' [[Vorl Herding]], page 4\n\n''Keyword in:'' [[TUMBLING]]"
+    assert "''Keywords:'' [[dusk]]" in by["TUMBLING"]["text"] and "''Keywords:'' [[dusk]]" in by["Vorl Herding"]["text"]
+    # "tumbling" joins the index term; the section that prints it names it already, so nothing is listed twice.
+    assert made.counts["keywords"] == 1 and made.counts["keywords joined"] == 1 and "Keyword in" not in by["Tumbling"]["text"]
+    assert "[[Tumbling]]" not in by["Vorl Herding"]["text"].split("''Keywords:''")[1]
+    book = contents_book(tmp_path / "none")
+    assert "no tag store: cb" in wiki.render(wiki.make([book], WHEN), [book]), "a book without a tag store is built without keywords"
+
+
+def test_the_command_reads_the_keywords_of_a_book_with_a_tag_store(tmp_path):
+    import test_snips
+
+    from ttrpg_extract import cli, paths, store
+
+    built, ids = test_snips.book()
+    store.save_extraction(tmp_path, "vorls", {"origin": {}}, built)
+    store.save_profile(tmp_path, profile_for(built))
+    cal = Calibration(store.load_blocks(tmp_path, "vorls"), store.load_profile(tmp_path, "vorls"))
+    source = sourcedoc.make(cal, {}, made_from={"outline": "synthetic", "profile": sourcedoc.profile_digest(cal)})
+    sourcedoc.write(source, paths.source_dir(tmp_path, "vorls") / "vorls.md", title="vorls: source document")
+
+    def built_wiki():
+        assert cli.main(["--data-dir", str(tmp_path), "wiki", "--book", "vorls", "--name", "vaults", "--empty", str(tmp_path / "none.html")]) == cli.EXIT_OK
+        out = paths.exports_dir(tmp_path)
+        return {t["title"]: t for t in json.loads((out / "vaults.tiddlers.json").read_text(encoding="utf-8"))}, store.read_json(out / "vaults.json")
+
+    by, record = built_wiki()
+    assert record["books"]["vorls"]["keywords"] is False and wiki.KEYWORDS not in by, "no tag store: built without keywords"
+    test_snips.write_store(tmp_path, cal, ids)
+    by, record = built_wiki()
+    assert record["books"]["vorls"]["keywords"] is True and record["version"] == wiki.VERSION
+    assert by[wiki.KEYWORDS]["text"] == "* [[gribble key]]\n* [[gribble wall]]"
+    assert "''Defined in:'' [[VAULTS]], page" in by["gribble wall"]["text"] and "''Keywords:'' [[gribble key]] · [[gribble wall]]" in by["VAULTS"]["text"]

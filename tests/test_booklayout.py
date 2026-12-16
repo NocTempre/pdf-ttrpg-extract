@@ -8,6 +8,7 @@ pymupdf = pytest.importorskip("pymupdf")
 pytest.importorskip("pypdfium2")
 
 import dataclasses  # noqa: E402
+import unicodedata  # noqa: E402
 
 import synth  # noqa: E402
 
@@ -211,3 +212,110 @@ def test_layout_settings_are_taken_from_a_word_json_or_a_record_and_anything_els
     for bad in ("grand", '{"design": "grand"}', {"art": "all"}, {"furniture": "no"}, {"columns": 4}, {"columns": True}, {"frames": 2}, ["book"]):
         with pytest.raises(ValueError):
             booklayout.Settings.of(bad)
+
+
+def test_a_page_laid_out_on_its_own_keeps_its_pictures_and_its_folio_and_side(tmp_path, stored):
+    _root, cal, _pdf, design, (first, second, *_rest) = stored
+    page = cal.by_id[first].page
+    comp = composition(cal)
+    # The page's own blocks only: the passage after its last picture may stand on the next page.
+    alone = dataclasses.replace(comp, nodes=tuple(n for n in comp.nodes if n.page == page and n.block_id not in around(cal, second)))
+    folio = 7
+    made = booklayout.lay_out(cal, alone, tmp_path / "alone.pdf", root=_root, design=design, pdf=_pdf, art="kept", first_folio=folio, art_pages=(page,))
+    assert set(made.kept.ids) >= {srd.art_id(first), srd.art_id(second)}
+    without = booklayout.lay_out(cal, alone, tmp_path / "rule.pdf", root=_root, design=design, pdf=_pdf, art="kept", first_folio=folio)
+    assert srd.art_id(second) not in without.kept.ids  # without the page held, its passages decide
+    # Its folio is the one given, at the place of that folio's side.
+    side = folio % 2
+    place = next(p for p in design.folios if p.parity == side)
+    with pymupdf.open(str(made.out)) as doc:
+        assert doc[0].get_text("text", clip=pymupdf.Rect(*place.box)).strip() == str(folio)
+
+
+def lines_on(page) -> list[tuple[str, float, float]]:
+    """(words, left of the first letter, baseline) of each line of a page."""
+    out = []
+    for block in page.get_text("rawdict")["blocks"]:
+        for line in block.get("lines", ()):
+            chars = [c for s in line["spans"] for c in s["chars"]]
+            inked = [c for c in chars if not c["c"].isspace()]
+            if inked:
+                words = unicodedata.normalize("NFKC", "".join(c["c"] for c in chars))  # the engine sets ligatures
+                out.append((" ".join(words.split()), round(inked[0]["bbox"][0], 1), round(line["spans"][0]["origin"][1], 1)))
+    return out
+
+
+def test_a_book_laid_out_as_printed_puts_every_line_where_the_book_prints_it(tmp_path, stored):
+    root, cal, pdf, design, _shown = stored
+    made = booklayout.lay_out(cal, composition(cal), tmp_path / "printed.pdf", root=root, design=design, pdf=pdf, art="kept", first_folio=cal.folio(1), as_printed=True)
+    assert made.clean, (made.moved, made.layout.spill, made.layout.failures)
+    assert made.moved == () and not made.layout.spill
+    book, built_ = pymupdf.open(str(pdf)), pymupdf.open(str(made.out))
+    assert built_.page_count == book.page_count
+    for k in range(book.page_count):
+        frame = design.frame(cal.folio(k + 1) % 2)
+        inside = lambda line: frame[1] - 3 <= line[2] <= frame[3] + 3  # noqa: E731  (running heads and folios are the dressing's)
+        want = [line for line in lines_on(book[k]) if inside(line)]
+        got = [line for line in lines_on(built_[k]) if inside(line)]
+        assert len(got) == len(want), (k + 1, len(got), len(want))
+        for words, left, base in want:  # the book repeats its lines: each is looked for where the book prints it
+            assert any(g[0] == words and abs(g[1] - left) <= 1.0 and abs(g[2] - base) <= 1.0 for g in got), (k + 1, words, (left, base))
+
+
+def test_fixed_spaces_make_the_room_asked_for():
+    for points, size in ((9.0, 9.5), (18.0, 11.0), (57.0, 24.0), (3.3, 11.0), (140.0, 11.0)):
+        room = booklayout.fixed_gap(points, size)
+        width = sum(dict((c, s) for s, c in booklayout._FIXED_SPACES)[c] for c in room) * size
+        assert abs(width - points) <= 0.06 * size, (points, size, room)
+
+
+def test_text_put_in_and_cut_out_moves_every_offset_with_it():
+    node = srd.Node("n1", "#/texts/1", 1, "text", text="129 Ab cd ef", emphasis=((7, 9, "Bold"),), breaks=((10, False),))
+    comp = srd.Composition("b", 1, (node,), {})
+    out, splits = booklayout._as_printed_text(comp, {"n1": [(0, "• "), (10, " ")]}, {"n1": [(0, 3)]}, {"n1": ((7, 1, False),)})
+    got = out.nodes[0]
+    assert got.text == "• Ab cd  ef"
+    assert got.text[got.emphasis[0][0] : got.emphasis[0][1]] == "cd"
+    assert got.text[got.breaks[0][0] :] == " ef"  # a line that begins at an insert begins with it
+    assert got.text[splits["n1"][0][0] :] == "cd  ef"
+    gone, _ = booklayout._as_printed_text(comp, {}, {"n1": [(0, 12)]}, {})
+    assert gone.nodes == ()  # nothing of it is seen: no node
+
+
+def test_a_line_step_is_the_median_of_its_baselines():
+    assert booklayout._pitch([(10.0, 0), (28.0, 0), (46.1, 0), (64.0, 0)]) == 18.0
+    assert booklayout._pitch([(10.0, 0), (36.0, 0)]) == 26.0  # a heading of two lines
+    assert booklayout._pitch([(10.0, 0)]) == 0.0
+
+
+def test_a_replacement_begins_where_the_block_it_replaces_stood_and_keeps_the_frame(tmp_path, stored):
+    root, cal, pdf, design, _shown = stored
+    comp = composition(cal)
+    nodes = list(comp.nodes)
+    gone = next(i for i, n in enumerate(nodes) if n.page == 1 and n.kind == "text" and i > 3)
+    source = next(n for n in nodes if n.page == 3 and n.kind == "text")
+    nodes[gone] = dataclasses.replace(source, id="r1", page=1, stands_for=nodes[gone].block_id)
+    made = booklayout.lay_out(cal, dataclasses.replace(comp, nodes=tuple(nodes)), tmp_path / "swap.pdf", root=root, design=design, pdf=pdf, art="kept", first_folio=cal.folio(1), as_printed=True)
+    stood = cal.by_id[comp.nodes[gone].block_id].spans[0].bbox
+    at = next(p for p in made.layout.positions if p.element_id == "r1" and p.opened)
+    assert at.page == 1 and abs(at.x0 - stood.x0) <= 3 and abs(at.y0 - stood.top) <= 6
+    assert made.clean, (made.moved, made.unheld_faults, made.layout.spill)
+
+
+def test_what_is_set_unbroken_moves_with_its_words_when_words_before_it_are_cut():
+    node = srd.Node("n1", "b1", 1, "text", text="hp 4, \\AT (short sword), D 1d6", keep=((10, 23),))
+    comp = srd.Composition("book", 1, (node,), {})
+    out, _ = booklayout._as_printed_text(comp, {}, {"n1": ((6, 7),)}, {})
+    n = out.nodes[0]
+    assert [n.text[s:e] for s, e in n.keep] == ["(short sword)"]
+
+
+def test_a_code_printed_unexpanded_is_its_label_in_the_font_the_book_gives_that_label():
+    bold = srd.Node("n0", "b0", 1, "text", text="ATK 1 (claw)", emphasis=((0, 3, "Vorl-Bold"),))
+    coded = srd.Node("n1", "b1", 2, "text", text="hp 4, \\AT (bite), AL N", emphasis=((18, 20, "Vorl-Bold"),), keep=((10, 16),))
+    out, put = booklayout._expand_codes([bold, coded], {"\\AT": "ATK"})
+    n = out[1]
+    assert n.text == "hp 4, ATK (bite), AL N" and put == {"n1": [(6, 9, "ATK")]}
+    assert [n.text[s:e] for s, e, _f in n.emphasis] == ["AL"] and [n.text[s:e] for s, e in n.keep] == ["(bite)"]
+    n = booklayout._label_fonts(out, put)[1]
+    assert (6, 9, "Vorl-Bold") in n.emphasis

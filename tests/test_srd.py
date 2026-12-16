@@ -535,3 +535,13 @@ def test_a_table_printed_turned_is_read_upright():
     # A column to cut is found in the grid as the extraction reads it, so it is cut before the table is turned.
     cut = srd.Cut(blocks={}, sentences={}, asked=frozenset(), columns={table.id: (2, 3)})
     assert by_block(srd.compose(cal, {}, cut))[table.id].rows == UPRIGHT[1:]
+
+
+def test_a_kept_run_is_set_unbroken_and_the_offsets_after_it_move_with_it():
+    from ttrpg_extract import srd as srd_mod
+
+    node = srd_mod.Node("n1", "b1", 1, "text", text="D 1d6 (cut/pierce) then more", emphasis=((0, 1, "Bold"), (19, 23, "Bold")), keep=((6, 18),))
+    text, emphasis, _breaks = srd_mod._unbroken(node)
+    assert text == "D 1d6 (cut/\u2060pierce) then more"
+    assert "(cut/⁠pierce)" in text and " " not in text[6:19]
+    assert text[emphasis[1][0]:emphasis[1][1]] == "then" and text[emphasis[0][0]:emphasis[0][1]] == "D"

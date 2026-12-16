@@ -30,6 +30,8 @@ import hashlib
 import html
 import io
 import json
+import re
+import string
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -153,10 +155,11 @@ def inked(font, chars: Sequence[str]) -> set[str]:
 # Taking from the PDF
 
 
-def take(pdf_path: Path | None, design: designs.Design, cal: Calibration, stream_dir: Path, why: str = "", furniture: bool = True) -> Kit:
+def take(pdf_path: Path | None, design: designs.Design, cal: Calibration, stream_dir: Path, why: str = "", furniture: bool = True, also: Iterable[str] = ()) -> Kit:
     """The font programs and (`furniture`) the furniture of `design` from the
-    book's PDF; an empty kit, with why, when there is no PDF or it is not
-    the one the stream was read from."""
+    book's PDF, and the programs of the fonts `also` names (the fonts the
+    book sets words in inside a paragraph: `emphasis`); an empty kit, with
+    why, when there is no PDF or it is not the one the stream was read from."""
     if pdf_path is None:
         return Kit(None, why or "no PDF was given")
     with open(pdf_path, "rb") as held:
@@ -168,7 +171,7 @@ def take(pdf_path: Path | None, design: designs.Design, cal: Calibration, stream
     kit = Kit(pdf_path)
     pdf = pypdfium2.PdfDocument(str(pdf_path))
     try:
-        _fonts(pdf, design, stream_dir, kit)
+        _fonts(pdf, design, stream_dir, kit, also)
         if furniture:
             _furniture(pdf, design, cal, stream_dir, kit)
     finally:
@@ -188,12 +191,12 @@ def _letters(stream_dir: Path) -> tuple[list[dict], dict[str, Counter[int]]]:
     return styles, on
 
 
-def _fonts(pdf, design: designs.Design, stream_dir: Path, kit: Kit) -> None:
+def _fonts(pdf, design: designs.Design, stream_dir: Path, kit: Kit, also: Iterable[str] = ()) -> None:
     import pypdfium2.raw as raw
 
     from . import stream
 
-    wanted = {t.font for t in design.types.values() if t.font}
+    wanted = {t.font for t in design.types.values() if t.font} | {f for f in also if f}
     for t in design.types.values():
         if t.font and not t.embedded:
             kit.refused[t.font] = "the PDF does not hold its program"
@@ -343,34 +346,7 @@ def _furniture(pdf, design: designs.Design, cal: Calibration, stream_dir: Path, 
                     match = next((i for i in left_items if i.kind == "shape" and i.box == key and i.paint == (fill, stroke)), None)
                     if match is None:
                         continue
-                    m = stream._times(obj.get_matrix().get(), at)
-                    paths, current = [], []
-                    for k in range(raw.FPDFPath_CountSegments(obj)):
-                        segment = raw.FPDFPath_GetPathSegment(obj, k)
-                        x, y = ctypes.c_float(), ctypes.c_float()
-                        raw.FPDFPathSegment_GetPoint(segment, ctypes.byref(x), ctypes.byref(y))
-                        kind = raw.FPDFPathSegment_GetType(segment)
-                        p = point(x.value, y.value, m)
-                        if kind == raw.FPDF_SEGMENT_MOVETO:
-                            if current:
-                                paths.append(tuple(current))
-                            current = [("m", p)]
-                        elif kind == raw.FPDF_SEGMENT_BEZIERTO:
-                            current.append(("c", p))
-                        else:
-                            current.append(("l", p))
-                        if raw.FPDFPathSegment_GetClose(segment):
-                            current.append(("h", ()))
-                    if current:
-                        paths.append(tuple(current))
-                    mode, drawn = ctypes.c_int(), ctypes.c_int()
-                    raw.FPDFPath_GetDrawMode(obj, ctypes.byref(mode), ctypes.byref(drawn))
-                    width = ctypes.c_float(1.0)
-                    raw.FPDFPageObj_GetStrokeWidth(obj, ctypes.byref(width))
-                    scale = abs(m[0] * m[3] - m[1] * m[2]) ** 0.5
-                    fill_rgb, fill_alpha = _rgb(fill)
-                    stroke_rgb, stroke_alpha = _rgb(stroke)
-                    kit.furniture.append(Drawn(match, z, box, paths=tuple(_cubics(p) for p in paths), fill=fill_rgb, stroke=stroke_rgb, fill_alpha=fill_alpha, stroke_alpha=stroke_alpha, width=width.value * scale, even_odd=mode.value == 1))
+                    kit.furniture.append(Drawn(match, z, box, **_outline(raw, obj, at, point, fill, stroke)))
                     left_items.remove(match)
         finally:
             textpage.close()
@@ -378,6 +354,158 @@ def _furniture(pdf, design: designs.Design, cal: Calibration, stream_dir: Path, 
         for item in left_items:
             kit.furniture_refused[item.ident] = "not found again on the page it was read from"
     kit.furniture.sort(key=lambda d: (d.item.parity, d.item.page != _first_page(design, d.item.parity), d.item.page, d.z))
+
+
+def _outline(raw, obj, at, point, fill: str | None, stroke: str | None) -> dict:
+    """A path object's subpaths and paint, as `Drawn` holds them, in the page's points."""
+    from . import stream
+
+    m = stream._times(obj.get_matrix().get(), at)
+    paths, current = [], []
+    for k in range(raw.FPDFPath_CountSegments(obj)):
+        segment = raw.FPDFPath_GetPathSegment(obj, k)
+        x, y = ctypes.c_float(), ctypes.c_float()
+        raw.FPDFPathSegment_GetPoint(segment, ctypes.byref(x), ctypes.byref(y))
+        kind = raw.FPDFPathSegment_GetType(segment)
+        p = point(x.value, y.value, m)
+        if kind == raw.FPDF_SEGMENT_MOVETO:
+            if current:
+                paths.append(tuple(current))
+            current = [("m", p)]
+        elif kind == raw.FPDF_SEGMENT_BEZIERTO:
+            current.append(("c", p))
+        else:
+            current.append(("l", p))
+        if raw.FPDFPathSegment_GetClose(segment):
+            current.append(("h", ()))
+    if current:
+        paths.append(tuple(current))
+    mode, drawn = ctypes.c_int(), ctypes.c_int()
+    raw.FPDFPath_GetDrawMode(obj, ctypes.byref(mode), ctypes.byref(drawn))
+    width = ctypes.c_float(1.0)
+    raw.FPDFPageObj_GetStrokeWidth(obj, ctypes.byref(width))
+    scale = abs(m[0] * m[3] - m[1] * m[2]) ** 0.5
+    fill_rgb, fill_alpha = _rgb(fill)
+    stroke_rgb, stroke_alpha = _rgb(stroke)
+    return dict(paths=tuple(_cubics(p) for p in paths), fill=fill_rgb, stroke=stroke_rgb, fill_alpha=fill_alpha, stroke_alpha=stroke_alpha, width=width.value * scale, even_odd=mode.value == 1)
+
+
+def _draw_outline(page, piece: Drawn, dx: float = 0.0, dy: float = 0.0) -> None:
+    """Draw a shape's outline under what is on `page`, moved by (`dx`, `dy`)."""
+    import pymupdf
+
+    def at(x: float, y: float):
+        return pymupdf.Point(x + dx, y + dy)
+
+    shape = page.new_shape()
+    for subpath in piece.paths:
+        start = last = None
+        for kind, p in subpath:
+            if kind == "m":
+                start = last = at(*p)
+            elif kind == "l" and last is not None:
+                shape.draw_line(last, at(*p))
+                last = at(*p)
+            elif kind == "c" and last is not None:
+                end = at(p[4], p[5])
+                shape.draw_bezier(last, at(p[0], p[1]), at(p[2], p[3]), end)
+                last = end
+            elif kind == "h" and last is not None and start is not None and last != start:
+                shape.draw_line(last, start)
+                last = start
+    shape.finish(fill=piece.fill, color=piece.stroke, width=piece.width if piece.stroke else 0, even_odd=piece.even_odd,
+                 fill_opacity=piece.fill_alpha, stroke_opacity=piece.stroke_alpha, closePath=False)
+    shape.commit(overlay=False)
+
+
+GROUND_SHARE = 0.9  # a shape at least this share of the page each way is the page's ground, not a panel
+
+
+def panels(pdf_path: Path, design: designs.Design, cal: Calibration, pages: Iterable[int]) -> dict[int, list[Drawn]]:
+    """Page -> the shapes it draws that are not its side's furniture nor
+    its ground, in the order drawn: a band behind a heading, a box round a
+    sidebar, a table's rules. A layout as printed draws each with the block
+    it stands behind (`booklayout`)."""
+    import pypdfium2
+    import pypdfium2.raw as raw
+
+    from . import stream
+
+    known = {(f.parity, f.box, f.paint) for f in design.furniture if f.kind == "shape"}
+    out: dict[int, list[Drawn]] = {}
+    pdf = pypdfium2.PdfDocument(str(pdf_path))
+    try:
+        for number in sorted(set(pages)):
+            if not 1 <= number <= len(pdf):
+                continue
+            page = pdf[number - 1]
+            textpage = page.get_textpage()
+            left, bottom, right, top = page.get_cropbox()
+            side = cal.folio(number) % 2
+
+            def placed(box, left=left, top=top) -> tuple[float, float, float, float]:
+                return (box[0] - left, top - box[3], box[2] - left, top - box[1])
+
+            def point(x: float, y: float, m, left=left, top=top) -> tuple[float, float]:
+                return (x * m[0] + y * m[2] + m[4] - left, top - (x * m[1] + y * m[3] + m[5]))
+
+            try:
+                for z, (obj, at) in enumerate(stream.objects(page, textpage)):
+                    if obj.type != raw.FPDF_PAGEOBJ_PATH:
+                        continue
+                    fill, stroke = stream._painted(raw, obj)
+                    if fill is None and stroke is None:
+                        continue
+                    try:
+                        box = placed(stream._moved(obj.get_bounds(), at))
+                    except pypdfium2.PdfiumError:
+                        continue
+                    key = tuple(round(v / designs.PLACE_ROUNDING) * designs.PLACE_ROUNDING for v in box)
+                    if (side, key, (fill, stroke)) in known:
+                        continue
+                    if box[2] - box[0] >= GROUND_SHARE * (right - left) and box[3] - box[1] >= GROUND_SHARE * (top - bottom):
+                        continue
+                    item = designs.Furniture("shape", f"panel:{number}:{z}", side, key, 1, 1, number, paint=(fill, stroke))
+                    out.setdefault(number, []).append(Drawn(item, z, box, **_outline(raw, obj, at, point, fill, stroke)))
+            finally:
+                textpage.close()
+                page.close()
+    finally:
+        pdf.close()
+    return out
+
+
+@dataclass(frozen=True)
+class Panel:
+    """A panel (`panels`) as a layout draws it: with the element it stands
+    behind, moved as far as that element's top left corner moved from
+    (`x`, `y`), where the book prints it; not `moves`, where the book prints
+    it, on the page the element is drawn on."""
+
+    piece: Drawn
+    element: str
+    x: float = 0.0
+    y: float = 0.0
+    moves: bool = True
+
+
+def draw_panels(doc, panels: Sequence[Panel], positions: Sequence) -> int:
+    """Draw each panel under what is on its page; how many were drawn."""
+    where: dict[str, object] = {}
+    for p in positions:
+        if p.opened:
+            where.setdefault(p.element_id, p)
+    drawn = 0
+    for panel in sorted(panels, key=lambda p: -p.piece.z):  # each is drawn under the last: the page's first is the lowest
+        pos = where.get(panel.element)
+        if pos is None:
+            continue
+        number, dx, dy = (pos.page, pos.x0 - panel.x, pos.y0 - panel.y) if panel.moves else (pos.page, 0.0, 0.0)
+        if 1 <= number <= doc.page_count:
+            doc[number - 1].wrap_contents()
+            _draw_outline(doc[number - 1], panel.piece, dx, dy)
+            drawn += 1
+    return drawn
 
 
 def _first_page(design: designs.Design, parity: int) -> int:
@@ -425,16 +553,294 @@ def _stamps_are_text(cal: Calibration, stream_dir: Path) -> tuple[bool, str]:
 # Setting text
 
 
+def _cut_by(text: str, programs: Sequence[Program]) -> list[tuple[str, str]]:
+    """`text` cut into runs of (the family of the first program that draws a character, or '' for none, characters)."""
+    out: list[tuple[str, str]] = []
+    for c in text:
+        who = out[-1][0] if c.isspace() and out else next((p.family for p in programs if p.inks.get(c)), "")
+        if out and out[-1][0] == who:
+            out[-1] = (who, out[-1][1] + c)
+        else:
+            out.append((who, c))
+    return out
+
+
+def measure(design: designs.Design, kit: Kit, stream_dir: Path, cal: Calibration) -> tuple[float, int, int, float] | None:
+    """The column measure the book's own line breaks agree with most, in the
+    body's font program: (measure, lines, breaks it gets wrong, the longest
+    line of running text in the program), or None with
+    no program or too few lines. Each line of running text set in the body's
+    type alone says the measure is at least its width; each line long enough
+    to be full (four fifths of the longest lines), with the next line's
+    first word after a space, says it is less. The book's typesetter spaces words a little apart from line to
+    line, so no one width meets every line; the one chosen breaks the fewest
+    of them otherwise than the book."""
+    import bisect
+
+    body = design.types.get("body")
+    programs = kit.programs.get(body.font, []) if body is not None else []
+    if not programs or design.columns < 1:
+        return None
+    font = programs[0].engine()
+    x0, _top, x1, _bottom = design.frame(0)
+    column = (x1 - x0 - (design.columns - 1) * design.gutter) / design.columns
+    styles = json.loads((stream_dir / "document.json").read_text(encoding="utf-8"))["styles"]
+    least: list[float] = []  # widths a line needs
+    longer: list[tuple[float, float]] = []  # each line's width, and its width with the next line's first word
+    for path in sorted(stream_dir.glob("page-*.json")):
+        held = json.loads(path.read_text(encoding="utf-8"))
+        page = int(held["page"])
+        for block in cal.page_flow(page):
+            if cal.kind(block) != "body" or block.bbox.width > column * 1.2:
+                continue
+            b = block.bbox
+            lines: dict[int, list] = defaultdict(list)
+            for r in held["text"]:
+                if b.x0 - 1 <= (r[0] + r[2]) / 2 <= b.x1 + 1 and b.top - 1 <= (r[1] + r[3]) / 2 <= b.bottom + 1:
+                    lines[round((r[1] + r[3]) / 2)].append(r)
+            keys = sorted(lines)
+            for here, there in zip(keys, keys[1:]):
+                runs = lines[here]
+                if len(runs) != 1 or styles[runs[0][5]]["font"] != body.font or styles[runs[0][5]]["size"] != body.size:
+                    continue
+                text = runs[0][4].rstrip()
+                width = font.text_length(text, fontsize=body.size)
+                least.append(width)
+                following = min(lines[there], key=lambda r: r[0])[4].split()
+                if following and not text.endswith("-"):
+                    longer.append((width, width + font.text_length(" " + following[0], fontsize=body.size)))
+    if len(least) < 50:
+        return None
+    least.sort()
+    full = 0.8 * least[int(0.95 * (len(least) - 1))]  # a line this long ended because the next word did not fit, not at a paragraph's end
+    most = sorted(m for w, m in longer if w > full)
+    if not most:
+        return None
+    best = min(sorted(set(least + most)), key=lambda m: (len(least) - bisect.bisect_right(least, m)) + bisect.bisect_right(most, m))
+    wrong = (len(least) - bisect.bisect_right(least, best)) + bisect.bisect_right(most, best)
+    return round(best + 0.05, 2), len(least), wrong, round(least[-1] + 0.5, 2)
+
+
+def emphasis(design: designs.Design, stream_dir: Path, nodes: Sequence, cal: Calibration) -> tuple[dict[str, tuple[tuple[int, int, str], ...]], dict[str, int]]:
+    """Node id -> (start, end, font) of the words its block's PDF runs set in
+    another font than the node's role: a bold word, an italic line. Runs are
+    read from the stored stream inside the block's box, in their order, and
+    found again in the node's text in order, spaces aside; a run not found
+    again is counted, never guessed. Also the counts: runs found, not found."""
+    got = printed(design, stream_dir, nodes, cal)
+    return got.spans, got.counts
+
+
+_QUOTES, _DOUBLES = "'\u2019\u2018\u02bc`\u2032", '"\u201c\u201d\u2033'
+_ALIKE = {
+    **{c: "[" + re.escape(_QUOTES) + "]" for c in _QUOTES},
+    **{c: "[" + re.escape(_DOUBLES) + "]" for c in _DOUBLES},
+    "\ufb01": "(?:\ufb01|fi)", "\ufb02": "(?:\ufb02|fl)", "\ufb00": "(?:\ufb00|ff)", "\ufb03": "(?:\ufb03|ffi)", "\ufb04": "(?:\ufb04|ffl)",
+}
+"""A printed character -> the pattern of the characters the text may hold for it: a quote mark for another, a ligature for its letters."""
+
+LOOK_SIZE = 0.2  # points a node's printed size may differ from its role's and be set in the role's
+
+
+ENUMERATOR = re.compile(r"(?:\d{1,3}|[A-Za-z]|[ivxlc]{1,6}|[IVXLC]{1,6})[.)]")  # a list's number or letter, as a book prints it
+
+
+@dataclass(frozen=True)
+class Printed:
+    """Each node as its block is printed (`printed`), by node id."""
+
+    spans: dict[str, tuple[tuple[int, int, str], ...]]  # (start, end, font) set in another font than the role's
+    breaks: dict[str, tuple[tuple[int, bool], ...]]  # (offset, hyphen) of each line after the first
+    splits: dict[str, tuple[tuple[int, int, bool], ...]]  # (offset, span, hyphen) where the block goes on in its next span
+    leads: dict[str, str]  # signs the book prints before the text that the text does not hold: a list's bullet, or its number and the space after it
+    looks: dict[str, tuple[float, str]]  # (size, colour) most of a node's letters are printed in, where that is not its role's
+    starts: dict[str, tuple[tuple[int, int, float, float], ...]]  # (offset, span, left, foot) of each printed line: where in the text it begins, and where on the page
+    furniture: dict[str, tuple[tuple[int, int], ...]]  # (start, end) of words to take out: printed at a running head's or folio's place, or seen by no reader
+    counts: dict[str, int]
+    unseen: dict[str, int] = field(default_factory=dict)  # letters of runs the page clips away, found in the node's text and taken out
+    unseen_left: dict[str, int] = field(default_factory=dict)  # letters of such runs not found again: left in the text, and named
+
+
+
+
+def printed(design: designs.Design, stream_dir: Path, nodes: Sequence, cal: Calibration):
+    """(emphasis, breaks, counts) of each node as its block is printed, from
+    the stored stream's runs inside the block's box, found again in the
+    node's text in order, spaces aside (`emphasis`). `breaks` is node id ->
+    (offset, hyphen) of each printed line's first letter after the first
+    line: the book's line breaks in the node's text, `hyphen` where the line
+    before ended in a hyphen the text does not hold (a word `mend` made
+    whole). `splits` is node id -> (offset, span, hyphen) where the block
+    goes on in its next span: another column, or another page. A run is
+    looked for after its whole span, so a block of several spans is read in
+    their order. `leads`: signs a node's first run begins with that its text
+    does not hold (a bullet); `furniture`: words of the text the book prints
+    at the place of a running head or folio of the page's side, which the
+    extraction took into the block. A run not found again is counted, never guessed; a line whose
+    first run is not found gives no break."""
+    document = json.loads((stream_dir / "document.json").read_text(encoding="utf-8"))
+    styles = document["styles"]
+    # A font that prints no letter or figure anywhere in the book, setting nothing but ASCII signs: a
+    # fallback the book's file put in for a glyph its own font lacks (a stray backslash). Such runs are cut
+    # (D156, the owner's ruling); a symbol such a font prints (a cross, a star) is the book's and is kept.
+    lettered: Counter[str] = Counter()
+    for st in styles:
+        lettered[st["font"]] += int(st.get("letters") or 0)
+    stray_fonts = {f for f, n in lettered.items() if n == 0}
+    fonts = document.get("fonts", {})
+    pages: dict[int, list] = {}
+
+    hidden: dict[int, set[int]] = {}
+
+    def runs_on(page: int) -> list:
+        """The page's runs, each with whether its clip cuts it away, so that no reader sees it (`stream`'s `clipped`)."""
+        if page not in pages:
+            path = stream_dir / f"page-{page:04d}.json"
+            held = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            hidden[page] = set(held.get("clipped", ()))
+            pages[page] = [(*r, k in hidden[page]) for k, r in enumerate(held.get("text", ()))]
+        return pages[page]
+
+    def pattern(letters: Sequence[str]):
+        return re.compile(r"\s*".join(_ALIKE.get(c, re.escape(c)) for c in letters))
+
+    out: dict[str, tuple[tuple[int, int, str], ...]] = {}
+    breaks: dict[str, tuple[tuple[int, bool], ...]] = {}
+    splits: dict[str, tuple[tuple[int, int, bool], ...]] = {}
+    leads: dict[str, str] = {}
+    looks: dict[str, tuple[float, str]] = {}
+    starts: dict[str, tuple[tuple[int, int, float, float], ...]] = {}
+    unseen: dict[str, int] = {}
+    unseen_left: dict[str, int] = {}
+    furniture: dict[str, tuple[tuple[int, int], ...]] = {}
+    counts: Counter[str] = Counter()
+    places = [*design.heads, *design.folios]
+
+    def at_furniture(page: int, x0: float, y0: float, x1: float, y1: float) -> bool:
+        side = cal.folio(page) % 2
+        mx, my = (x0 + x1) / 2, (y0 + y1) / 2
+        return any(p.parity == side and p.box[0] - 2 <= mx <= p.box[2] + 2 and p.box[1] - 2 <= my <= p.box[3] + 2 for p in places)
+    for node in nodes:
+        if node.kind == "table" or not node.text or node.block_id not in cal.by_id:
+            continue
+        block = cal.by_id[node.block_id]
+        kind = design.types.get(design.role(node.kind, node.block_id)) or design.types.get("body")
+        own = kind.font if kind is not None else ""
+        inside = []
+        for k, span in enumerate(block.spans):
+            b = span.bbox
+            inside += [(k, span.page, *r) for r in runs_on(span.page) if b.x0 - 1 <= (r[0] + r[2]) / 2 <= b.x1 + 1 and b.top - 1 <= (r[1] + r[3]) / 2 <= b.bottom + 1]
+        spans: list[tuple[int, int, str]] = []
+        ends: list[tuple[int, bool]] = []
+        parts: list[tuple[int, int, bool]] = []
+        aside: list[tuple[int, int]] = []
+        lined = False  # a line is being read
+        seen: Counter[tuple[float, str]] = Counter()  # letters by (size, colour)
+        begun: list[tuple[int, int, float, float]] = []  # (offset, span, left, foot) of each line
+        at = 0
+        line_foot: float | None = None  # the lowest edge of the runs of the line being read
+        hyphen = False
+        in_span = 0
+        for k, page, x0, y0, x1, y1, text, style, clipped in inside:
+            letters = [c for c in text if not c.isspace()]
+            if not letters:
+                continue
+            stray = styles[style]["font"] in stray_fonts and all(c in string.punctuation for c in letters)
+            if stray:
+                counts["stray"] += 1
+            if at_furniture(page, x0, y0, x1, y1) or styles[style].get("invisible") or clipped or stray:  # a folio the block took in, words no one sees, a fallback's sign
+                found = pattern(letters).search(node.text, at)
+                if found is None and clipped:
+                    found = next((f for f in pattern(letters).finditer(node.text) if not any(s < f.end() and f.start() < e for s, e in aside)), None)  # the extraction's order is not the page's
+                if found is not None:
+                    aside.append((found.start(), found.end()))
+                    at = max(at, found.end())
+                    if clipped:
+                        unseen[node.id] = unseen.get(node.id, 0) + len(letters)
+                elif clipped:
+                    counts["unseen not found"] += 1  # words no reader sees, left in the text: named, never guessed at
+                    unseen_left[node.id] = unseen_left.get(node.id, 0) + len(letters)
+                continue
+            # A run begins a line when it stands wholly under the line before: a stop's small box stands inside it.
+            new_line = line_foot is not None and y0 >= line_foot - 0.5
+            font = styles[style]["font"]
+            found = pattern(letters).search(node.text, at)
+            cut = False
+            if found is None and letters[-1] in "-\u2010\u00ad" and len(letters) > 1:
+                found = pattern(letters[:-1]).search(node.text, at)  # a hyphen `mend` took out
+                cut = found is not None
+            words = text.split()
+            if found is None and at == 0 and words and ENUMERATOR.fullmatch(words[0]):
+                # A list's number or letter the text does not hold: printed with the space after it, as the book sets it.
+                rest = letters[len(words[0]) :]
+                found = pattern(rest).search(node.text, at) if rest else None
+                if not rest or (found is not None and found.start() == 0):
+                    leads[node.id] = words[0] + " "
+                if not rest:
+                    if new_line or line_foot is None:
+                        line_foot = y1
+                    continue
+            if found is None and at == 0 and not letters[0].isalnum() and len(letters) > 1:
+                lead = "".join(c for c in text.split()[0] if not c.isalnum()) if text.split() else ""
+                rest = letters[len(lead) :] if lead and "".join(letters[: len(lead)]) == lead else []
+                found = pattern(rest).search(node.text, at) if rest else None
+                if found is not None and found.start() == 0:
+                    leads[node.id] = lead  # a sign the book prints before the text: a bullet
+            if found is None:
+                if font != own:
+                    counts["not found"] += 1
+                if new_line or line_foot is None:
+                    line_foot = y1
+                continue
+            turned = k != in_span  # the block goes on in another column or on another page here
+            if turned and found.start() > 0:
+                parts.append((found.start(), k, hyphen))
+            elif new_line and found.start() > 0:
+                ends.append((found.start(), hyphen))
+            in_span = k
+            if not lined or line_foot is None or new_line or turned:
+                begun.append((found.start(), k, round(x0, 2), round(y1, 2)))
+                lined = True
+            line_foot = y1 if line_foot is None or new_line or turned else max(line_foot, y1)
+            hyphen = cut
+            at = found.end()
+            if "size" in styles[style] and "colour" in styles[style]:
+                seen[(round(styles[style]["size"], 2), styles[style]["colour"])] += len(letters)
+            if font != own and font in fonts and not styles[style].get("invisible"):
+                if spans and spans[-1][2] == font and node.text[spans[-1][1] : found.start()].strip() == "":
+                    spans[-1] = (spans[-1][0], found.end(), font)
+                else:
+                    spans.append((found.start(), found.end(), font))
+                counts["found"] += 1
+        if spans:
+            out[node.id] = tuple(spans)
+        if ends:
+            breaks[node.id] = tuple(ends)
+        if parts:
+            splits[node.id] = tuple(parts)
+        if aside:
+            furniture[node.id] = tuple(sorted(aside))
+        if begun:
+            starts[node.id] = tuple(begun)
+        if seen and kind is not None:
+            (size, colour), _n = seen.most_common(1)[0]
+            if abs(size - kind.size) > LOOK_SIZE or colour.lower() != kind.colour.lower():
+                looks[node.id] = (size, colour)
+    return Printed(out, breaks, splits, leads, looks, starts, furniture, dict(counts), unseen, unseen_left)
+
+
 class Typesetter:
     """The markup of the design's types: the style sheet, the programs it
     names, and each text's characters, each set in the first of its role's
     programs that draws it, else in the named font, as a span of its own.
     `counts` says how many were set in each."""
 
-    def __init__(self, design: designs.Design, kit: Kit) -> None:
+    def __init__(self, design: designs.Design, kit: Kit, margins: bool = True) -> None:
         self.design = design
         self.kit = kit
+        self.margins = margins  # without, no element has a margin: a layout as printed places each where the book does
         self._named: dict[str, object] = {}
+        self.emphasised: Counter[str] = Counter()  # font -> characters set in its program; '' for those set as their role for want of one
 
     def programs(self, role: str) -> list[Program]:
         kind = self.design.types.get(role) or self.design.types.get("body")
@@ -468,6 +874,8 @@ class Typesetter:
         for c in text:
             if c.isspace() and out:
                 who = out[-1][0]
+            elif c.isspace() and programs:
+                who = programs[0].family  # a space before anything: the role's own program, whose line it is (another font's would make the line taller)
             else:
                 who = next((p.family for p in programs if p.inks.get(c)), "")
                 if not who:
@@ -485,8 +893,43 @@ class Typesetter:
     def role_class(self, role: str) -> str:
         return "r-" + role
 
-    def text(self, role: str, text: str) -> str:
-        """`text` as markup, escaped, each run its programs do not set in a span of the named font."""
+    def text(self, role: str, text: str, emphasis: Sequence[tuple[int, int, str]] = (), breaks: Sequence[tuple[int, bool]] = ()) -> str:
+        """`text` as markup, escaped, each run its programs do not set in a span
+        of the named font. `emphasis`: (start, end, font) of the characters the
+        book sets in another font, set in that font's program where the kit
+        holds one that draws them, else as the role's own. `breaks`: (offset,
+        hyphen) of each line the book begins, broken there, after a hyphen
+        where `hyphen` (`printed`)."""
+        if breaks:
+            out, at = [], 0
+            for offset, hyphen in sorted(breaks):
+                if offset <= at or offset >= len(text):
+                    continue
+                piece = text[at:offset].rstrip()
+                # A hyphen is set with its line's words: set by itself after a span, the engine reports it as the element opened again.
+                out.append(self.text(role, piece + ("-" if hyphen else ""), [(max(s, at) - at, min(e, offset) - at, f) for s, e, f in emphasis if s < offset and e > at and min(e, offset) - at <= len(piece)]))
+                out.append("<br/>")
+                at = offset
+            out.append(self.text(role, text[at:], [(max(s, at) - at, e - at, f) for s, e, f in emphasis if e > at]))
+            return "".join(out)
+        if not emphasis:
+            return self._plain(role, text)
+        out, at = [], 0
+        for start, end, font in sorted(emphasis):
+            if start < at or end > len(text):
+                continue
+            out.append(self._plain(role, text[at:start]))
+            programs = self.kit.programs.get(font, [])
+            for program in programs:
+                program.draws(text[start:end])
+            for who, chars in _cut_by(text[start:end], programs):
+                out.append(f'<span style="font-family:{who}">{html.escape(chars)}</span>' if who else self._plain(role, chars))
+            self.emphasised[font if programs else ""] += end - start
+            at = end
+        out.append(self._plain(role, text[at:]))
+        return "".join(out)
+
+    def _plain(self, role: str, text: str) -> str:
         first = self.programs(role)[:1]
         out = []
         for who, chars in self.runs(role, text):
@@ -511,15 +954,17 @@ class Typesetter:
             return f"font-family:{first[0].family if first else 'n' + self.face(kind)};font-weight:normal;font-style:normal"
 
         if body is not None:
-            rules.append(f"body{{{face('body', body)};font-size:{body.size:g}pt;line-height:{d.leading:.3f};color:{body.colour}{';text-align:justify' if d.justified else ''}}}")
-            rules.append(f"p{{margin:0 0 {d.spacing:g}pt 0}}")
+            rules.append(f"body{{margin:0;{face('body', body)};font-size:{body.size:g}pt;line-height:{d.leading:.3f};color:{body.colour}{';text-align:justify' if d.justified else ''}}}")
+            rules.append(f"p{{margin:0 0 {d.spacing:g}pt 0}}" if self.margins else "p{margin:0}")
         for role, kind in sorted(d.types.items()):
-            rules.append(f".{self.role_class(role)}{{{face(role, kind)};font-size:{kind.size:g}pt;color:{kind.colour}}}")
+            space = d.spaces.get(role)
+            spaced = (f";line-height:{space[0]:.3f}" + (f";margin:{space[1]:g}pt 0 {space[2]:g}pt 0" if self.margins else "")) if space else ""  # as the book sets it (`design._spaces`)
+            rules.append(f".{self.role_class(role)}{{{face(role, kind)};font-size:{kind.size:g}pt;color:{kind.colour}{spaced}}}")
             rules.append(f".n-{role}{{font-family:n{self.face(kind)};font-weight:normal;font-style:normal}}")
         rules += [
-            "h2{margin:10pt 0 3pt 0;text-align:left}",
-            "h3{margin:7pt 0 2pt 0;text-align:left}",
-            ".li{margin-left:12pt}",
+            "h2{margin:10pt 0 3pt 0;text-align:left}" if self.margins else "h2{margin:0;text-align:left}",
+            "h3{margin:7pt 0 2pt 0;text-align:left}" if self.margins else "h3{margin:0;text-align:left}",
+            ".li{margin-left:12pt}" if self.margins or not d.hang else f".li{{margin-left:{d.hang:g}pt;text-indent:-{d.hang:g}pt}}",
             ".src{color:#888888;font-size:7pt;font-weight:normal}",
             "table{border:0.5pt solid #777777}",
             "td{border:0.5pt solid #777777;padding:1.5pt 3pt;text-align:left}",
@@ -572,7 +1017,7 @@ class Dressed:
     feet: int = 0  # pages given the plain foot line, as a build with no furniture is
 
 
-def dress(doc, design: designs.Design, kit: Kit, setter: Typesetter, heads: Mapping[int, str], first_folio: int = 1, furniture: bool = True, foot: str = "") -> Dressed:
+def dress(doc, design: designs.Design, kit: Kit, setter: Typesetter, heads: Mapping[int, str], first_folio: int = 1, furniture: bool = True, foot: str = "", laid_from: Mapping[int, int] | None = None) -> Dressed:
     """Draw the furniture of each page's side under what is on it, and its
     running head and folio over it. `heads` is page -> the words of its
     running head. With no `furniture`, the page's colour and the plain foot
@@ -585,8 +1030,9 @@ def dress(doc, design: designs.Design, kit: Kit, setter: Typesetter, heads: Mapp
     size = design.page
     for number, page in enumerate(doc, 1):
         upright = abs(page.rect.width - size[0]) <= 1 and abs(page.rect.height - size[1]) <= 1
+        number = (laid_from or {}).get(number, number)  # as printed: the side and folio of the page it is laid out from
         if not furniture:
-            frame = design.frame(number % 2) if upright else (_FOOT_ROOM, 0.0, page.rect.width - _FOOT_ROOM, page.rect.height - _FOOT_ROOM)
+            frame = design.frame((first_folio + number - 1) % 2) if upright else (_FOOT_ROOM, 0.0, page.rect.width - _FOOT_ROOM, page.rect.height - _FOOT_ROOM)
             page.wrap_contents()
             line = f"{foot}   {number}" if foot else str(number)
             page.insert_text((frame[0], (frame[3] + page.rect.height) / 2 + _FOOT_SIZE / 3), line, fontsize=_FOOT_SIZE, fontname="helv", color=(0.5, 0.5, 0.5))
@@ -597,7 +1043,7 @@ def dress(doc, design: designs.Design, kit: Kit, setter: Typesetter, heads: Mapp
         pages += 1
         # The layout leaves its own matrix in force at the end of the page: what is added under and over must not inherit it.
         page.wrap_contents()
-        side = number % 2
+        side = (first_folio + number - 1) % 2  # the side of the book the page stands on
         mine = [d for d in kit.furniture if d.item.parity == side] if furniture else []
         if design.page_colour and not any(d.item.ground for d in mine):
             ground = page.new_shape()
@@ -612,25 +1058,7 @@ def dress(doc, design: designs.Design, kit: Kit, setter: Typesetter, heads: Mapp
                 else:
                     xrefs[key] = page.insert_image(pymupdf.Rect(piece.rect), stream=piece.image, overlay=False, keep_proportion=False)
             else:
-                shape = page.new_shape()
-                for subpath in piece.paths:
-                    start = last = None
-                    for kind, p in subpath:
-                        if kind == "m":
-                            start = last = pymupdf.Point(p)
-                        elif kind == "l" and last is not None:
-                            shape.draw_line(last, pymupdf.Point(p))
-                            last = pymupdf.Point(p)
-                        elif kind == "c" and last is not None:
-                            end = pymupdf.Point(p[4], p[5])
-                            shape.draw_bezier(last, pymupdf.Point(p[0], p[1]), pymupdf.Point(p[2], p[3]), end)
-                            last = end
-                        elif kind == "h" and last is not None and start is not None and last != start:
-                            shape.draw_line(last, start)
-                            last = start
-                shape.finish(fill=piece.fill, color=piece.stroke, width=piece.width if piece.stroke else 0, even_odd=piece.even_odd,
-                             fill_opacity=piece.fill_alpha, stroke_opacity=piece.stroke_alpha, closePath=False)
-                shape.commit(overlay=False)
+                _draw_outline(page, piece)
             drawn += 1
         if not furniture:
             continue
@@ -689,14 +1117,27 @@ def designs_rgb(colour: str) -> tuple[float, float, float]:
 
 
 def fonts_in(pdf: Path) -> dict[str, int]:
-    """Each font the written file draws with, by its name without a subset's tag -> pages it is on."""
+    """Each font the written file draws a letter with, by its name without a
+    subset's tag -> pages it is on. A font the engine drew only spaces in
+    (a fixed space the chosen program lacks, set in at a line's start) puts
+    nothing on the page and is not counted."""
     import pymupdf
+
+    def key(name: str) -> str:  # a font's file name and the name its text spans give differ in spaces and dashes
+        return "".join(c for c in name.split("+", 1)[-1].lower() if c.isalnum())
 
     out: Counter[str] = Counter()
     with pymupdf.open(str(pdf)) as doc:
         for page in doc:
+            blank: dict[str, bool] = {}
+            for block in page.get_text("rawdict")["blocks"]:
+                for line in block.get("lines", ()):
+                    for span in line["spans"]:
+                        name = key(span["font"])
+                        blank[name] = blank.get(name, True) and all(c["c"].isspace() for c in span["chars"])
             for f in {f[3].split("+", 1)[-1] for f in page.get_fonts()}:
-                out[f] += 1
+                if not blank.get(key(f), False):
+                    out[f] += 1
     return dict(out)
 
 
@@ -792,7 +1233,11 @@ class Sheet:
     title: str = ""
     furniture: bool = True  # draw the furniture, running heads and folios; without, the plain foot line
     foot: str = ""
+    first_folio: int = 1  # the folio of the first page written; a page's side is its folio's
+    panels: Sequence[Panel] = ()  # as printed: the shapes the book draws behind its blocks
+    laid_from: dict[int, int] = field(default_factory=dict)  # as printed: page written -> the page of the build it is laid out from, which gives its side and folio
     dressed: Dressed | None = None
+    panels_drawn: int = 0
     _css: str = ""
 
     @property
@@ -810,7 +1255,7 @@ class Sheet:
         return self._css
 
     def frame(self, page: int) -> tuple[float, float, float, float]:
-        return self.design.frame(page % 2)
+        return self.design.frame((self.first_folio + self.laid_from.get(page, page) - 1) % 2)
 
     def archive(self):
         return self.setter.archive()
@@ -832,5 +1277,6 @@ class Sheet:
     def dress(self, doc, positions: Sequence) -> dict[str, int]:
         import dataclasses
 
-        self.dressed = dress(doc, self.design, self.kit, self.setter, self.heads(doc.page_count, positions), furniture=self.furniture, foot=self.foot)
+        self.panels_drawn = draw_panels(doc, self.panels, positions) if self.panels else 0
+        self.dressed = dress(doc, self.design, self.kit, self.setter, self.heads(doc.page_count, positions), first_folio=self.first_folio, furniture=self.furniture, foot=self.foot, laid_from=self.laid_from)
         return dataclasses.asdict(self.dressed)

@@ -174,6 +174,16 @@ def sort_dir(root: Path, book: str, prompt_version: str, run: str) -> Path:
     return book_dir(root, book) / "sort" / prompt_version / re.sub(r"[^A-Za-z0-9._-]", "_", run)
 
 
+def fixes_dir(root: Path, book: str, prompt_version: str, run: str) -> Path:
+    """Where one run of the corrections step is kept (D150). Named like a rule-parts run."""
+    return book_dir(root, book) / "fixes" / prompt_version / re.sub(r"[^A-Za-z0-9._-]", "_", run)
+
+
+def depicts_dir(root: Path, book: str, prompt_version: str, run: str) -> Path:
+    """Where one run that says what each picture shows is kept (D153). Named like a rule-parts run."""
+    return book_dir(root, book) / "depicts" / prompt_version / re.sub(r"[^A-Za-z0-9._-]", "_", run)
+
+
 def exports_dir(root: Path) -> Path:
     """The versions built of one or several books (`export`)."""
     return root / "_exports"
@@ -188,6 +198,16 @@ def outline_dir(root: Path, book: str, prompt_version: str, run: str) -> Path:
 def audience_dir(root: Path, book: str, prompt_version: str, run: str) -> Path:
     """Where one audience run is kept, apart from every other request. Named like a rule-parts run."""
     return book_dir(root, book) / "audience" / prompt_version / re.sub(r"[^A-Za-z0-9._-]", "_", run)
+
+
+def compact_dir(root: Path, book: str, prompt_version: str, run: str) -> Path:
+    """Where one compaction run is kept (D148)."""
+    return book_dir(root, book) / "compact" / prompt_version / re.sub(r"[^A-Za-z0-9._-]", "_", run)
+
+
+def reread_dir(root: Path, book: str, prompt_version: str, run: str) -> Path:
+    """Where one second reading of a compaction run is kept (D148)."""
+    return book_dir(root, book) / "reread" / prompt_version / re.sub(r"[^A-Za-z0-9._-]", "_", run)
 
 
 def audit_dir(root: Path, book: str) -> Path:
@@ -223,6 +243,12 @@ def source_audit_dir(root: Path, book: str) -> Path:
     source document did with it (D111). The `audit` command's own folder,
     coloured by the build, is `audit_dir`."""
     return source_dir(root, book) / "audit"
+
+
+def source_audit_record(root: Path, book: str) -> Path:
+    """What the page pictures of `source_audit_dir` were made from: the
+    extraction and the profile whose furniture they paint out (D150)."""
+    return source_audit_dir(root, book) / "made-from.json"
 
 
 def stream_dir(root: Path, book: str) -> Path:
@@ -266,6 +292,13 @@ def srd_dir(root: Path, book: str) -> Path:
     """Where a book's system reference document is written. It is the book's
     text laid out fresh, so it lives with the book's data and nowhere else."""
     return book_dir(root, book) / "srd"
+
+
+def convert_dir(root: Path, book: str) -> Path:
+    """Where a book converted to another game is written: its plan, the
+    owner's rulings on what the plan could not resolve, and the book laid out
+    as printed with the other game's pieces in place."""
+    return book_dir(root, book) / "convert"
 
 
 def srd_inks_path(root: Path, book: str) -> Path:

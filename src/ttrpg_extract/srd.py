@@ -81,6 +81,14 @@ class Node:
     joined: tuple[str, ...] = ()  # blocks whose words were joined onto this one's (`mend`), in order
     words: int = 0  # words broken at a line's end that `mend` made whole in this node
     ordinals: int = 0  # figures `mend` joined to their raised ending in this node
+    emphasis: tuple[tuple[int, int, str], ...] = ()  # (start, end, font) of `text` the book sets in another font than its role's: bold, italic (`designkit.emphasis`)
+    breaks: tuple[tuple[int, bool], ...] = ()  # (offset, hyphen) of each line the book begins in `text`, kept by a layout as printed (`designkit.printed`)
+    align: str = ""  # 'left' in a layout as printed, where each line begins where the book prints it; '' as the role has it
+    look: tuple[float, str] | None = None  # (size, colour) the book sets the whole node in where its role has another, kept by a layout as printed
+    pitch: float = 0.0  # points from one line to the next where the book sets the node's lines so and its role would not, kept by a layout as printed
+    span: int = 0  # which of its block's spans it is: a block the book continues in another column or on another page is a node a span, as printed
+    stands_for: str = ""  # a replacement: the block whose place it takes (`convert.swapped`), where a layout as printed begins it
+    keep: tuple[tuple[int, int], ...] = ()  # (start, end) of `text` set on one line, unbroken: a stat's label and value (`statshape.kept`)
 
 
 @dataclass(frozen=True)
@@ -857,7 +865,7 @@ class Setter(Protocol):
 
     def role_class(self, role: str) -> str: ...
 
-    def text(self, role: str, text: str) -> str: ...
+    def text(self, role: str, text: str, emphasis: Sequence[tuple[int, int, str]] = (), breaks: Sequence[tuple[int, bool]] = ()) -> str: ...
 
 
 def node_html(node: Node, folio: int | None = None, setter: Setter | None = None) -> str:
@@ -870,10 +878,44 @@ def node_html(node: Node, folio: int | None = None, setter: Setter | None = None
     role = setter.role(node) if setter is not None else ""
     if setter is not None:
         cls = " ".join(c for c in (cls, setter.role_class(role)) if c)
-    attrs = f'id="{node.id}"' + (f' class="{cls}"' if cls else "")
+    # As printed ('left'), each line begins where the book prints it, by what its text holds: no role's hang.
+    style = ";".join(([f"text-align:{node.align}"] if node.align else []) + (["margin-left:0", "text-indent:0"] if node.align == "left" else []) + ([f"font-size:{node.look[0]:g}pt", f"color:{node.look[1]}"] if node.look else []) + ([f"line-height:{node.pitch:g}pt"] if node.pitch else []))
+    attrs = f'id="{node.id}"' + (f' class="{cls}"' if cls else "") + (f' style="{style}"' if style else "")
     words = (lambda t: setter.text(role, t)) if setter is not None else html.escape
     src = f' <span class="src">{words(f"p. {folio}")}</span>' if node.opens and folio is not None and folio > 0 else ""
-    return f"<{tag} {attrs}>{words(node.text)}{src}</{tag}>"
+    text, emphasis, breaks = _unbroken(node)
+    body = setter.text(role, text, emphasis, breaks) if setter is not None else html.escape(text)
+    return f"<{tag} {attrs}>{body}{src}</{tag}>"
+
+
+JOINER = "\u2060"  # a word joiner: no line breaks after the slash it follows
+
+
+def _unbroken(node: Node) -> tuple[str, tuple[tuple[int, int, str], ...], tuple[tuple[int, bool], ...]]:
+    """(text, emphasis, breaks) of `node` with each run of `keep` set
+    unbroken: its spaces no-break spaces, a joiner after each slash, the
+    offsets after it moved with it."""
+    if not node.keep:
+        return node.text, node.emphasis, node.breaks
+    keep = sorted(node.keep)
+    out, shift, at = [], [0] * (len(node.text) + 1), 0
+    added = 0
+    for i, ch in enumerate(node.text):
+        shift[i] = added
+        inside = any(start <= i < end for start, end in keep)
+        if inside and ch == " ":
+            out.append("\u00a0")
+        elif inside and ch == "/" and i + 1 < len(node.text) and any(start <= i + 1 < end for start, end in keep):
+            out.append("/" + JOINER)
+            added += 1
+        else:
+            out.append(ch)
+    shift[len(node.text)] = added
+
+    def moved(offset: int) -> int:
+        return offset + shift[min(max(offset, 0), len(node.text))]
+
+    return "".join(out), tuple((moved(s), moved(e), f) for s, e, f in node.emphasis), tuple((moved(o), h) for o, h in node.breaks)
 
 
 def table_html(element_id: str, rows: Sequence[Sequence[str]], cls: str = "", setter: Setter | None = None) -> str:
@@ -983,6 +1025,7 @@ class Layout:
     page in `frames` is one, as in the plain layout; in a book's design
     `frames` holds the frame of the other side of the spread too."""
     dressed: Mapping[str, int] | None = None
+    spill: Mapping[int, int] = field(default_factory=dict)  # page of the book -> pages more than one it took, in a layout that holds pages
     """What was drawn around the text in a book's design (`designkit.Dressed`):
     the furniture, running heads and folios. None for the plain layout, whose
     only furniture is the foot line."""
@@ -1021,6 +1064,21 @@ def _sides(p: Position, box: tuple[float, float, float, float]) -> list[str]:
     ]
 
 
+def _drawn_openings(positions: Sequence[Position]) -> list[Position]:
+    """The openings of elements, less any that stands inside an earlier
+    opening of the same element on its page: the engine reports a run set
+    in a span of its own inside an element (a sign its font lacks) as the
+    element opened again, where nothing was drawn twice."""
+    out: list[Position] = []
+    for p in positions:
+        if not p.opened:
+            continue
+        if any(o.element_id == p.element_id and o.page == p.page and o.x0 - 0.5 <= p.x0 and p.x1 <= o.x1 + 0.5 and o.y0 - 0.5 <= p.y0 and p.y1 <= o.y1 + 0.5 for o in out):
+            continue
+        out.append(p)
+    return out
+
+
 def placement(comp: Composition, layout: Layout) -> Placement:
     """Every node placed once, every table row in one piece, and every
     element inside the frame on all four sides. Read from the positions the
@@ -1030,7 +1088,7 @@ def placement(comp: Composition, layout: Layout) -> Placement:
     neighbour, so two more things are read: each element against the
     rectangle it was asked into (its column), and each pair of elements on a
     page against each other. The second does not go by what was asked."""
-    opened = Counter(p.element_id for p in layout.positions if p.opened)
+    opened = Counter(p.element_id for p in _drawn_openings(layout.positions))
     once, missing, twice, rows_wrong, cut = 0, [], [], [], 0
     for node in comp.nodes:
         if node.kind != "table":

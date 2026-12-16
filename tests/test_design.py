@@ -86,3 +86,30 @@ def test_a_purchasers_line_at_the_foot_is_never_read_for_a_folio_or_a_head(tmp_p
     d = read(tmp_path, synth.designed_book(stamp=stamp))
     assert "purchaser_lines_set_aside" in d.sources
     assert [p.box[1] for p in d.folios] == [752.0, 752.0]  # not the stamp's band at 772
+
+
+def test_the_frame_top_is_where_most_pages_begin_not_where_a_page_under_a_picture_does():
+    assert design._commonest([27.0, 27.4, 26.8, 75.0, 93.0, 27.2, 111.0]) == 27.0
+    # Two as common: the higher one, so a page that opens high is inside the frame.
+    assert design._commonest([36.0, 36.2, 27.0, 26.9]) == 27.0
+
+
+def test_a_design_given_a_measure_keeps_its_left_edge_and_the_step_between_columns():
+    base = design.Design(book="b", extraction="e", pdf_sha256="", page=(420.0, 595.0), frames={0: (36.0, 27.0, 392.0, 565.0), 1: (27.0, 27.0, 383.0, 565.0)}, columns=2, gutter=12.0, leading=1.6, spacing=4.0, justified=False, types={})
+    wider = design.with_measure(base, 175.0)
+    # Columns were 172 wide, a step of 184 from one left edge to the next; the step stays.
+    assert wider.gutter == pytest.approx(9.0)
+    assert wider.frame(0) == pytest.approx((36.0, 27.0, 36.0 + 2 * 175.0 + 9.0, 565.0))
+    assert wider.frame(1)[0] == 27.0
+
+
+def test_a_frame_read_from_letter_boxes_opens_by_half_the_line_box_and_paragraphs_close_by_all_of_it():
+    frames, spacing, said = design.line_box({0: (36.0, 27.0, 392.0, 565.0)}, 20.0, 18.0, 9.0)
+    assert frames[0] == (36.0, 22.5, 392.0, 569.5) and spacing == 11.0 and said
+    # Letters as tall as the line: nothing moves.
+    assert design.line_box({0: (36.0, 27.0, 392.0, 565.0)}, 20.0, 9.0, 9.0)[:2] == ({0: (36.0, 27.0, 392.0, 565.0)}, 20.0)
+
+
+def test_a_running_head_inside_the_frame_is_text_and_not_furniture():
+    assert design._within((27.0, 27.5, 42.2, 37.2), (27.0, 22.9, 383.8, 572.9))
+    assert not design._within((27.0, 576.0, 41.9, 585.7), (27.0, 22.9, 383.8, 572.9))

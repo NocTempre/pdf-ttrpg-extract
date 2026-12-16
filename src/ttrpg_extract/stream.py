@@ -26,6 +26,9 @@ blocks' are (x0, top, x1, bottom). A run of text set turned on the page (a
 landscape table printed on a portrait page, with no turn in the page's own
 record) is listed under the page's `turns` with how far it is turned, in
 degrees counter-clockwise as the PDF measures: 270 reads down the page (D131).
+A run that its clip path leaves no part of is listed under the page's
+`clipped`: it is in the file and no reader sees it, as a page cut from a
+spread keeps the facing page's text, clipped away (version 3).
 """
 
 from __future__ import annotations
@@ -38,12 +41,12 @@ import os
 import re
 import shutil
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from .models import BookBlocks
 
-VERSION = 2
+VERSION = 3
 """2: the turn of each run of text, the blocks printed turned, each picture block's pictures, the pictures no picture block holds (D131)."""
 
 SHAPES_MAX = 2000
@@ -90,6 +93,29 @@ def _moved(box: tuple[float, float, float, float], m: Matrix) -> tuple[float, fl
     left, bottom, right, top = box
     at = [(x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]) for x in (left, right) for y in (bottom, top)]
     return min(p[0] for p in at), min(p[1] for p in at), max(p[0] for p in at), max(p[1] for p in at)
+
+
+def _clipped_away(raw, obj, at: Matrix, box: Sequence[float], placed: Callable) -> bool:
+    """Whether the object's clip path leaves nothing of `box` (placed): it
+    stands outside the box of one of the clip's paths. A box is all that is
+    looked at, so a run a curved clip hides is not found."""
+    clip = raw.FPDFPageObj_GetClipPath(obj)
+    if not clip:
+        return False
+    for i in range(raw.FPDFClipPath_CountPaths(clip)):
+        xs, ys = [], []
+        for j in range(raw.FPDFClipPath_CountPathSegments(clip, i)):
+            segment = raw.FPDFClipPath_GetPathSegment(clip, i, j)
+            x, y = ctypes.c_float(), ctypes.c_float()
+            raw.FPDFPathSegment_GetPoint(segment, ctypes.byref(x), ctypes.byref(y))
+            xs.append(x.value)
+            ys.append(y.value)
+        if not xs:
+            continue
+        x0, y0, x1, y1 = placed(_moved((min(xs), min(ys), max(xs), max(ys)), at))
+        if box[2] <= x0 + 0.5 or box[0] >= x1 - 0.5 or box[3] <= y0 + 0.5 or box[1] >= y1 - 0.5:
+            return True
+    return False
 
 
 def _hex(raw, obj, get: Callable) -> str | None:
@@ -151,6 +177,7 @@ def read(pdf_path: Path, out: Path, say: Callable[[int, int], None] | None = Non
                 return [round(box[0] - left, 2), round(top - box[3], 2), round(box[2] - left, 2), round(top - box[1], 2)]
 
             runs, pictures, shapes, more, turns = [], [], [], 0, []
+            clipped: list[int] = []
             for obj, at in objects(page, textpage):
                 try:
                     box = placed(_moved(obj.get_bounds(), at))
@@ -175,6 +202,8 @@ def read(pdf_path: Path, out: Path, say: Callable[[int, int], None] | None = Non
                     turn = round(math.degrees(math.atan2(m[1], m[0])) / 90) % 4 * 90
                     if turn:
                         turns.append([len(runs), turn])
+                    if _clipped_away(raw, obj, at, box, placed):
+                        clipped.append(len(runs))
                     runs.append([*box, text, style])
                 elif obj.type == raw.FPDF_PAGEOBJ_IMAGE:
                     ident = _picture(obj, part / "images", images)
@@ -194,7 +223,7 @@ def read(pdf_path: Path, out: Path, say: Callable[[int, int], None] | None = Non
             shapes_left += more
             _write(part / f"page-{n:04d}.json", {
                 "page": n, "size": [round(right - left, 2), round(top - bottom, 2)], "origin": [round(left, 2), round(bottom, 2)], "rotation": page.get_rotation(),
-                "text": runs, "turns": turns, "images": pictures, "shapes": shapes, "shapes_not_listed": more, "links": _links(pdf, page, placed),
+                "text": runs, "turns": turns, "clipped": clipped, "images": pictures, "shapes": shapes, "shapes_not_listed": more, "links": _links(pdf, page, placed),
             })
             textpage.close()
             page.close()

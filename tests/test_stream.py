@@ -24,13 +24,13 @@ def jpeg(colour=(200, 180, 150)) -> bytes:
     return held.getvalue()
 
 
-def pdf(picture: bytes) -> bytes:
+def pdf(picture: bytes, extra: bytes = b"") -> bytes:
     """Four pages of 300 by 400 points whose crop box starts at (50, 40). On each a
     picture over the whole page; on the first a form moved by (60, 100) and
     scaled by 2 that holds text, a red bar, invisible text, and two links."""
     form = b"BT /F1 10 Tf 0.5 0 0 rg 1 0 0 1 10 20 Tm (Tumbling) Tj ET"
     ground = b"q 300 0 0 400 50 40 cm /Im1 Do Q\n"
-    first = ground + b"1 0 0 rg 60 60 100 12 re f\nq 2 0 0 2 60 100 cm /Fm1 Do Q\nBT /F1 9 Tf 0 g 1 0 0 1 70 300 Tm (A vorl tumbles.) Tj ET\nBT 3 Tr /F1 9 Tf 1 0 0 1 70 280 Tm (hidden) Tj ET\n"
+    first = ground + b"1 0 0 rg 60 60 100 12 re f\nq 2 0 0 2 60 100 cm /Fm1 Do Q\nBT /F1 9 Tf 0 g 1 0 0 1 70 300 Tm (A vorl tumbles.) Tj ET\nBT 3 Tr /F1 9 Tf 1 0 0 1 70 280 Tm (hidden) Tj ET\n" + extra
     made: list[bytes] = [
         b"<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >>",
         b"<< /Type /Pages /Count %d /Kids [%s] >>" % (PAGES, b" ".join(b"%d 0 R" % (10 + i * 2) for i in range(PAGES))),
@@ -272,3 +272,16 @@ def test_a_picture_that_would_be_the_whole_of_two_blocks_on_a_page_is_taken_for_
     three = b.add("", "picture")
     built = b.build()
     assert stream._once(built, {one.id: "p1", two.id: "p1", three.id: "p1"}) == {three.id: "p1"}, "on another page it is that one's whole"
+
+
+def test_a_run_drawn_outside_its_clip_is_listed_as_clipped(tmp_path):
+    """A page cut from a spread keeps the facing page's text under a clip:
+    stored with the rest, and listed by its index under `clipped`."""
+    file = tmp_path / "x.pdf"
+    file.write_bytes(pdf(jpeg(), b"q 50 40 150 200 re W n BT /F1 9 Tf 0 g 1 0 0 1 260 380 Tm (Facing) Tj ET BT /F1 9 Tf 0 g 1 0 0 1 80 150 Tm (Kept) Tj ET Q\n"))
+    out = tmp_path / "book" / "stream"
+    stream.read(file, out)
+    page = json.loads((out / "page-0001.json").read_text(encoding="utf-8"))
+    texts = [r[4] for r in page["text"]]
+    clipped = {texts[i] for i in page["clipped"]}
+    assert "Facing" in clipped and "Kept" not in clipped and "A vorl tumbles." not in clipped

@@ -20,7 +20,10 @@ the package imports and tests run without it.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -80,10 +83,31 @@ class PromptSpec:
     tool_definition: Callable[[], dict]
     render: Callable[[PageRequest], str]
     version: str
+    image_root: Path | None = None
+    """The data directory a request's page image (`PageRequest.image`) is read
+    under, at send time. None: a request that carries an image is refused."""
 
 
 TAG_SPEC = PromptSpec(SYSTEM_PROMPT, TOOL_NAME, tool_definition, render, PROMPT_VERSION)
 """The tag request of `prompt.py`: the default everywhere a spec is taken."""
+
+
+IMAGE_LONG_EDGE = 1568
+"""Pixels: the API scales an image whose long edge is longer down to this
+before counting it (Anthropic's vision guide, as recalled; not measured here)."""
+
+IMAGE_PIXELS_PER_TOKEN = 750
+"""The API's stated approximation of an image's input tokens: width times
+height in pixels, over this (Anthropic's vision guide, as recalled; not
+measured here)."""
+
+
+def image_tokens(width: int, height: int) -> int:
+    """About how many input tokens one image costs at the API, by
+    `IMAGE_PIXELS_PER_TOKEN` after scaling to `IMAGE_LONG_EDGE`. A local
+    server's vision encoder counts its own way."""
+    scale = min(1.0, IMAGE_LONG_EDGE / max(width, height, 1))
+    return math.ceil(round(width * scale) * round(height * scale) / IMAGE_PIXELS_PER_TOKEN)
 
 
 def estimate(requests: Iterable[PageRequest], spec: PromptSpec = TAG_SPEC) -> dict[str, int]:
@@ -93,16 +117,91 @@ def estimate(requests: Iterable[PageRequest], spec: PromptSpec = TAG_SPEC) -> di
     which every request repeats. Output size is not estimated: it is bounded
     per request by the tagger's `max_tokens`. Characters are not tokens; for a
     token count, ask the API's token counter with the chosen model.
+
+    A request that carries a page image adds to it `images`, `image_bytes`
+    (as stored; base64 sends a third more), and `image_tokens`, the API's
+    approximation (`image_tokens`). Nothing is read from disk: the sizes are
+    the ones the request names. The keys are there only when an image is.
     """
-    user = [len(spec.render(r)) for r in requests]
+    requests = tuple(requests)
+    user = [len(_text_of(spec.render(r))) for r in requests]
     fixed = len(spec.system) + len(json.dumps(spec.tool_definition(), sort_keys=True))
-    return {
+    out = {
         "requests": len(user),
         "user_chars": sum(user),
         "largest_user_chars": max(user, default=0),
         "fixed_chars_per_request": fixed,
         "total_chars": sum(user) + fixed * len(user),
     }
+    images = [r.image for r in requests if r.image is not None]
+    if images:
+        out["images"] = len(images)
+        out["image_bytes"] = sum(i.size for i in images)
+        out["image_tokens"] = sum(image_tokens(i.width, i.height) for i in images)
+    return out
+
+
+def _text_of(rendered: str | list) -> str:
+    """The text of a rendered user message: the string, or the text blocks of a list of content blocks."""
+    if isinstance(rendered, str):
+        return rendered
+    return "".join(b.get("text", "") for b in rendered if isinstance(b, dict) and b.get("type") == "text")
+
+
+# --------------------------------------------------------------------------
+# Page images: carried by reference, read when sent
+# --------------------------------------------------------------------------
+
+
+class ImageError(ValueError):
+    """A request's page image cannot be sent: no folder to read it from, or
+    the file is not there or is not the bytes the request names."""
+
+
+def page_image(request: PageRequest, spec: PromptSpec) -> tuple[str, bytes] | None:
+    """(media type, bytes) of the request's page image, or None when it has none.
+
+    The image is read under the book's folder in `spec.image_root` and must be
+    the bytes the request names, by size and sha256: a page image written
+    again after the request was made (another scale, the masks drawn again)
+    is not what was asked about, and is refused. So is a path that leaves the
+    book's folder."""
+    ref = request.image
+    if ref is None:
+        return None
+    if spec.image_root is None:
+        raise ImageError(f"request {request.request_id} carries a page image and no data directory was given to read it from; nothing was sent")
+    home = paths.book_dir(Path(spec.image_root), request.book).resolve()
+    path = (home / ref.path).resolve()
+    if not path.is_relative_to(home):
+        raise ImageError(f"request {request.request_id} names a page image outside its book's folder; nothing was sent")
+    try:
+        data = path.read_bytes()
+    except OSError:
+        raise ImageError(f"the page image of request {request.request_id} ({ref.path}) is not there; make the source again and the requests again") from None
+    if len(data) != ref.size or hashlib.sha256(data).hexdigest() != ref.sha256:
+        raise ImageError(
+            f"the page image of request {request.request_id} ({ref.path}) changed after the request was made; make the requests again"
+        )
+    return ref.media_type, data
+
+
+def check_images(requests: Iterable[PageRequest], spec: PromptSpec) -> None:
+    """Raise `ImageError` for the first request whose image cannot be sent."""
+    for request in requests:
+        page_image(request, spec)
+
+
+def with_image(request: PageRequest, spec: PromptSpec, rendered: str | list) -> str | list:
+    """The user content in Anthropic's form: unchanged with no image, else the
+    image first and the text after it."""
+    found = page_image(request, spec)
+    if found is None:
+        return rendered
+    media, data = found
+    image = {"type": "image", "source": {"type": "base64", "media_type": media, "data": base64.b64encode(data).decode("ascii")}}
+    rest = [{"type": "text", "text": rendered}] if isinstance(rendered, str) else list(rendered)
+    return [image, *rest]
 
 
 # --------------------------------------------------------------------------
@@ -316,7 +415,7 @@ class AnthropicBatchTagger:
             "system": [{"type": "text", "text": self.spec.system, "cache_control": {"type": "ephemeral"}}],
             "tools": [tool],
             "tool_choice": choice,
-            "messages": [{"role": "user", "content": self.spec.render(request)}],
+            "messages": [{"role": "user", "content": with_image(request, self.spec, self.spec.render(request))}],
         }
         if self.effort is not None:
             params["output_config"] = {"effort": self.effort}
@@ -331,7 +430,8 @@ class AnthropicBatchTagger:
         parameters only after the whole batch has ended, so what can be
         checked here is checked here, before any call: an id the API would
         refuse, a duplicate id, or an empty or oversized batch raises
-        `ValueError`. Ids are never repaired.
+        `ValueError`, and a page image that cannot be read as named raises
+        `ImageError`. Ids are never repaired.
         """
         requests = tuple(requests)
         if not requests:
@@ -650,7 +750,20 @@ class OpenAICompatTagger:
             text += "\nThe object's schema: " + json.dumps(self.spec.tool_definition()["input_schema"])
         return text
 
-    def params(self, request: PageRequest) -> dict:
+    def user_content(self, request: PageRequest) -> str | list:
+        """The user message: the rendered text, or, for a request with a page
+        image, the image as a data URI and then the text."""
+        rendered = self.spec.render(request)
+        found = page_image(request, self.spec)
+        if found is None:
+            return rendered
+        media, data = found
+        url = f"data:{media};base64," + base64.b64encode(data).decode("ascii")
+        return [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": _text_of(rendered)}]
+
+    def params(self, request: PageRequest, content: str | list | None = None) -> dict:
+        """The request body. `content`, the user message made once
+        (`user_content`), is reused on every try so a page image is read once."""
         schema = self.spec.tool_definition()["input_schema"]
         form: dict = {"type": "json_object"}
         if self._form in ("strict", "loose"):
@@ -661,7 +774,7 @@ class OpenAICompatTagger:
             **({} if "temperature" in self._unfit else {"temperature": 0}),
             "messages": [
                 {"role": "system", "content": self.system_text()},
-                {"role": "user", "content": self.spec.render(request)},
+                {"role": "user", "content": self.user_content(request) if content is None else content},
             ],
             **({} if self._form == "none" else {"response_format": form}),
         }
@@ -683,9 +796,10 @@ class OpenAICompatTagger:
     def _post(self, endpoint: str, request: PageRequest) -> tuple[dict, dict]:
         """(the request sent, the server's answer)."""
         waits = list(WAITS)
+        content = self.user_content(request)
         while True:
             sent = self._form, self._unfit
-            body = self.params(request)
+            body = self.params(request, content)
             try:
                 return body, self._http("POST", f"{endpoint}/chat/completions", body, self.timeout)
             except LocalHTTPError as exc:
@@ -741,6 +855,7 @@ class OpenAICompatTagger:
         ids = [r.request_id for r in requests]
         if len(set(ids)) != len(ids):
             raise ValueError("request ids are not unique")
+        check_images(requests, self.spec)  # before any page is sent: a worker thread would lose the error
         queue = deque(requests)
         found: dict[str, RawTagResult] = {}
         lock = threading.Lock()
@@ -799,14 +914,24 @@ class OpenAICompatTagger:
 
     def _one(self, endpoint: str, request: PageRequest) -> tuple[RawTagResult, dict[str, int], float | None]:
         """One page on one endpoint: the row, its token counts, and its
-        characters per prompt token (None when the row is an error)."""
+        characters per prompt token (None when the row is an error, or when
+        the request carried a page image).
+
+        The truncation gates count characters of text only. A server counts
+        a picture's tokens in its prompt tokens by its own encoder, so for a
+        request with a picture the absolute gate is weaker (it is passed by
+        any count above the text's share) and the relative one is not
+        applied: its ratio would lower the run's median and make pages
+        without a picture look cut. A page image that changed after the run
+        was checked is an error row, and the queue goes on."""
         try:
             body, response = self._post(endpoint, request)
-        except (LocalHTTPError, RequestTimedOut) as exc:
+        except (LocalHTTPError, RequestTimedOut, ImageError) as exc:
             return _missing(request.request_id, self.model, _short(str(exc)), self.version), {}, None
-        sent_chars = sum(len(m["content"]) for m in body["messages"])
+        # Text only: an image is not text, and the truncation gates cannot see a cut image.
+        sent_chars = sum(len(_text_of(m["content"])) for m in body["messages"])
         raw, counts = self._raw(request.request_id, response, sent_chars)
-        ratio = sent_chars / counts["input_tokens"] if raw.error is None else None
+        ratio = sent_chars / counts["input_tokens"] if raw.error is None and request.image is None else None
         return raw, counts, ratio
 
     def _raw(self, request_id: str, response: Any, sent_chars: int) -> tuple[RawTagResult, dict[str, int]]:

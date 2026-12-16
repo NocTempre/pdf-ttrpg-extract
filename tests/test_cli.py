@@ -1433,3 +1433,71 @@ def test_tags_writes_the_store_beside_the_book_and_source_carries_it(data, capsy
     assert f'<!-- {{"id":"{h.id}","kind":"heading",' in md.read_text(encoding="utf-8") and '"tags":["entry:mechanic~run"]' in md.read_text(encoding="utf-8")
     for word in ("Tumbling", "walker", "Slip", "marsh", "invented"):
         assert word not in out and word not in json.dumps(manifest)
+
+
+# -- terse lines and their second reading (D148) -----------------------------
+
+
+class _FakeCompactTagger(_FakePartsTagger):
+    last_usage = {"input_tokens": 300, "output_tokens": 60}
+
+    def submit(self, requests):
+        return "batch-compact"
+
+    def collect(self, batch_id, requests):
+        from ttrpg_extract import compact
+
+        out = []
+        for r in requests:
+            sections = [
+                {"block_id": h, "lines": [{"sentences": [1], "text": "Tumble past 1 foe/round, no blow."}], "cuts": [{"sentence": 2, "why": "explanation"}, {"sentence": 3, "why": "broken"}]}
+                for h in compact.by_heading(r)
+            ]
+            out.append(RawTagResult(request_id=r.request_id, prompt_version=self.spec.version, model=self.model, payload={"sections": sections}))
+        return out
+
+
+class _FakeRereadTagger(_FakePartsTagger):
+    last_usage = {"input_tokens": 200, "output_tokens": 20}
+
+    def submit(self, requests):
+        return "batch-reread"
+
+    def collect(self, batch_id, requests):
+        from ttrpg_extract import compact
+
+        return [
+            RawTagResult(request_id=r.request_id, prompt_version=self.spec.version, model=self.model, payload={"sections": [{"block_id": h, "losses": []} for h in compact.by_heading(r)]})
+            for r in requests
+        ]
+
+
+def test_terse_lines_are_asked_collected_read_again_and_then_print(data, capsys, monkeypatch):
+    from ttrpg_extract import compact, reread, tagger
+
+    root, h, body, stray = data
+    assert run(root, "reread", "--book", "synth", "--model", "m", "--pages", "1") == cli.EXIT_REFUSED
+    assert "no compaction of its sections is stored" in capsys.readouterr().out
+    sized = ("compact", "--book", "synth", "--model", "m", "--pages", "1")
+    assert run(root, *sized) == cli.EXIT_REFUSED
+    out = capsys.readouterr().out
+    assert "1 compaction request(s)" in out and "1 of the book's 1 section(s) with sentences" in out and "sentences 3," in out
+    assert "--yes-spend" in out and "walker" not in out and not paths.book_dir(root, "synth").joinpath("compact").exists()
+    monkeypatch.setattr(tagger, "AnthropicBatchTagger", _FakeCompactTagger)
+    assert run(root, *sized, "--yes-spend") == cli.EXIT_OK
+    assert run(root, "compact", "--book", "synth", "--model", "m", "--collect") == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "1 section(s) meet every check, 0 held" in out and "1 explanation, 1 broken" in out and "Tumble" not in out
+
+    cal = cli._calibration(root, "synth")
+    made, _ = compact.stored(root, cal)
+    assert made.prints(h.id) == "not read again"
+    monkeypatch.setattr(tagger, "AnthropicBatchTagger", _FakeRereadTagger)
+    assert run(root, "reread", "--book", "synth", "--model", "m", "--pages", "1", "--yes-spend") == cli.EXIT_OK
+    assert run(root, "reread", "--book", "synth", "--model", "m", "--collect") == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert f"reading   compaction run {made.run}" in out and "1 of 1 section(s) listed, 0 not read" in out
+    batch = store.read_json(paths.reread_dir(root, "synth", reread.PROMPT_VERSION, "m") / "batch.json")
+    assert batch["compaction"] == made.run and batch["extraction"] == cal.book.extraction_id
+    again, _ = compact.stored(root, cal)
+    assert again.prints(h.id) == "" and again.reread_run == f"{reread.PROMPT_VERSION}/m"

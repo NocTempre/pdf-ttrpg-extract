@@ -10,7 +10,7 @@ what the tool already stores, with no model and no PDF:
 - the extraction's blocks and the profile (`Calibration`): page size, the
   frame the text stands in on each side of a spread, columns and gutter,
   where running heads and folios stand;
-- the stream (`stream.py`, version 1 or 2): the font, size and colour each
+- the stream (`stream.py`, version 1 to 3): the font, size and colour each
   kind of text is set in, each heading's own style, and the pictures and
   shapes the pages repeat at one place.
 
@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from statistics import median
@@ -55,7 +55,8 @@ JUSTIFIED_SHARE = 0.75
 """Share of the lines (each block's last one apart) that end at the block's right edge from which the text is justified."""
 FLUSH = 2.0
 """Points from the block's right edge within which a line ends flush."""
-LEADING = (1.0, 1.6)
+LEADING = (1.0, 2.0)
+REACH = 0.1  # the share of pages whose running text reaching a place puts it inside the frame
 """The least and most line height, as a share of the body size, taken from the book."""
 SANS = re.compile(r"sans|arial|helvetica|myriad|calibri|cronos|gill|futura|verdana|segoe|frutiger|univers|franklin|tahoma|lato|roboto|avenir|din|trebuchet|century ?gothic|optima", re.I)
 """Words in a font's name that make the named font it falls back to a sans serif; any other falls back to a serif."""
@@ -129,6 +130,8 @@ class Design:
     missing: tuple[str, ...] = ()  # what could not be read, and is the plain layout's
     read_types: Mapping[str, Type] = field(default_factory=dict)  # the types as the book prints them, before any was judged against a ground
     colours: Mapping[str, str] = field(default_factory=dict)  # furniture id -> the colour it shows: a shape's fill, a picture's mean colour
+    spaces: Mapping[str, tuple[float, float, float]] = field(default_factory=dict)  # heading role -> (line height as a share of its size, points above, points below), as the book sets it
+    hang: float = 0.0  # points a list item's lines after its first stand in from its first: its bullet hangs in that room
 
     def frame(self, parity: int) -> tuple[float, float, float, float]:
         return self.frames.get(parity % 2) or next(iter(self.frames.values()))
@@ -138,6 +141,21 @@ class Design:
         if block_id in self.styles:
             return self.styles[block_id]
         return {"text": "body", "list_item": "list", "caption": "caption", "table": "table", "heading": "heading", "section_heading": "section"}.get(kind, "body")
+
+
+def with_measure(design: Design, measure: float) -> Design:
+    """`design` with each column `measure` points wide, the step from one
+    column's left edge to the next and the frame's left edge kept."""
+    import dataclasses
+
+    c, g = design.columns, design.gutter
+    frames = {}
+    for side, (x0, top, x1, bottom) in design.frames.items():
+        old = (x1 - x0 - (c - 1) * g) / c
+        gutter = max(0.0, old + g - measure)
+        frames[side] = (x0, top, round(x0 + c * measure + (c - 1) * gutter, 1), bottom)
+    old = (design.frames[next(iter(design.frames))][2] - design.frames[next(iter(design.frames))][0] - (c - 1) * g) / c
+    return dataclasses.replace(design, frames=frames, gutter=round(max(0.0, old + g - measure), 1) if c > 1 else g)
 
 
 class DesignError(ValueError):
@@ -179,9 +197,25 @@ def read(cal: Calibration, stream_dir: Path) -> Design:
             missing.append("the type of running text: no letters stand in a text block")
     leading, spacing, justified, said = _measure(cal, pages, types.get("body"), body_pages)
     sources.update(said)
+    # The blocks' edges are their letters' edges; a laid-out line is a box of the leading, its letters in its middle.
+    glyph = _glyph_height(cal, body_pages)
+    if glyph is not None and types.get("body") is not None:
+        frames, spacing, sources["line_box"] = line_box(frames, spacing, leading * types["body"].size, glyph)
     stamps = gates.stamp_lines(cal)
+    spaces, hang, said = _spaces(cal, pages, types, styles, leading, body_pages)
+    sources.update(said)
     heads, folios, head_type, folio_type, said = _furniture_text(cal, document, owned, parity, stamps)
     sources.update(said)
+    # Furniture stands outside the running text: a "running head" or folio whose box is inside its side's frame is
+    # text the extraction labelled as furniture, and a page laid out with it would print it over the text.
+    inside = [("running head", p) for p in heads if _within(p.box, frames.get(p.parity))]
+    inside += [("folio", p) for p in folios if _within(p.box, frames.get(p.parity))]
+    if inside:
+        heads = [p for p in heads if not any(p is q for _, q in inside)]
+        folios = [p for p in folios if not any(p is q for _, q in inside)]
+        head_type = head_type if heads else None
+        folio_type = folio_type if folios else None
+        sources["furniture_inside_frame"] = "blocks: " + "; ".join(f"the {what} on {p.pages} {'right' if p.parity else 'left'}-hand page(s) stands inside the frame and is not furniture" for what, p in inside)
     if head_type:
         types["head"] = head_type
     if folio_type:
@@ -211,6 +245,8 @@ def read(cal: Calibration, stream_dir: Path) -> Design:
         justified=justified,
         types=types,
         styles=styles,
+        spaces=spaces,
+        hang=hang,
         page_colour=colour,
         furniture=furniture,
         heads=heads,
@@ -277,11 +313,29 @@ def _page_size(cal: Calibration, body: Mapping[int, Sequence[Block]]) -> tuple[t
     return (w, h), f"blocks: {w} by {h} points on {n} of {sum(sizes.values())} page(s) of running text"
 
 
+def _within(box: tuple[float, float, float, float], frame: tuple[float, float, float, float] | None) -> bool:
+    """True when more than half of `box`'s height and width lie inside `frame`."""
+    if frame is None:
+        return False
+    w = min(box[2], frame[2]) - max(box[0], frame[0])
+    h = min(box[3], frame[3]) - max(box[1], frame[1])
+    return w > (box[2] - box[0]) / 2 and h > (box[3] - box[1]) / 2
+
+
+def _commonest(values: Iterable[float]) -> float:
+    """The commonest of `values` to the point; the least of those as common when several are."""
+    counted = Counter(round(v) for v in values)
+    most = max(counted.values())
+    return float(min(v for v, n in counted.items() if n == most))
+
+
 def _frames(cal: Calibration, body: Mapping[int, Sequence[Block]], parity: Mapping[int, int], size: tuple[float, float]):
     """(frames by side, columns, gutter, sources): where running text stands, side by side, and how it is set in columns."""
     edges: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list)
     counts: Counter[int] = Counter()
     gaps: list[float] = []
+    widths: list[float] = []  # each column's longest line, a page at a time
+    steps: list[float] = []  # from one column's left edge to the next's
     for page, blocks in body.items():
         flow = [b for b in cal.page_flow(page) if cal.kind(b) != "picture"]
         x0 = min(b.bbox.x0 for b in flow)
@@ -302,9 +356,13 @@ def _frames(cal: Calibration, body: Mapping[int, Sequence[Block]], parity: Mappi
                 else:
                     groups.append(mine)
             for left, right in zip(groups, groups[1:]):
-                gap = min(b.bbox.x0 for b in right) - median(b.bbox.x1 for b in left)
+                # A ragged column ends at its longest line; a block wider than a column (a heading across both) is no line of it.
+                narrow = [b for b in left if b.bbox.width <= width * 1.3] or left
+                gap = min(b.bbox.x0 for b in right) - max(b.bbox.x1 for b in narrow)
                 if gap > 0:
                     gaps.append(gap)
+                    steps.append(min(b.bbox.x0 for b in right) - min(b.bbox.x0 for b in left))
+            widths.extend(max(b.bbox.x1 for b in ([b for b in g if b.bbox.width <= width * 1.3] or g)) - min(b.bbox.x0 for b in g) for g in groups)  # its longest line; `designkit.measure` fits it in the font's own widths
     sources: dict[str, str] = {}
     if not edges:
         frame = (54.0, 54.0, size[0] - 54.0, size[1] - 54.0)
@@ -313,8 +371,12 @@ def _frames(cal: Calibration, body: Mapping[int, Sequence[Block]], parity: Mappi
         return {0: frame, 1: frame}, 1, 14.0, sources
     every = [e for side in edges.values() for e in side]
     width = median(e[2] - e[0] for e in every)
-    top = median(e[1] for e in every)
-    height = median(e[3] for e in every) - top
+    # As high and as low as running text reaches on a tenth of the pages: a page that opens under a picture or
+    # ends a chapter early says nothing of the frame, and a page that reaches further shows the frame does.
+    tops = sorted(e[1] for e in every)
+    feet = sorted(e[3] for e in every)
+    top = tops[int(REACH * (len(tops) - 1))]
+    height = feet[int((1 - REACH) * (len(feet) - 1))] - top
     frames: dict[int, tuple[float, float, float, float]] = {}
     for side, held in edges.items():
         left = median(e[0] for e in held)
@@ -326,8 +388,16 @@ def _frames(cal: Calibration, body: Mapping[int, Sequence[Block]], parity: Mappi
             frames[side] = (round(left, 1), other[1], round(left + width, 1), other[3])
     columns, n = counts.most_common(1)[0]
     gutter = round(median(gaps), 1) if columns > 1 and gaps else 14.0
+    if columns > 1 and widths and steps:
+        # A ragged line breaks where the next word would pass the measure, so the measure is as wide as the book's
+        # longest lines (all but the widest few), and the gutter what the step from column to column leaves.
+        measure = sorted(widths)[int(0.95 * (len(widths) - 1))]
+        gutter = round(max(0.0, _commonest(steps) - measure), 1)
+        width = columns * measure + (columns - 1) * gutter
+        frames = {side: (f[0], f[1], round(f[0] + width, 1), f[3]) for side, f in frames.items()}
+        sources["measure"] = f"blocks: columns {measure:.1f} points wide, the longest lines of 95 in a hundred of {len(widths)} column(s); the step between columns {_commonest(steps):.0f}"
     sides = ", ".join(f"{len(edges.get(s, ()))} {'right' if s else 'left'}-hand" for s in (1, 0))
-    sources["frame"] = f"blocks: the median edges of running text on {sides} page(s)" + ("; the other side mirrored" if len(edges) < 2 else "")
+    sources["frame"] = f"blocks: the median left and right edges of running text, its top and foot as far as it reaches on {REACH:.0%} of {sides} page(s)" + ("; the other side mirrored" if len(edges) < 2 else "")
     sources["columns"] = f"blocks: {columns} column(s) on {n} of {sum(counts.values())} page(s), by the width of blocks of {COLUMN_LINES} lines or more"
     sources["gutter"] = f"blocks: the median gap between columns on {len(gaps)} pair(s)" if columns > 1 and gaps else "plain: no gap between columns was measured"
     return frames, columns, gutter, sources
@@ -396,6 +466,108 @@ def _types(cal: Calibration, made: Mapping, document: Mapping, owned: Mapping[st
         types.setdefault("caption", body)
         types.setdefault("table", Type(**{**body.__dict__, "size": round(body.size * 0.9, 1), "source": "the body's type, a tenth smaller: no table letters were read"}))
     return types, styles
+
+
+SPACE_SAMPLES = 3  # headings of a role measured before its spacing is the book's
+
+
+def _spaces(cal: Calibration, pages: Mapping[int, Mapping], types: Mapping[str, Type], styles: Mapping[str, str], leading: float, body: Mapping[int, Sequence[Block]]):
+    """({heading role: (line height share, points above, points below)}, sources), from the stream's runs.
+
+    A line's box is `size` x its line height high with the letters in its
+    middle, as the layout sets it, so the space above a heading is from the
+    box of the line before it (running text) to the box of its first line,
+    and the space below from its last line's box to the next line's. Only a
+    heading with running text above or below it in its own column counts;
+    a role measured fewer than SPACE_SAMPLES times keeps the plain rules."""
+    base = types.get("body")
+    if base is None:
+        return {}, 0.0, {}
+    hangs: list[float] = []
+    half_body = leading * base.size / 2
+    pitches: dict[str, list[float]] = defaultdict(list)
+    above: dict[str, list[float]] = defaultdict(list)
+    below: dict[str, list[float]] = defaultdict(list)
+
+    def lines(block: Block, runs) -> list[float]:
+        """The middles of the block's printed lines, top to bottom."""
+        b = block.bbox
+        mids = sorted({round((r[1] + r[3]) / 2, 1) for r in runs if b.x0 - 1 <= (r[0] + r[2]) / 2 <= b.x1 + 1 and b.top - 1 <= (r[1] + r[3]) / 2 <= b.bottom + 1})
+        out: list[float] = []
+        for m in mids:
+            if not out or m - out[-1] > 2:
+                out.append(m)
+        return out
+
+    for page in body:
+        runs = pages.get(page, {}).get("text", ())
+        flow = [b for b in cal.page_flow(page) if cal.kind(b) != "furniture"]
+        for at, block in enumerate(flow):
+            kind = cal.kind(block)
+            role = styles.get(block.id) or {"heading": "heading", "section_heading": "section"}.get(kind) or ("list" if block.label == "list_item" else None)
+            if role is None or role not in types:
+                continue
+            mine = lines(block, runs)
+            if role == "list" and len(mine) >= 2:
+                b = block.bbox
+                starts = [min(r[0] for r in runs if abs((r[1] + r[3]) / 2 - m) <= 2 and b.x0 - 1 <= (r[0] + r[2]) / 2 <= b.x1 + 1) for m in mine[:2]]
+                if starts[1] > starts[0]:
+                    hangs.append(starts[1] - starts[0])
+            if not mine:
+                continue
+            size = types[role].size
+            pitches[role].extend(b - a for a, b in zip(mine, mine[1:]))
+            same = lambda o: abs(o.bbox.x0 - block.bbox.x0) < 8  # noqa: E731
+            before = next((o for o in reversed(flow[:at]) if same(o)), None)
+            after = next((o for o in flow[at + 1 :] if same(o)), None)
+            line = None
+            if pitches[role]:
+                line = median(pitches[role]) / size
+            share = line if line else 1.2
+            half = share * size / 2
+            if before is not None and cal.kind(before) == "body" and before.bbox.bottom <= block.bbox.top:
+                theirs = lines(before, runs)
+                if theirs:
+                    above[role].append((mine[0] - half) - (theirs[-1] + half_body))
+            if after is not None and cal.kind(after) == "body" and after.bbox.top >= block.bbox.bottom:
+                theirs = lines(after, runs)
+                if theirs:
+                    below[role].append((theirs[0] - half_body) - (mine[-1] + half))
+    spaces: dict[str, tuple[float, float, float]] = {}
+    said: dict[str, str] = {}
+    for role in sorted(set(above) | set(below)):
+        if len(above[role]) + len(below[role]) < SPACE_SAMPLES:
+            continue
+        size = types[role].size
+        share = round(median(pitches[role]) / size, 3) if len(pitches[role]) >= 2 else 1.2
+        top = round(max(0.0, median(above[role])), 1) if above[role] else 0.0
+        foot = round(max(0.0, median(below[role])), 1) if below[role] else 0.0
+        spaces[role] = (share, top, foot)
+        said[f"spaces.{role}"] = f"stream: {len(pitches[role])} line pitch(es), {len(above[role])} space(s) above and {len(below[role])} below" + ("" if len(pitches[role]) >= 2 else "; no heading of two lines, the line height plain")
+    hang = round(median(hangs), 1) if len(hangs) >= SPACE_SAMPLES else 0.0
+    if hang:
+        said["hang"] = f"stream: the median of {len(hangs)} list item(s) whose second line stands in from their first"
+    return spaces, hang, said
+
+
+def line_box(frames: Mapping[int, tuple[float, float, float, float]], spacing: float, line: float, glyph: float):
+    """(frames, spacing, source) with blocks' letter boxes made line boxes:
+    a block's edges are its letters' and a laid-out line is a box `line`
+    points high with its letters in the middle, so the frame opens by half
+    the difference at its top and foot and the gap between paragraphs
+    closes by the whole of it."""
+    half = max(0.0, (line - glyph) / 2)
+    opened = {side: (f[0], round(f[1] - half, 1), f[2], round(f[3] + half, 1)) for side, f in frames.items()}
+    said = f"blocks: one line's letters {glyph:.1f} points high in a {line:.1f}-point line: the frame opened by {half:.1f} points at the top and foot, the paragraph spacing closed by twice that"
+    return opened, round(max(0.0, spacing - 2 * half), 1), said
+
+
+def _glyph_height(cal: Calibration, body: Mapping[int, Sequence[Block]]) -> float | None:
+    """The median height of the running text's blocks of one line: their letters' height."""
+    line = cal.profile.body_line_height
+    pages = set(body)
+    heights = [b.bbox.height for b in cal.flow if b.page in pages and cal.kind(b) == "body" and 0 < b.bbox.height < line * 0.95]
+    return median(heights) if len(heights) >= 5 else None
 
 
 def _measure(cal: Calibration, pages: Mapping[int, Mapping], body: Type | None, blocks: Mapping[int, Sequence[Block]]):
@@ -615,6 +787,8 @@ def summary(design: Design) -> dict:
         "justified": design.justified,
         "types": {role: {k: v for k, v in t.__dict__.items()} for role, t in sorted(design.types.items())},
         "headings_in_their_own_style": len(design.styles),
+        "spaces": {role: list(v) for role, v in sorted(design.spaces.items())},
+        "hang": design.hang,
         "page_colour": design.page_colour,
         "furniture": [{"kind": f.kind, "id": f.ident if f.kind == "image" else None, "side": "right" if f.parity else "left", "box": list(f.box), "ground": f.ground, "paint": list(f.paint), "source": f.source} for f in design.furniture],
         "heads": [{"side": "right" if p.parity else "left", "box": list(p.box), "align": p.align, "source": p.source} for p in design.heads],

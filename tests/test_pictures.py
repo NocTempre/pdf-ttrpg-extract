@@ -5,6 +5,7 @@ The PDF is made here; no book is read."""
 
 from __future__ import annotations
 
+import json
 import math
 
 import pytest
@@ -73,6 +74,10 @@ def test_a_picture_is_cropped_to_its_box_and_the_purchasers_line_in_it_is_painte
     # What was written is found again by its digest, and a changed file is not linked.
     again = pictures.stored(tmp_path, cal.book.extraction_id, [(art.id,)], "no PDF")
     assert again == made
+    from ttrpg_extract import sourcedoc
+
+    record = json.loads((tmp_path / "assets" / pictures.RECORD).read_text(encoding="utf-8"))
+    assert record["profile"] == sourcedoc.profile_digest(cal), "the record names the profile the purchaser's lines were found with (D153)"
     (tmp_path / shot.file).write_bytes(b"not the crop")
     lost = pictures.stored(tmp_path, cal.book.extraction_id, [(art.id,)], "no PDF")
     assert lost[0].file is None and lost[0].why == "no PDF"

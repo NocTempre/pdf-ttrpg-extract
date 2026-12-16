@@ -311,3 +311,52 @@ def test_a_redacted_build_prints_each_book_s_rewordings_with_their_footnotes_num
         pass
     else:
         raise AssertionError("a redact that is not true or false makes no build")
+
+
+def test_an_ultra_lite_prints_the_read_again_terse_lines_of_what_a_player_build_prints_and_is_refused_without_them(tmp_path, capsys):
+    from ttrpg_extract import compact, reread
+
+    built, ids = book()
+    store.save_extraction(tmp_path, "vorls", {"origin": {}}, built)
+    store.save_profile(tmp_path, profile_for(built))
+    cal = Calibration(store.load_blocks(tmp_path, "vorls"), store.load_profile(tmp_path, "vorls"))
+    requests = sorting.build_requests(cal)
+    home = paths.sort_dir(tmp_path, "vorls", sorting.version(), "m")
+    store.write_jsonl(home / "requests.jsonl", requests)
+    store.write_jsonl(home / "raw.jsonl", [answered(requests[0], ids)])
+    store.write_json(home / "batch.json", {"extraction": cal.book.extraction_id})
+    export = ["--data-dir", str(tmp_path), "export", "--book", "vorls", "--kind", "ultra", "--name", "ultra"]
+    assert cli.main(export) == cli.EXIT_REFUSED
+    assert "no compaction of its sections is stored" in capsys.readouterr().out and not paths.exports_dir(tmp_path).joinpath("ultra.md").exists()
+
+    (asked,) = compact.build_requests(cal)
+    heading = next(iter(compact.by_heading(asked)))
+    lines = [
+        {"sentences": [1], "text": "Vault a gribble wall: 2d6, land on 7."},
+        {"sentences": [3], "text": "3rd wall: last Zorbil's bones; no player told before digging."},  # for no player: never printed here
+        {"sentences": [4, 5], "text": "Blue sashes in marsh towns; vaulter +1 to every wall roll."},  # its first sentence is lore: withheld, the second printed as the book's
+    ]
+    terse = RawTagResult(request_id=asked.request_id, prompt_version=compact.PROMPT_VERSION, model="m", payload={"sections": [
+        {"block_id": heading, "lines": lines, "cuts": [{"sentence": n, "why": "explanation"} for n in (2, 6)]}]})
+    kept = paths.compact_dir(tmp_path, "vorls", compact.PROMPT_VERSION, "m")
+    store.write_jsonl(kept / "requests.jsonl", [asked])
+    store.write_jsonl(kept / "raw.jsonl", [terse])
+    store.write_json(kept / "batch.json", {"extraction": cal.book.extraction_id})
+    made, _ = compact.stored(tmp_path, cal)
+    assert cli.main(export) == cli.EXIT_REFUSED
+    assert "are not read again yet" in capsys.readouterr().out
+    (again,) = reread.build_requests(cal, made)
+    read = paths.reread_dir(tmp_path, "vorls", reread.PROMPT_VERSION, "m")
+    store.write_jsonl(read / "requests.jsonl", [again])
+    store.write_jsonl(read / "raw.jsonl", [RawTagResult(request_id=again.request_id, prompt_version=reread.PROMPT_VERSION, model="m", payload={"sections": [{"block_id": heading, "losses": []}]})])
+    store.write_json(read / "batch.json", {"extraction": cal.book.extraction_id, "compaction": made.run})
+
+    code = cli.main(export)
+    out = capsys.readouterr().out
+    record = store.read_json(paths.exports_dir(tmp_path) / "ultra.json")
+    text = (paths.exports_dir(tmp_path) / "ultra.md").read_text(encoding="utf-8")
+    terse_record = record["books"]["vorls"]["terse"]
+    assert code == cli.EXIT_OK and record["checks_clean"] and terse_record["sections"] == 1 and terse_record["lines"] == 1 and terse_record["lines_withheld"] == 2
+    assert "Vault a gribble wall: 2d6, land on 7." in text and "A vaulter adds 1 to every roll made on a wall." in text
+    assert "lands on a 7" not in text and "ashes" not in text and "bones" not in text and "Zorbil" not in text and "Quorl" not in text
+    assert "1 section(s) printed as terse lines" in out and sorting.PRESETS["ultra"].title in text

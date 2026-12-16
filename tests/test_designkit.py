@@ -249,3 +249,63 @@ def test_export_and_preview_cut_by_subjects_alike_in_the_books_design(tmp_path, 
         assert cli.main([common[0], common[1], "preview", *common[2:], "--kind", "custom", "--settings", json.dumps(asked), "--name", name]) == cli.EXIT_OK
         assert store.read_json(paths.srd_dir(tmp_path, book.book) / "preview" / name / "preview.json")["of"] == printed[name], "the preview cuts as the build does"
     assert 0 < printed["narrow"] < printed["whole"], "subjects reach the cut through export and preview both"
+
+
+def _stream(tmp_path, runs_by_page, styles):
+    """A stored stream of the runs given: page -> [(x0, top, x1, bottom, text, style)]."""
+    out = tmp_path / "stream"
+    out.mkdir()
+    fonts = {s["font"]: {"embedded": True} for s in styles}
+    (out / "document.json").write_text(json.dumps({"styles": styles, "fonts": fonts}), encoding="utf-8")
+    for page, runs in runs_by_page.items():
+        (out / f"page-{page:04d}.json").write_text(json.dumps({"page": page, "text": [list(r) for r in runs]}), encoding="utf-8")
+    return out
+
+
+def test_words_the_book_sets_in_another_font_inside_a_paragraph_are_spans_of_that_font(tmp_path):
+    b = synth.BookBuilder()
+    para = b.text("The Vorl bites for 1d10 damage.")
+    built = b.build()
+    cal = design.Calibration(built, synth.profile_for(built))  # type: ignore[attr-defined]
+    styles = [{"font": "Body-Medium", "size": 10.0}, {"font": "Body-Bold", "size": 10.0}]
+    x0, top = para.bbox.x0, para.bbox.top
+    stream_dir = _stream(tmp_path, {1: [(x0, top, x0 + 30, top + 9, "The ", 0), (x0 + 30, top, x0 + 60, top + 9, "Vorl", 1), (x0 + 60, top, x0 + 120, top + 9, " bites for ", 0), (x0 + 120, top, x0 + 140, top + 9, "1d10", 1), (x0 + 140, top, x0 + 190, top + 9, " damage.", 0), (x0 + 190, top, x0 + 200, top + 9, "zz", 1)]}, styles)
+    d = design.Design(book="synth", extraction=cal.book.extraction_id, pdf_sha256="", page=(612.0, 792.0), frames={0: (54, 54, 558, 738)}, columns=1, gutter=0, leading=1.2, spacing=4, justified=False, types={"body": design.Type("Body-Medium", 10.0, "#000000")})
+    nodes = srd.compose(cal).nodes
+    spans, counts = designkit.emphasis(d, stream_dir, nodes, cal)
+    (node,) = [n for n in nodes if n.block_id == para.id]
+    assert [node.text[s:e] for s, e, _f in spans[node.id]] == ["Vorl", "1d10"]
+    assert {f for _s, _e, f in spans[node.id]} == {"Body-Bold"}
+    assert counts == {"found": 2, "not found": 1}  # a run its node does not hold is counted, not guessed
+
+
+def test_the_measure_is_the_width_the_books_own_line_breaks_agree_with(tmp_path):
+    helv = pymupdf.Font("helv")
+    words = "the vorl bites and the moss grows over every stone in the pit".split()
+    # Lines filled greedily to 150 points in this font: each says the measure is at least its width, and less than it with the next word.
+    lines, line = [], []
+    for w in words * 40:
+        if line and helv.text_length(" ".join([*line, w]), fontsize=10) > 150:
+            lines.append(" ".join(line))
+            line = []
+        line.append(w)
+    b = synth.BookBuilder()
+    runs, k = {}, 0
+    while k + 6 <= len(lines):
+        para = b.add(" ".join(lines[k : k + 6]), height=6 * 12.0)
+        for n in range(6):
+            top = para.bbox.top + n * 12
+            runs.setdefault(para.page, []).append((para.bbox.x0, top, para.bbox.x0 + 140, top + 9, lines[k + n] + " ", 0))
+        k += 6
+    built = b.build()
+    cal = design.Calibration(built, synth.profile_for(built))  # type: ignore[attr-defined]
+    stream_dir = _stream(tmp_path, runs, [{"font": "Helv", "size": 10.0}])
+    d = design.Design(book="synth", extraction=cal.book.extraction_id, pdf_sha256="", page=(612.0, 792.0), frames={0: (54, 54, 558, 738)}, columns=1, gutter=0, leading=1.2, spacing=4, justified=False, types={"body": design.Type("Helv", 10.0, "#000000")})
+    kit = designkit.Kit(None, programs={"Helv": [designkit.Program("Helv", "x", helv.buffer, "bhelv")]})
+    fitted = designkit.measure(d, kit, stream_dir, cal)
+    assert fitted is not None
+    width, counted, wrong, longest_line = fitted
+    assert wrong == 0 and counted >= 50
+    longest = max(helv.text_length(t, fontsize=10) for t in lines[:k])
+    one_more = min(helv.text_length(f"{a} {c.split()[0]}", fontsize=10) for a, c in zip(lines[:k], lines[1:k]))
+    assert longest <= width < one_more

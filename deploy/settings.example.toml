@@ -13,6 +13,9 @@ ocr = true           # read every page by OCR as a second witness; about 7 s a p
 # Without them it is /srv/ttrpg/inbox and /srv/ttrpg/data.
 # in = "/mnt/books/in"
 # out = "/mnt/books/out"
+# The 'out' folder as your own computer names it, such as a share, so the page's folder button can give a path you can paste
+# into your file explorer. Without it the page gives the path as this machine sees it.
+# out_seen_as = '\\nas\books\out'
 
 [api]
 # The Anthropic API key. With a key alone nothing is sent: that takes a model and a limit, below.
@@ -31,6 +34,8 @@ port = 8080
 [models]
 # The model asked where a book's parts begin (one request a book: its headings and no text under them).
 # outline = "claude-haiku-5-5"
+# The model asked to correct each page where the extraction, the OCR and the page's picture disagree (one request a page with a finding, with its picture). Its proposals are stored, not applied.
+# fixes = "claude-sonnet-5-5"
 # The model that says where each game mechanic is defined and used (one request a page, with the page's text).
 # tag = "claude-opus-5-5"
 # The same for the parts of each rule, and for each amount with what it is of. Both need the outline.

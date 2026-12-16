@@ -14,6 +14,22 @@ array of objects whose every value is a string (TiddlerFiles, tiddlywiki.com).
   section whose block the index matched to it, with its page.
 - Each section ends with links to the index terms and the contents headings
   its words name: only targets the books' own contents and index resolved.
+- Every link is answered: a tiddler that a section's words name lists that
+  section under "Named in", so each link can be walked both ways.
+- A name is gathered in one tiddler: an index term holds where the index
+  points, every section printed under a heading of its letters, and the
+  sections that name it; a heading's name that more than one section is
+  printed under, in one book or across them, and that is no index term, is
+  gathered the same way (tagged "Shared headings"). Each such section links
+  to where its name is gathered, and a link to such a heading goes there.
+- One tiddler for each short form a book's abbreviations record says (D116):
+  what it stands for, in which book, where that is said, and the gathered
+  name of those words; then the sections that print it. Each section that
+  prints or says one links to it.
+- When a book has a tag store, the keywords it located (D141): each joins the
+  gathered name of its words or is a tiddler of its own, which lists the
+  sections that define it and those it is located in, and each such section
+  links to it. A book without a tag store is built without them.
 
 The book's words are printed as written. TiddlyWiki reads some sequences as
 markup (`''`, `//`, `[[`, a line opening with `!`); each such sequence is
@@ -32,16 +48,19 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import containers, navigation, sourcedoc, textnorm
+from . import containers, navigation, snips, sourcedoc, textnorm
 from .calibration import Calibration
 
-VERSION = 1
+VERSION = 4
 HEADINGS = ("heading", "section_heading")
 JOIN = "‍"
 PIPE = "∣"
 PRAGMA = "\\rules except wikilink"
 ROOT = "Contents"
 INDEX = "Index"
+SHARED = "Shared headings"
+ABBREVIATIONS = "Abbreviations"
+KEYWORDS = "Keywords"
 # Each character of a doubled mark ('' // __ ^^ ,, ~~ [[ ]] {{ }} << >> @@ `` --)
 # that the same character follows, so a run of three is broken twice; a "<"
 # that opens an HTML tag or widget; an entity.
@@ -61,6 +80,8 @@ class Book:
     entries: Sequence[sourcedoc.Read]
     source: Path  # the folder the source document and its assets stand in
     navigation: Mapping | None = None
+    abbreviations: Mapping | None = None  # the book's `abbreviations.record`, made from the same extraction
+    keywords: Sequence[Mapping] | None = None  # the `keyword` rows of `snips.rows` (text, block, basis, folio), from the same extraction
 
 
 @dataclass
@@ -113,7 +134,7 @@ def make(books: Sequence[Book], when: datetime | None = None) -> Made:
     """Every tiddler of the wiki, in a fixed order."""
     made = Made()
     stamp = (when or datetime.now(timezone.utc)).strftime("%Y%m%d%H%M%S%f")[:17]
-    taken: set[str] = {ROOT, INDEX}
+    taken: set[str] = {ROOT, INDEX, SHARED, ABBREVIATIONS, KEYWORDS}
 
     def unique(title: str, *more: str, bare: bool = True) -> str:
         for t in ((title,) if bare else ()) + tuple(f"{title} ({m})" for m in more):
@@ -179,12 +200,20 @@ def make(books: Sequence[Book], when: datetime | None = None) -> Made:
 
     # The index, across the books: a term's key -> its words and the sections that hold it.
     terms: dict[str, dict] = {}
+    indexed: dict[str, list[str]] = defaultdict(list)  # a section's or book's title -> the keys of the terms the index points there with
     section_of: dict[tuple[str, str], str] = {}  # (book, block id) -> the heading id it stands under
     for b in books:
         for meta, _ in b.entries:
             if meta:
                 for i in (meta["id"], *meta.get("holds", ())):
                     section_of[(b.alias, str(i))] = str(meta["id"]) if meta.get("kind") in HEADINGS else str(meta.get("under") or "")
+
+    def place(alias: str, block: str) -> str | None:
+        """The tiddler a block of the book is printed in: its section's, or the book's before the first heading."""
+        under = section_of.get((alias, block))
+        under = under if (alias, under) in titles else home.get((alias, under or ""))
+        return titles.get((alias, under)) if under else names[alias]
+
     for b in books:
         for row in (b.navigation or {}).get("index", ()):
             if not row.get("blocks"):
@@ -192,18 +221,96 @@ def make(books: Sequence[Book], when: datetime | None = None) -> Made:
             key = navigation.key(row["term"])
             entry = terms.setdefault(key, {"words": _clean_title(row["term"]), "at": []})
             for block in row["blocks"]:
-                under = section_of.get((b.alias, block))
-                under = under if (b.alias, under) in titles else home.get((b.alias, under or ""))
-                target = titles.get((b.alias, under)) if under else names[b.alias]
+                target = place(b.alias, block)
                 if target and (target, row["page"]) not in entry["at"]:
                     entry["at"].append((target, row["page"]))
+                if target and key not in indexed[target]:
+                    indexed[target].append(key)
     term_titles = {key: unique(t["words"], "index") for key, t in sorted(terms.items(), key=lambda x: x[1]["words"].casefold()) if t["at"]}
-    # What a section's words may link to: the index's terms and the contents' headings, by their letters.
+    # A name gathered: the sections headed by the same letters, in one book or across them, in reading order.
+    head_key = {k: navigation.key(w) for k, w in heads.items()}
+    of_name: dict[str, list[str]] = defaultdict(list)
+    for k in heads:
+        if head_key[k]:
+            of_name[head_key[k]].append(titles[k])
+    # A tiddler gathers each index term, and each heading's name that more than one section is printed under.
+    first = {}
+    for k in heads:
+        first.setdefault(head_key[k], k)
+    shared = {key: unique(_clean_title(heads[first[key]]), "all")
+              for key in sorted((k for k, t in of_name.items() if len(t) > 1 and k not in term_titles), key=lambda k: of_name[k][0].casefold())}
+    gathered = {**term_titles, **shared}
+    # What a section's words may link to: the index's terms and the contents' headings, by their letters;
+    # a heading whose name is gathered links to where it is gathered.
     named = {key: (textnorm.keyed(terms[key]["words"]), term_titles[key]) for key in term_titles}
     for b in books:
         for row in (b.navigation or {}).get("contents", ()):
             if row.get("heading") and (b.alias, row["heading"]) in titles and len(navigation.key(row["title"])) >= 6:
-                named.setdefault(navigation.key(row["title"]), (textnorm.keyed(row["title"]), titles[(b.alias, row["heading"])]))
+                there = (b.alias, row["heading"])
+                named.setdefault(navigation.key(row["title"]), (textnorm.keyed(row["title"]), gathered.get(head_key[there]) or titles[there]))
+    # The short forms the books' records say, across the books: each sense with its book, where it is said, and the gathered name of its words.
+    shorts: dict[str, list[dict]] = {}
+    said_at: dict[str, set[str]] = defaultdict(set)  # a section's or book's title -> the short forms said there
+    for b in books:
+        for short, found in ((b.abbreviations or {}).get("abbreviations") or {}).items():
+            for sense in found.get("senses", ()):
+                at = [(t, p.get("folio", "")) for t, p in ((place(b.alias, str(p["id"])), p) for p in sense.get("at", ())) if t]
+                shorts.setdefault(short, []).append({"book": b.alias, "words": sense["words"], "at": list(dict.fromkeys(at)),
+                                                     "name": gathered.get(navigation.key(sense["words"]))})
+                for t, _ in at:
+                    said_at[t].add(short)
+    short_titles = {s: unique(_clean_title(s), "abbreviation") for s in sorted(shorts, key=str.casefold)}
+    short_of: dict[str, set[str]] = defaultdict(set)  # a gathered name -> the short forms that stand for it
+    for short, found in shorts.items():
+        for sense in found:
+            if sense["name"]:
+                short_of[sense["name"]].add(short)
+    printing = re.compile(r"(?<![^\W\d_])(" + "|".join(re.escape(s) for s in sorted(shorts, key=len, reverse=True)) + r")s?(?![\w&/])") if shorts else None
+    printed_in: dict[str, list[str]] = defaultdict(list)  # a short form -> the sections that print it, in reading order
+
+    # The keywords the books' tag stores located: a key (turned at its comma, its last word singular) -> its
+    # printed words, the places that define it and those it is located in; each joins the gathered name of its words.
+    kw: dict[str, dict] = {}
+    for b in books:
+        for row in b.keywords or ():
+            key, target = snips._term_key(str(row["text"])), place(b.alias, str(row["block"]))
+            if not key or not target:
+                continue
+            k = kw.setdefault(key, {"words": Counter(), "defined": [], "in": []})
+            k["words"][_clean_title(str(row["text"]))] += 1
+            if "defined" in str(row.get("basis", "")).split("|"):
+                k["defined"].append((target, row.get("folio", "")))
+            k["in"].append(target)
+    by_term = {snips._term_key(terms[key]["words"]): title for key, title in term_titles.items()}
+    by_term.update({snips._term_key(heads[first[key]]): title for key, title in shared.items() if snips._term_key(heads[first[key]]) not in by_term})
+    kw_titles = {key: by_term.get(key) or unique(k["words"].most_common(1)[0][0], "keyword")
+                 for key, k in sorted(kw.items(), key=lambda x: x[1]["words"].most_common(1)[0][0].casefold())}
+    kw_at: dict[str, set[str]] = defaultdict(set)  # a section's or book's title -> the keyword tiddlers located there
+    for key, k in kw.items():
+        for t in k["in"]:
+            kw_at[t].add(kw_titles[key])
+    kw_of = {title: kw[key] for key, title in kw_titles.items()}
+
+    def kw_line(target: str, listed: Sequence[str | None]) -> str:
+        found = sorted(kw_at.get(target, set()) - set(listed) - {target}, key=str.casefold)
+        made.counts["keyword links"] += len(found)
+        return ("\n\n''Keywords:'' " + " · ".join(_link(t) for t in found)) if found else ""
+
+    def kw_parts(title: str, listed: Sequence[str]) -> list[str]:
+        """Where the keyword of this tiddler is defined, and the sections it is located in but those `listed`."""
+        k = kw_of.get(title)
+        if not k:
+            return []
+        defined = list(dict.fromkeys(t for t in k["defined"] if t[0] != title))
+        found = [t for t in dict.fromkeys(k["in"]) if t not in listed and t != title and t not in {d for d, _ in defined}]
+        made.counts["longest keyword"] = max(made.counts["longest keyword"], len(found))
+        parts = [("''Defined in:'' " + " · ".join(f"{_link(t)}, page {f}" for t, f in defined))] if defined else []
+        return parts + ([grouped("Keyword in", found)] if found else [])
+
+    def short_line(target: str, found: set[str]) -> str:
+        found = found | said_at.get(target, set())
+        made.counts["short links"] += len(found)
+        return ("\n\n''Abbreviations:'' " + " · ".join(_link(short_titles[s]) for s in sorted(found, key=str.casefold))) if found else ""
 
     def tiddler(title: str, text: str, tags: Sequence[str] = (), **fields: object) -> dict:
         out = {"title": title, "text": text, "created": stamp, "modified": stamp}
@@ -212,6 +319,31 @@ def make(books: Sequence[Book], when: datetime | None = None) -> Made:
         out.update({k: str(v) for k, v in fields.items() if v not in (None, "")})
         return out
 
+    def grouped(label: str, found: Sequence[str]) -> str:
+        """`found` linked after a label: on one line for one book, a line a book for several."""
+        if len(books) == 1:
+            return f"''{label}:'' " + " · ".join(_link(t) for t in found)
+        lines = [f"* //{plain(names[b.alias])}//: " + " · ".join(_link(t) for t in found if book_of[t] == b.alias) for b in books if any(book_of[t] == b.alias for t in found)]
+        return f"''{label}:''\n\n" + "\n".join(lines)
+
+    def back(target: str, listed: Sequence[str] = ()) -> str:
+        """The sections whose words name `target` (its "See:" lists), but those `listed` already."""
+        found = [t for t in dict.fromkeys(named_in.get(target, ())) if t not in listed]
+        made.counts["back"] += len(found)
+        made.counts["longest"] = max(made.counts["longest"], len(found))
+        return grouped("Named in", found) if found else ""
+
+    is_term = set(term_titles.values())
+
+    def indexed_under(target: str, listed: Sequence[str | None]) -> str:
+        """The index's terms that point at `target`, but those `listed` already: the way back from each term."""
+        found = sorted({term_titles[k] for k in indexed.get(target, ()) if k in term_titles} - set(listed), key=str.casefold)
+        made.counts["indexed"] += len(found)
+        return ("\n\n''Indexed under:'' " + " · ".join(_link(t) for t in found)) if found else ""
+
+    book_of: dict[str, str] = {names[b.alias]: b.alias for b in books}  # a section's or book's title -> its book
+    named_in: dict[str, list[str]] = defaultdict(list)  # a link's target -> the sections that link to it, in reading order
+    sections: dict[str, dict] = {}
     made.tiddlers.append(tiddler(ROOT, f"<<toc-selective-expandable tag:\"\"\"{ROOT}\"\"\">>", list=" ".join(_quoted(names[b.alias]) for b in books)))
     for b in books:
         bodies: dict[str | None, list[str]] = defaultdict(list)
@@ -246,26 +378,81 @@ def make(books: Sequence[Book], when: datetime | None = None) -> Made:
             bodies[under].append(text)
         for ident, (folio, page) in pages.items():
             title = titles[(b.alias, ident)]
+            book_of[title] = b.alias
+            own = gathered.get(head_key[(b.alias, ident)])
             parent = above.get((b.alias, ident))
             text = "\n\n".join(bodies.get(ident, ()))
             said = textnorm.keyed(" ".join(words.get(ident, ())))
-            links = sorted({t for k, (want, t) in named.items() if t != title and textnorm.holds_words(said, want)}, key=str.casefold)
+            links = sorted({t for k, (want, t) in named.items() if t not in (title, own) and textnorm.holds_words(said, want)}, key=str.casefold)
             made.counts["links"] += len(links)
+            for t in links:
+                named_in[t].append(title)
             text += ("\n\n" if text else "") + f"//{plain(names[b.alias])}, page {folio}.//" + ("\n\n''See:'' " + " · ".join(_link(t) for t in links) if links else "")
+            if own:
+                text += f"\n\n''{'Index' if own in is_term else 'Every section of this name'}:'' {_link(own)}"
+            text += indexed_under(title, [*links, own])
+            prints = {m[1] for m in printing.finditer(" ".join(words.get(ident, ())))} if printing else set()
+            for s in prints:
+                printed_in[s].append(title)
+            text += short_line(title, prints)
+            text += kw_line(title, [*links, own])
             tags = [titles[(b.alias, parent)] if parent else names[b.alias]]
             kids = order.get(ident, ())
-            made.tiddlers.append(tiddler(title, f"{PRAGMA}\n\n{text}", tags, book=b.alias, folio=folio, page=page, block=ident,
-                                         list=" ".join(_quoted(k) for k in kids) if kids else None))
+            sections[title] = tiddler(title, f"{PRAGMA}\n\n{text}", tags, book=b.alias, folio=folio, page=page, block=ident,
+                                      list=" ".join(_quoted(k) for k in kids) if kids else None)
+            made.tiddlers.append(sections[title])
         front = "\n\n".join(bodies.get(None, ()))
         tree = f"<<toc-selective-expandable tag:\"\"\"{names[b.alias]}\"\"\">>"
-        made.tiddlers.append(tiddler(names[b.alias], f"{PRAGMA}\n\n{front}\n\n{tree}" if front else tree, [ROOT], book=b.alias, list=" ".join(_quoted(k) for k in order.get(None, ()))))
-    for key, title in sorted(term_titles.items(), key=lambda x: x[1].casefold()):
-        at = terms[key]["at"]
-        lines = [f"* {_link(target)}, page {page}" for target, page in at]
-        made.tiddlers.append(tiddler(title, f"{PRAGMA}\n\n" + "\n".join(lines), [INDEX]))
-        made.counts["terms"] += 1
+        front += indexed_under(names[b.alias], ()) + short_line(names[b.alias], set()) + kw_line(names[b.alias], ())
+        made.tiddlers.append(tiddler(names[b.alias], f"{PRAGMA}\n\n{front.strip()}\n\n{tree}" if front else tree, [ROOT], book=b.alias, list=" ".join(_quoted(k) for k in order.get(None, ()))))
+    # Each link back: a section that another's words name lists that other.
+    for title, made_one in sections.items():
+        if said := back(title):
+            made_one["text"] += "\n\n" + said
+    # Each gathered name: where the index points, the sections printed under it, and the sections that name it.
+    for key, title in sorted(gathered.items(), key=lambda x: x[1].casefold()):
+        at = terms[key]["at"] if key in term_titles else []
+        headed = [t for t in of_name.get(key, ()) if t != title]
+        parts = ["\n".join(f"* {_link(target)}, page {page}" for target, page in at)] if at else []
+        if headed:
+            parts.append(grouped("Every section of this name", headed))
+            made.counts["joined"] += bool(at)
+        if said := back(title, [t for t, _ in at] + headed):
+            parts.append(said)
+        if short_of.get(title):
+            parts.append("''Short form:'' " + " · ".join(_link(short_titles[s]) for s in sorted(short_of[title], key=str.casefold)))
+        if title in kw_of:
+            parts += kw_parts(title, [t for t, _ in at] + headed + named_in.get(title, []))
+            made.counts["keywords joined"] += 1
+        made.tiddlers.append(tiddler(title, f"{PRAGMA}\n\n" + "\n\n".join(parts), [INDEX if at else SHARED]))
+        made.counts["terms" if at else "names"] += 1
     if term_titles:
         made.tiddlers.append(tiddler(INDEX, "\n".join(f"* {_link(t)}" for t in sorted(term_titles.values(), key=str.casefold)), [ROOT]))
+    if shared:
+        made.tiddlers.append(tiddler(SHARED, "\n".join(f"* {_link(t)}" for t in sorted(shared.values(), key=str.casefold)), [ROOT]))
+    # Each keyword that no gathered name took.
+    own_kw = sorted((t for t in kw_of if t not in gathered.values()), key=str.casefold)
+    for title in own_kw:
+        made.tiddlers.append(tiddler(title, f"{PRAGMA}\n\n" + "\n\n".join(kw_parts(title, [])), [KEYWORDS]))
+        made.counts["keywords"] += 1
+    if own_kw:
+        made.tiddlers.append(tiddler(KEYWORDS, "\n".join(f"* {_link(t)}" for t in own_kw), [ROOT]))
+    # Each short form: what it stands for and where that is said, then the sections that print it.
+    for short, title in sorted(short_titles.items(), key=lambda x: x[1].casefold()):
+        lines = []
+        for sense in shorts[short]:
+            line = f"* {plain(sense['words'])}" + (f", in //{plain(names[sense['book']])}//" if len(books) > 1 else "")
+            line += f" ({_link(sense['name'])})" if sense["name"] else ""
+            line += ("; said in " + " · ".join(f"{_link(t)}, page {f}" for t, f in sense["at"])) if sense["at"] else ""
+            lines.append(line)
+        said = {t for sense in shorts[short] for t, _ in sense["at"]}
+        found = [t for t in dict.fromkeys(printed_in.get(short, ())) if t not in said]
+        made.counts["longest printed"] = max(made.counts["longest printed"], len(found))
+        text = "''Stands for:''\n\n" + "\n".join(lines) + ("\n\n" + grouped("Printed in", found) if found else "")
+        made.tiddlers.append(tiddler(title, f"{PRAGMA}\n\n{text}", [ABBREVIATIONS]))
+        made.counts["abbreviations"] += 1
+    if short_titles:
+        made.tiddlers.append(tiddler(ABBREVIATIONS, "\n".join(f"* {_link(t)}" for t in sorted(short_titles.values(), key=str.casefold)), [ROOT]))
     return made
 
 
@@ -299,6 +486,9 @@ def render(made: Made, books: Sequence[Book]) -> str:
     c = made.counts
     return "\n".join([
         f"wiki        {len(made.tiddlers)} tiddler(s) from {len(books)} book(s): {c['sections']} section(s), {c['terms']} index term(s), {c['tables']} table(s), {c['pictures']} picture(s) linked as files beside the books",
+        f"back        {c['back']} link(s) back to a section that names the tiddler, at most {c['longest']} on one; {c['indexed']} link(s) back from a section to an index term its words do not name; {c['joined']} index term(s) joined to the section(s) of their name; {c['names']} heading name(s) over more than one section, gathered",
         f"links       {c['links']} link(s) from a section to a term or heading its words name; " + (f"{c['pipes']} '|' in table cells printed as '{PIPE}'" if c["pipes"] else "no '|' in a table cell"),
+        f"short forms {c['abbreviations']} abbreviation(s) from the books' records, {c['short links']} link(s) from a section that prints or says one, at most {c['longest printed']} sections printing one; no record: " + (", ".join(b.alias for b in books if not (b.abbreviations or {}).get("abbreviations")) or "none"),
+        f"keywords    {c['keywords']} keyword(s) of their own and {c['keywords joined']} joined to a gathered name, from the tag stores; {c['keyword links']} link(s) from a section to one, at most {c['longest keyword']} sections on one; no tag store: " + (", ".join(b.alias for b in books if b.keywords is None) or "none"),
         "no index    " + (", ".join(b.alias for b in books if not (b.navigation or {}).get("index")) or "every book has a matched index"),
     ])
