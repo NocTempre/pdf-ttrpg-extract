@@ -24,7 +24,7 @@ from .sorting import VERSIONS
 if TYPE_CHECKING:
     from .service import Service
 
-WHOLE = ("tables", "pictures", "style", "abbreviations", "readings")
+WHOLE = ("tables", "pictures", "style", "abbreviations", "readings", "contents")
 """The views of a whole book."""
 
 SAYS = {
@@ -91,7 +91,9 @@ def _book(worker: Service, book: str) -> dict | None:
         if kind == "table":
             entry["rows"] = _rows(source, asset)
         if kind == "picture":
-            entry.update(file=asset.get("file"), px=asset.get("px"), why=asset.get("why", ""))
+            entry.update(file=asset.get("file"), px=asset.get("px"), why=asset.get("why", ""), layers=asset.get("layers", []), crop=asset.get("crop"))
+        if asset.get("turned"):
+            entry["turned"] = asset["turned"]  # printed turned on the page, and shown upright (D131)
         entries.append(entry)
         for at in sorted({b.get("page") for b in blocks if b.get("page")}):
             pages.setdefault(at, []).append(entry)
@@ -227,6 +229,12 @@ def whole(worker: Service, book: str, what: str) -> dict | None:
         data = _json(paths.readings_path(root, book))
         rows = [{"page": f["page"], "kind": SAYS.get(f["kind"], f["kind"]), "lines": f["lines"], "letters": f["letters"], "snippet": f["snippet"]} for f in data.get("findings", ())]
         return {**out, "file": "readings.json" if data else "", "rows": rows, "pages": data.get("pages", 0), "unread": data.get("unread", []), "compared": data.get("lines", {})}
+    if what == "contents":
+        data = _json(paths.navigation_path(root, book))
+        pages = {b["id"]: b["spans"][0]["page"] for b in _json(paths.blocks_path(root, book)).get("blocks", ()) if b.get("spans")} if data else {}
+        rows = [{**r, "at": pages.get(r.get("heading"))} for r in data.get("contents", ())]
+        return {**out, "file": "navigation.json" if data else "", "rows": rows, "index": data.get("index", []),
+                "counts": {k: data.get(k) for k in ("contents_pages", "index_pages", "headings", "headings_named", "stream", "outline")}}
     if what == "abbreviations":
         data = _json(paths.abbreviations_path(root, book))
         rows = [{"short": short, "words": sense["words"], "printed": x["printed"], "at": [[p["page"], p.get("folio")] for p in sense["at"]]}
@@ -241,5 +249,13 @@ def whole(worker: Service, book: str, what: str) -> dict | None:
         places = []
         for at, *box in entry["spans"]:
             places.append({"page": at, "box": box, "size": sizes.get(str(at))})
-        rows.append({k: entry.get(k) for k in ("folio", "under", "found", "rows", "file", "px", "why") if k in entry} | {"places": places})
+        rows.append({k: entry.get(k) for k in ("folio", "under", "found", "rows", "file", "px", "why", "turned", "layers", "crop") if k in entry} | {"places": places})
+    if kind == "picture":
+        # Art the PDF puts on a page that no picture block holds: the extraction missed it (D131).
+        made = _json(paths.stream_dir(root, book) / "style.json")
+        missed = [
+            {"file": m["file"], "small": m.get("small"), "px": m["px"], "places": [{"page": m["page"], "box": m["box"], "size": sizes.get(str(m["page"]))}]}
+            for m in made.get("missed", ())
+        ]
+        return {**out, "file": "source/assets/", "rows": rows, "missed": missed, "stream": bool(made)}
     return {**out, "file": "source/assets/", "rows": rows}

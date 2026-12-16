@@ -16,7 +16,7 @@ from synth import FINGERPRINT, PAGE_H, PAGE_W, BookBuilder, profile_for  # noqa:
 
 from ttrpg_extract import gates, pictures  # noqa: E402
 from ttrpg_extract.calibration import Calibration  # noqa: E402
-from ttrpg_extract.models import BBox  # noqa: E402
+from ttrpg_extract.models import BBox, BookBlocks  # noqa: E402
 
 RUNNING = "Sold to a synthetic reader, order no"
 PAGES = (
@@ -173,3 +173,80 @@ def test_a_picture_fused_across_a_spread_is_one_image_of_its_parts_side_by_side(
     assert pictures.stored(tmp_path, cal.book.extraction_id, [(left.id, right.id)], "no PDF") == made
     other = pictures.stored(tmp_path, cal.book.extraction_id, [(left.id,)], "no PDF")[0]
     assert other.file is None and "other parts" in other.why
+
+
+def test_a_picture_printed_turned_is_turned_back_and_says_so(tmp_path):
+    cal, art = book()
+    turned = Calibration(cal.book, profile_for(cal.book), {art.id: 270})
+    (shot,), why = pictures.crop_all(turned, pdf(tmp_path / "book.pdf"), [(art.id,)], tmp_path)
+    scale = pictures.DPI / 72
+    wide, high = math.ceil(ART.x1 * scale) - math.floor(ART.x0 * scale), math.ceil(ART.bottom * scale) - math.floor(ART.top * scale)
+    assert why == "" and shot.px == (high, wide) and shot.asset()["turned"] == 270
+    assert pictures.stored(tmp_path, cal.book.extraction_id, [(art.id,)], "no PDF")[0].turned == 270
+
+
+def test_a_page_cut_from_a_spread_is_cropped_and_its_purchasers_line_painted(tmp_path):
+    cal, art = book()
+    doc = pymupdf.open()
+    for n in range(4):
+        page = doc.new_page(width=PAGE_W + 100, height=PAGE_H)
+        page.set_cropbox(pymupdf.Rect(100, 0, PAGE_W + 100, PAGE_H))  # the right part of a spread: its box starts at x 100
+        if n == 3:
+            page.draw_rect(pymupdf.Rect(ART.x0, ART.top, ART.x1, ART.bottom), color=None, fill=(0.2, 0.4, 0.8))
+        page.insert_text((FOOT.x0 + 1, FOOT.bottom - 1), f"{RUNNING} {n}", fontsize=5)
+    doc.set_metadata({"title": FINGERPRINT.title})
+    doc.save(str(tmp_path / "spread.pdf"))
+    (shot,), why = pictures.crop_all(cal, tmp_path / "spread.pdf", [(art.id,)], tmp_path)
+    assert why == "" and shot.file and shot.painted >= 1
+    from PIL import Image
+
+    scale = pictures.DPI / 72
+    image = Image.open(tmp_path / shot.file).convert("RGB")
+    assert image.getpixel((int(250 * scale), int(50 * scale))) == (51, 102, 204)
+    assert image.getpixel((int((FOOT.x0 + 20) * scale), int((FOOT.top + 3 - ART.top) * scale))) == (255, 255, 255)
+
+
+def test_the_pictures_a_picture_is_made_of_are_kept_beside_its_crop_as_the_pdf_holds_them(tmp_path):
+    import io
+
+    from PIL import Image
+
+    from ttrpg_extract import stream
+
+    cal, art = book()
+    held = io.BytesIO()
+    shown = Image.new("RGB", (40, 20), (255, 255, 255))
+    shown.paste((255, 0, 0), (0, 0, 10, 10))  # red at its top left
+    shown.save(held, "PNG")
+    doc = pymupdf.open()
+    for n in range(4):
+        page = doc.new_page(width=PAGE_W, height=PAGE_H)
+        if n == 3:
+            page.insert_image(pymupdf.Rect(ART.x0, ART.top, ART.x1, ART.bottom), stream=held.getvalue(), keep_proportion=False, rotate=90)
+        page.insert_text((FOOT.x0 + 1, FOOT.bottom - 1), f"{RUNNING} {n}", fontsize=5)
+    doc.set_metadata({"title": FINGERPRINT.title})
+    doc.save(str(tmp_path / "layered.pdf"))
+    out = tmp_path / "stream"
+    stream.read(tmp_path / "layered.pdf", out)
+    layers = stream.style(out, cal.book)["layers"]
+    assert list(layers) == [art.id]
+    (shot,), why = pictures.crop_all(cal, tmp_path / "layered.pdf", [(art.id,)], tmp_path, layers=layers)
+    (layer,) = shot.asset()["layers"]
+    assert why == "" and shot.file and layer["file"].endswith("-1.png") and layer["px"] == [20, 40], "its own pixels, turned as the page puts it"
+    image = Image.open(tmp_path / layer["file"])
+    assert image.mode == "RGB" and image.getpixel((1, 38)) == (255, 0, 0), "its own top left at the bottom left, as it is printed"
+    assert pictures.stored(tmp_path, cal.book.extraction_id, [(art.id,)], "no PDF")[0].layers == shot.layers
+    # One picture under the page that holds the whole box is that picture; the crop as printed stands beside it.
+    whole = stream.style(out, cal.book)["whole"]
+    assert whole == {art.id: layer["id"]}
+    (taken,), _ = pictures.crop_all(cal, tmp_path / "layered.pdf", [(art.id,)], tmp_path, layers=layers, whole=whole)
+    asset = taken.asset()
+    assert asset["file"] == layer["file"] and asset["px"] == [20, 40] and asset["crop"]["file"] == pictures.file_of(art.id) and asset["crop"]["px"] == list(shot.px)
+    again = pictures.stored(tmp_path, cal.book.extraction_id, [(art.id,)], "no PDF")[0]
+    assert again.file == layer["file"] and again.crop == asset["crop"]
+    # Lettering on it (text filed under it, not furniture) is not printed in the document: the crop, which shows it, stays the file.
+    lettered = BookBlocks.model_validate({**cal.book.model_dump(), "blocks": [*cal.book.model_dump()["blocks"], {**art.model_dump(), "id": "#/texts/99", "label": "text", "text": "Vorl of the Gate", "parent_id": art.id}]})
+    cal2 = Calibration(lettered, cal.profile)
+    assert [b.id for b in cal2.lettering()] == ["#/texts/99"]
+    (kept,), _ = pictures.crop_all(cal2, tmp_path / "layered.pdf", [(art.id,)], tmp_path, layers=layers, whole=whole)
+    assert kept.file == pictures.file_of(art.id) and kept.crop is None and kept.layers and kept.layers[0]["id"] == layer["id"]

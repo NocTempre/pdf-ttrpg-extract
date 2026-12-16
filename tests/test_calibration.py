@@ -326,3 +326,14 @@ def test_what_a_profile_says_of_unreadable_characters_is_checked():
     ):
         with pytest.raises(CoherenceError):
             cal_for(b, **wrong)
+
+
+def test_the_profile_says_how_a_table_or_picture_is_turned_where_the_stream_is_wrong():
+    b = BookBuilder()
+    t = b.table([["Roll", "Vorl"], ["1", "Grey"]])
+    art = b.add("", "picture")
+    built = b.build()
+    found = {t.id: 90}
+    assert Calibration(built, profile_for(built), found).turned == {t.id: 90}
+    ruled = profile_for(built).model_copy(update={"turned_ids": {t.id: 0, art.id: 270}})
+    assert Calibration(built, ruled, found).turned == {art.id: 270}, "0 says upright; a missed turn is given"

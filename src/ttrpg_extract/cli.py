@@ -20,7 +20,7 @@ from typing import Sequence
 from . import canon as canon_mod
 from pydantic import ValidationError
 
-from . import paths, store, textnorm
+from . import paths, store, stream, textnorm
 from .calibration import Calibration
 from .models import PageRequest, RawTagResult
 
@@ -37,7 +37,9 @@ def _say(text: str = "") -> None:
 
 
 def _calibration(root: Path, book: str) -> Calibration:
-    return Calibration(store.load_blocks(root, book), store.load_profile(root, book))
+    """A book's blocks through its profile, with the tables and pictures its PDF prints turned (D131)."""
+    blocks = store.load_blocks(root, book)
+    return Calibration(blocks, store.load_profile(root, book), stream.turned(paths.stream_dir(root, book), blocks))
 
 
 def _parse_pages(spec: str | None) -> tuple[int, ...] | None:
@@ -740,7 +742,7 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
     checks one; several are then put one after the other under one name."""
     import shutil
 
-    from . import sorting, srd
+    from . import naming, sorting, srd
 
     try:
         import pymupdf
@@ -781,7 +783,7 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
         if not comp.nodes:
             _say(f"{book}: nothing is left to print in this version")
             continue
-        folios, title, file = {p: cal.folio(p) for p in {n.page for n in comp.nodes}}, f"{book}: {sorting.VERSIONS[args.kind]}", f"{book}-{args.kind}"
+        folios, title, file = {p: cal.folio(p) for p in {n.page for n in comp.nodes}}, f"{naming.labelled(root, book)}: {sorting.VERSIONS[args.kind]}", f"{book}-{args.kind}"
         codes = [_srd_markdown(one, root, cal, comp, mended, made, printed, file, title, folios)]
         texts.append(paths.srd_dir(root, book) / f"{file}.md")
         if pymupdf is not None:
@@ -801,7 +803,7 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
             marks = []
             for book, path in sheets:
                 with pymupdf.open(path) as part:
-                    marks.append([1, book, whole.page_count + 1])
+                    marks.append([1, naming.labelled(root, book), whole.page_count + 1])
                     whole.insert_pdf(part)
             whole.set_toc(marks)
             whole.save(out / f"{name}.pdf", garbage=3, deflate=True)
@@ -809,6 +811,39 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
     store.write_json(out / f"{name}.json", {"kind": args.kind, "books": counted, "files": files, "checks_clean": worst == EXIT_OK})
     _say(f"export written: {', '.join(str(out / f) for f in files)}")
     return worst
+
+
+def cmd_wiki(args: argparse.Namespace, root: Path) -> int:
+    """A TiddlyWiki of one book or several, cross-linked within them, from
+    their source documents and their matched contents and index."""
+    from . import naming, sourcedoc, wiki
+
+    books, ready = list(dict.fromkeys([args.book, *(args.more or ())])), []
+    for book in books:  # all of them are looked at before anything is written
+        written = paths.source_dir(root, book) / f"{book}.md"
+        if book not in paths.stored_books(root) or not written.exists():
+            _say(f"REFUSED: {book} has no source document yet; nothing was written")
+            return EXIT_REFUSED
+        cal = _calibration(root, book)
+        head, entries = sourcedoc.read(written)
+        if head is None or head.get("extraction") != cal.book.extraction_id:
+            _say(f"REFUSED: {book}: its source document was made from another extraction; make it again first")
+            return EXIT_REFUSED
+        found = paths.navigation_path(root, book)
+        nav = store.read_json(found) if found.exists() else None
+        if nav is not None and nav.get("extraction") != cal.book.extraction_id:
+            nav = None
+        ready.append(wiki.Book(book, naming.labelled(root, book), cal, entries, written.parent, nav))
+    out, name = paths.exports_dir(root), args.name or f"{'-'.join(books)[:60]}-wiki"
+    if name != Path(name).name or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
+        _say("REFUSED: a name holds small letters, figures and hyphens only")
+        return EXIT_REFUSED
+    made = wiki.make(ready)
+    wiki.write(made, out / f"{name}.tiddlers.json")
+    _say(wiki.render(made, ready))
+    store.write_json(out / f"{name}.json", {"kind": "wiki", "books": {b.alias: {"index": bool((b.navigation or {}).get("index"))} for b in ready}, "files": [f"{name}.tiddlers.json"], "checks_clean": True, **dict(made.counts)})
+    _say(f"wiki written: {out / f'{name}.tiddlers.json'}; import it into a TiddlyWiki")
+    return EXIT_OK
 
 
 def cmd_audience(args: argparse.Namespace, root: Path) -> int:
@@ -1497,6 +1532,7 @@ def cmd_source(args: argparse.Namespace, root: Path) -> int:
         "outline": outline_run,
         "inks": str(sum(1 for row in inks.values() for ink in row if ink is not None)) if paths.srd_inks_path(root, args.book).exists() else "none",
         "tags": digest,
+        "turned": str(len(cal.turned)),
     }
     # Rule parts and ties are kept in the store and not yet printed on the
     # metadata line: a span names offsets in the extraction's text, and the
@@ -1656,6 +1692,26 @@ def cmd_readings(args: argparse.Namespace, root: Path) -> int:
     return EXIT_OK
 
 
+def cmd_navigation(args: argparse.Namespace, root: Path) -> int:
+    """Match the book's contents, bookmarks and index to its blocks."""
+    from . import navigation
+
+    if args.book not in paths.stored_books(root):
+        _say(f"REFUSED: {args.book} has no extraction and profile")
+        return EXIT_REFUSED
+    cal = _calibration(root, args.book)
+    unread, note = _outline_unread(root, args.book, cal, args.outline_run)
+    held = paths.stream_dir(root, args.book)
+    made = navigation.make(cal, held if (held / "document.json").is_file() else None, unread)
+    made["outline"] = note if unread is not None else None
+    store.write_json(paths.navigation_path(root, args.book), made)
+    _say(navigation.render(made))
+    if unread is None:
+        _say(f"outline     {note}: contents and index pages are not known, so only bookmarks are matched")
+    _say(f"written: {paths.navigation_path(root, args.book)}")
+    return EXIT_OK
+
+
 def cmd_abbreviations(args: argparse.Namespace, root: Path) -> int:
     """Read what each book says its short forms stand for, and set every
     stored book's record side by side."""
@@ -1731,7 +1787,8 @@ def _pictures(args: argparse.Namespace, root: Path, cal: Calibration, ids: list[
         _say(f"pictures    {why}; the crops stored for this extraction are linked")
     if pdf is None:
         return pictures.stored(home, cal.book.extraction_id, ids, none), ""
-    shots, why = pictures.crop_all(cal, pdf, ids, home)
+    held = paths.stream_dir(root, cal.book.book)
+    shots, why = pictures.crop_all(cal, pdf, ids, home, layers=stream.layers(held, cal.book), whole=stream.whole(held, cal.book))
     if why and not args.pdf:
         # A file found by name that is not the book's: say so, and link what is stored.
         _say(f"pictures    {why}; the crops stored for this extraction are linked")
@@ -2237,6 +2294,10 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--kind", required=True, choices=tuple(VERSIONS))
     sp.add_argument("--name", help="the file's name, without an ending; by default the books' names and the kind")
 
+    sp = add("wiki", cmd_wiki, "a TiddlyWiki of one book or several, each section and index term a tiddler, cross-linked; from the source documents, no model")
+    sp.add_argument("--with", dest="more", nargs="+", help="further books, put after the first in this order")
+    sp.add_argument("--name", help="the file's name, without an ending; by default the books' names and 'wiki'")
+
     sp = add("audience-compare", cmd_audience_compare, "count where two collected audience runs of a book agree on the headings both were shown; sends nothing")
     sp.add_argument("--run", required=True, help="the first run's name: its --run, or its model's name")
     sp.add_argument("--against", required=True, help="the second run's name")
@@ -2368,6 +2429,11 @@ def _parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_abbreviations)
     sp.add_argument("--book", help="read this book again and take the others as stored; without it, read every book")
     sp.add_argument("--limit", type=int, default=20, help="short forms with more than one sense to print; all are stored")
+
+    sp = sub.add_parser("navigation", help="match the book's contents, bookmarks and index to its headings and blocks, from the PDF's own links; no model")
+    sp.set_defaults(func=cmd_navigation)
+    sp.add_argument("--book", required=True)
+    sp.add_argument("--outline-run", help="the collected outline run that says which pages are the contents and the index, when there are several")
 
     sp = sub.add_parser("serve", help="watch a folder and move every PDF in it through the pipeline, sending model batches only within the limit the settings give")
     sp.set_defaults(func=cmd_serve)

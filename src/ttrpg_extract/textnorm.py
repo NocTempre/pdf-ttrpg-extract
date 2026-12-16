@@ -136,6 +136,40 @@ def contains(haystack: str, needle: str) -> bool:
     return bool(folded) and folded in fold(haystack)
 
 
+Keyed = tuple[str, frozenset[int]]
+
+
+def keyed(text: str) -> Keyed:
+    """(its letters and digits, folded, "&" read as "and"; the places in them
+    where a printed word starts or ends). A run seam inside a word adds a
+    place and takes none away."""
+    letters, edges, at = [], {0}, 0
+    for word in re.findall(r"[^\W_]+", _unify(text.replace("&", " and ")).casefold()):
+        letters.append(word)
+        at += len(word)
+        edges.add(at)
+    return "".join(letters), frozenset(edges)
+
+
+def holds_words(haystack: str | Keyed, needle: str | Keyed) -> bool:
+    """True when `needle`'s words stand in `haystack` whole and in order:
+    spaces and signs between them aside, but starting where a word of the
+    haystack starts and ending where one ends, or where a plural's "s" or
+    "es" ends it: an index's "Vorl, Grey" names "grey vorls". "gate" is not
+    in "investigate". An empty needle is never held."""
+    have, edges = keyed(haystack) if isinstance(haystack, str) else haystack
+    want = (keyed(needle) if isinstance(needle, str) else needle)[0]
+    if not want:
+        return False
+    start = have.find(want)
+    while start >= 0:
+        end = start + len(want)
+        if start in edges and (end in edges or (have[end : end + 1] == "s" and end + 1 in edges) or (have[end : end + 2] == "es" and end + 2 in edges)):
+            return True
+        start = have.find(want, start + 1)
+    return False
+
+
 def clean(text: str) -> str:
     """Display form: quotes and dashes unified, unreadable runs made one space,
     whitespace collapsed."""

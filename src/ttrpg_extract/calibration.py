@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 from functools import cached_property
 from statistics import median
-from typing import Literal
+from typing import Literal, Mapping
 
 from . import textnorm
 from .models import Block, BookBlocks, BookProfile, Span
@@ -67,7 +67,7 @@ class CoherenceError(ValueError):
 class Calibration:
     """A book's blocks read through its profile."""
 
-    def __init__(self, book: BookBlocks, profile: BookProfile) -> None:
+    def __init__(self, book: BookBlocks, profile: BookProfile, turned: Mapping[str, int] | None = None) -> None:
         if profile.book != book.book or profile.fingerprint != book.fingerprint:
             raise CoherenceError(
                 f"profile is for {profile.book!r} {profile.fingerprint}, book is {book.book!r} {book.fingerprint}"
@@ -78,6 +78,8 @@ class Calibration:
                 f"the blocks are extraction {book.extraction_id}: learn the profile again"
             )
         self.book = book
+        # Table and picture id -> degrees it is printed turned on the page (`stream.turned`, D131); the profile's reading wins.
+        self.turned = {k: v for k, v in {**dict(turned or {}), **profile.turned_ids}.items() if v}
         self.profile = profile
         self.by_id: dict[str, Block] = {b.id: b for b in book.blocks}
         # An id that names no block is a ruling about some other extraction.

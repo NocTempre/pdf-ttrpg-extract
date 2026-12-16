@@ -145,6 +145,23 @@ def test_a_book_is_called_by_its_title_until_it_is_renamed(tagged):
     assert s.title(book) == "The Tarrow"
 
 
+def test_a_book_is_given_a_code_and_listed_by_it_and_its_name(tagged):
+    s, _, alias = tagged
+    book = s.books[0]
+    assert s.code(book) == "" and s.label(alias) == s.title(book)
+    s.recode(alias, " QX\n4 ")
+    assert s.code(book) == "QX 4" and s.label(alias) == "QX 4 " + s.title(book) and s.suggested_code(book) == ""
+    row = panel.state(s)["books"][0]
+    assert row["code"] == "QX 4" and row["title"] == s.title(book)
+    s.recode(alias, "")
+    assert s.code(book) == "" and alias not in s.control.codes
+    s.rename(alias, "QY12 The Vorl Hold")
+    assert s.suggested_code(book) == "" and s.label(alias) == "QY12 The Vorl Hold"
+    store.write_json(paths.stream_dir(s.root, alias) / "document.json", {"metadata": {"Title": "QZ7 Vorls"}})
+    s.titles.clear()
+    assert s.suggested_code(book) == "QZ7", "the PDF's own title is searched, the name given is not"
+
+
 def test_a_batch_left_out_beside_an_answer_in_use_is_collected_and_stored(place):  # noqa: F811
     from test_service import PRICED, Commands, make
 

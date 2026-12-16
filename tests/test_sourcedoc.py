@@ -638,3 +638,16 @@ def test_every_block_of_the_extraction_has_a_place_for_the_run_s_audit():
     assert placed[two.id].owner == f"entry {one.id}, block 2 of 2"
     assert any(tag.startswith("ruling fuse_ids") for tag in (*placed[one.id].tags, *placed[two.id].tags))
     assert {p.state for p in placed.values()} <= set(audit.SOURCE_STATES)
+
+
+def test_a_table_read_upright_is_counted_and_its_cells_said_to_be_unchecked(tmp_path):
+    cal, unread, x = page_of_everything()
+    turned = Calibration(cal.book, cal.profile, {x["table"].id: 270})
+    source = sourcedoc.make(turned, unread, made_from={"outline": "synthetic", "profile": sourcedoc.profile_digest(turned)})
+    out = tmp_path / "source" / "synth.md"
+    sourcedoc.write(source, out, title="synth: source document")
+    found = sourcedoc.check(turned, source, out)
+    (table,) = [e for e in source.entries if e.kind == "table"]
+    assert table.asset["turned"] == 270 and found.tables_back == 1, "the upright grid is what is written and read back"
+    assert "turned      1 table(s) and picture(s) printed turned on the page, read upright" in sourcedoc.render(source, found)
+    assert "the cells of 1 table(s) are the extraction's, read off a turned page, and are not checked against the page" in sourcedoc.render(source, found)

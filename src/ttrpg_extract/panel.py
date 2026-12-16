@@ -94,6 +94,7 @@ def steps(worker: Service, alias: str, now: dict) -> tuple[dict, list[list[str]]
         ("PDF stream", "stream/", paths.stream_dir(root, alias)),
         ("OCR comparison (JSON)", "readings.json", paths.readings_path(root, alias)),
         ("Abbreviations (JSON)", "abbreviations.json", paths.abbreviations_path(root, alias)),
+        ("Contents and index (JSON)", "navigation.json", paths.navigation_path(root, alias)),
         ("SRDs", "srd/", home / "srd"),
         ("All files", "source/", source),
     ) if there.exists()] if worker.settings.panel_password else []
@@ -230,14 +231,14 @@ def state(worker: Service) -> dict:
         skipped = b.alias in control.skip
         shown = "running" if now and now["book"] == b.alias else "left out" if skipped else worker.shown(b)
         books.append({
-            "book": b.alias, "title": worker.title(b), "pdf": b.pdf.name, "state": shown, "needs_you": b.needs_you or worker.needs.get(b.alias, ""), "notes": "; ".join(b.notes),
+            "book": b.alias, "title": worker.title(b), "code": worker.code(b), "suggest": worker.suggested_code(b), "pdf": b.pdf.name, "state": shown, "needs_you": b.needs_you or worker.needs.get(b.alias, ""), "notes": "; ".join(b.notes),
             "skipped": skipped, "place": place.get(b.alias), "sha256": digests.get(b.alias, ""),
         })
     try:
         pages = _pages(worker, now)
     except (OSError, ValueError, KeyError):
         pages = None
-    from .sorting import VERSIONS
+    from .sorting import BUILDS
 
     chosen, looked = worker.settings, _all_steps(worker)
     for b in books:
@@ -253,7 +254,7 @@ def state(worker: Service) -> dict:
         "card": card(), "can_set": bool(chosen.panel_password), "book_limit_usd": chosen.book_limit_usd,
         "models": [{"model": ref, "name": name, "at": at, "in": p[0], "out": p[1], "plan": (c := held.get(connections.split(ref)[0])) is not None and c.kind == "claude-code"} for ref, name, at, p in models],
         "features": [{"name": f, "label": label, "model": chosen.model(f), "answered": worker.answers[f][0], "out": worker.answers[f][1]} for f, label in service.FEATURES.items()],
-        "versions": VERSIONS, "builds": [{k: b[k] for k in ("id", "kind", "books", "state", "why", "files")} for b in reversed(worker.builds)],
+        "versions": BUILDS, "builds": [{k: b[k] for k in ("id", "kind", "books", "state", "why", "files")} for b in reversed(worker.builds)],
         "api": batches(worker), "hold": control.hold, "twins": [{"pdf": n, "book": a, "first": f} for n, a, f in worker.twins],
         "paused": control.paused, "halt": worker.halt(), "away": [w for w in worker.away.values() if w],
         "now": {"book": now["book"], "stage": now["stage"], "seconds": round(time.time() - now["since"]), "pages": pages} if now else None,
@@ -418,7 +419,10 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                         worker.drop_run(books[0], step, run)
                     _steps[1] = None
                 elif asked["action"] == "rename":
-                    worker.rename(books[0], str(asked.get("name", "")))
+                    if "name" in asked:
+                        worker.rename(books[0], str(asked["name"]))
+                    if "code" in asked:
+                        worker.recode(books[0], str(asked["code"]))
                 elif asked["action"] == "cut":
                     worker.cut()
                 elif asked["action"] == "redo":

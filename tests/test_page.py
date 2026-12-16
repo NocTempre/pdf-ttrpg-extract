@@ -85,7 +85,7 @@ def test_the_highlighted_page_and_its_picture_show_beside_the_printed_one(opened
 
 def test_a_step_is_done_again_only_after_a_yes(opened):
     s, _, page = opened
-    button = page.get_by_role("button", name="Read the pages again: aaa")
+    button = page.get_by_role("button", name="Read the pages again: Aaa")
     page.once("dialog", lambda d: d.dismiss())
     button.click()
     assert not s.control.redo
@@ -115,7 +115,7 @@ def test_a_step_that_stopped_says_why_and_can_be_done_again(opened):
     s.again("ocr", ["bbb"])
     s.once()
     sync_api.expect(page.locator("#rows")).to_contain_text("REFUSED: no card", timeout=10_000)
-    sync_api.expect(page.get_by_role("button", name="Read the pages again: bbb")).to_be_visible()
+    sync_api.expect(page.get_by_role("button", name="Read the pages again: Bbb")).to_be_visible()
 
 
 def test_the_readable_views_show_text_tables_pictures_abbreviations_and_ocr(browser, place):  # noqa: F811
@@ -216,11 +216,13 @@ def test_a_connection_is_added_tried_picked_and_removed(browser, place):  # noqa
 def test_one_book_is_asked_of_a_model_of_its_own_and_renamed(opened):
     s, _, page = opened
     said = []
-    page.on("dialog", lambda d: (said.append(d.message), d.accept("The Vorl Book") if d.type == "prompt" else d.accept()))
-    page.click('[aria-label="Rename aaa"]')
-    sync_api.expect(page.locator("#rows")).to_contain_text("The Vorl Book")
-    page.click('[aria-label="Models, stored runs and cancelling: aaa"]')
-    sync_api.expect(page.locator("#tname")).to_have_text("The Vorl Book")
+    answers = iter(["The Vorl Book", "QX4"])
+    page.on("dialog", lambda d: (said.append(d.message), d.accept(next(answers)) if d.type == "prompt" else d.accept()))
+    page.click('[aria-label="Rename Aaa"]')
+    sync_api.expect(page.locator("#rows")).to_contain_text("QX4 The Vorl Book")
+    assert s.control.names == {"aaa": "The Vorl Book"} and s.control.codes == {"aaa": "QX4"}
+    page.click('[aria-label="Models, stored runs and cancelling: QX4 The Vorl Book"]')
+    sync_api.expect(page.locator("#tname")).to_have_text("QX4 The Vorl Book")
     page.select_option('[data-task="sort"]', MODEL)
     page.click('[data-task="sort"] + button')
     sync_api.expect(page.locator("#task")).to_contain_text("picked for this book")
@@ -228,3 +230,74 @@ def test_one_book_is_asked_of_a_model_of_its_own_and_renamed(opened):
     page.click('[data-task="sort"] ~ button:last-child')
     sync_api.expect(page.locator("#task")).to_contain_text("not asked for this book")
     assert s.control.picks == {"aaa": {"sort": ""}}
+
+
+def test_a_turned_table_a_pictures_layers_and_missed_art_are_shown(browser, place):  # noqa: F811
+    s = book(place)
+    source = paths.source_dir(s.root, "aaa")
+    from PIL import Image
+
+    Image.new("RGB", (612, 792), (240, 230, 210)).save(paths.source_audit_dir(s.root, "aaa") / "page-0001.jpg")  # a point to a pixel
+    shots = source / "assets" / "pictures"
+    shots.mkdir(parents=True)
+    for name in ("0.png", "0-1.png"):
+        (shots / name).write_bytes(picture())
+    document = (source / "aaa.md").read_text(encoding="utf-8")
+    document = document.replace('"asset": {"file": "assets/tables/0.csv", "rows": 2}', '"asset": {"file": "assets/tables/0.csv", "rows": 2, "turned": 270}')
+    document = document.replace('"asset": {"file": "assets/pictures/0.png", "px": [40, 30]}', '"asset": {"file": "assets/pictures/0.png", "px": [40, 30], "layers": [{"id": "ab", "file": "assets/pictures/0-1.png", "px": [4, 4]}]}')
+    (source / "aaa.md").write_text(document, encoding="utf-8")
+    home = paths.stream_dir(s.root, "aaa")
+    (home / "small").mkdir(parents=True, exist_ok=True)
+    (home / "small" / "cd.jpg").write_bytes(picture())
+    (home / "style.json").write_text(json.dumps({"version": 2, "missed": [{"page": 1, "box": [10, 20, 200, 300], "id": "cd", "file": "images/cd.jpg", "px": [400, 600], "small": "small/cd.jpg"}]}), encoding="utf-8")
+    with shown(browser, s) as page:
+        page.evaluate("location.hash = 'inspect/aaa/tables'")
+        sync_api.expect(page.locator("#ilist")).to_contain_text("printed turned 270\u00b0 and read upright")
+        # The table's box and its margin, 208 by 88 points, drawn turned back: 88 wide and 208 high.
+        sync_api.expect(page.locator("#ilist canvas")).to_have_js_property("width", 88)
+        sync_api.expect(page.locator("#ilist canvas")).to_have_js_property("height", 208)
+        page.get_by_role("tab", name="Pictures").click()
+        sync_api.expect(page.locator("#ilist .layers img")).to_have_js_property("naturalWidth", 4)
+        sync_api.expect(page.locator("#ilist h2")).to_have_text("In the PDF, in no picture block: 1")
+        sync_api.expect(page.locator("#ilist figure").last.locator("img")).to_have_js_property("naturalWidth", 4)
+        page.screenshot(path=str(place / "pictures.png"), full_page=True)
+
+
+def test_the_contents_and_index_view_shows_what_was_matched(browser, place):  # noqa: F811
+    s = book(place)
+    blocks = json.loads(paths.blocks_path(s.root, "aaa").read_text(encoding="utf-8"))["blocks"]
+    first = blocks[0]["id"]
+    made = {
+        "version": 1, "book": "aaa", "contents_pages": [1], "index_pages": [], "stream": True, "outline": "run", "headings": 2, "headings_named": 1,
+        "contents": [{"source": "link", "title": "Tumbling", "page": 1, "heading": first, "how": "same"}, {"source": "bookmark", "title": "Grey Gate", "page": 1, "level": 1, "why": "no heading there reads like it"}],
+        "index": [{"source": "line", "term": "Vorl, Grey", "page": 1, "folio": 1, "blocks": [first], "how": "turned about"}],
+    }
+    paths.navigation_path(s.root, "aaa").write_text(json.dumps(made), encoding="utf-8")
+    with shown(browser, s) as page:
+        page.evaluate("location.hash = 'inspect/aaa/contents'")
+        sync_api.expect(page.locator("#ilist")).to_contain_text("1 of 2 contents entries and bookmarks name a heading; 1 of 2 headings are named by one")
+        sync_api.expect(page.locator("#ilist")).to_contain_text("no heading there reads like it")
+        sync_api.expect(page.locator("#ilist")).to_contain_text("1 block(s), turned about")
+        page.fill("#ifind", "grey gate")
+        sync_api.expect(page.locator("#ilist table").first.locator("tr")).to_have_count(2)  # its header and the one entry
+
+
+def test_the_books_picked_for_a_build_are_listed_by_name_and_put_in_order_by_arrows_or_dragging(opened):
+    s, _, page = opened
+    page.on("dialog", lambda d: d.accept())
+    page.get_by_role("tab", name="Build").click()
+    page.get_by_role("checkbox", name="Bbb").check()
+    page.get_by_role("checkbox", name="Aaa").check()
+    order = page.locator("#border li span")
+    sync_api.expect(order).to_have_text(["Bbb", "Aaa"])
+    page.click('[aria-label="Earlier: Aaa"]')
+    sync_api.expect(order).to_have_text(["Aaa", "Bbb"])
+    page.locator("#border li").nth(1).drag_to(page.locator("#border li").nth(0))
+    sync_api.expect(order).to_have_text(["Bbb", "Aaa"])
+    page.click('[aria-label="Take out: Aaa"]')
+    sync_api.expect(order).to_have_text(["Bbb"])
+    sync_api.expect(page.get_by_role("checkbox", name="Aaa")).not_to_be_checked()
+    page.get_by_role("checkbox", name="Aaa").check()
+    page.click("#bgo")
+    sync_api.expect(page.locator("#bsaid")).to_contain_text("Asked for")
+    assert s.builds[-1]["books"] == ["bbb", "aaa"] and s.builds[-1]["id"] == "bbb-aaa-" + s.builds[-1]["kind"]

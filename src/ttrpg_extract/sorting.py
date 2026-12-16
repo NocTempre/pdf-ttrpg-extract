@@ -60,6 +60,9 @@ VERSIONS: Mapping[str, str] = {
     "primer": "Primer: the lore and what the players' choices are like, with no rules, no spoilers and nothing for the judge",
 }
 
+BUILDS: Mapping[str, str] = {**VERSIONS, "wiki": "TiddlyWiki: each section and each index term a tiddler, cross-linked within the books picked, with no model"}
+"""What the Build tab makes: the versions, and outputs made from the source documents alone."""
+
 JUDGE_ONLY = "for the judge only"
 SPOILER = "a spoiler"
 _WITHHELD = {"judge": JUDGE_ONLY, "spoiler": SPOILER}

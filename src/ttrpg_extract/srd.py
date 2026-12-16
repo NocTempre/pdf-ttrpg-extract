@@ -279,6 +279,26 @@ def _went(done: Mapping[str, int]) -> dict[str, int]:
     return {"symbols": done.get(NAMED, 0) + done.get(NO_INK, 0), "inkless": done.get(NO_INK, 0), "signs": done.get(SIGN, 0), "leaders": done.get(LEADER, 0)}
 
 
+def upright(rows: Sequence[Sequence[str]], turn: int) -> tuple[tuple[str, ...], ...]:
+    """The rows of a table printed turned on its page, as they read upright.
+    Docling reads the page as it stands, so a table turned to read down the
+    page (270) comes as its columns, last row first; one turned to read up it
+    (90), as its columns, first row last; one upside down (180), both
+    reversed. A short row is filled out with empty cells first (D131)."""
+    width = max((len(r) for r in rows), default=0)
+    grid = [list(r) + [""] * (width - len(r)) for r in rows]
+    high = len(grid)
+    if turn == 270:
+        out = [[grid[j][width - 1 - i] for j in range(high)] for i in range(width)]
+    elif turn == 90:
+        out = [[grid[high - 1 - j][i] for j in range(high)] for i in range(width)]
+    elif turn == 180:
+        out = [row[::-1] for row in grid[::-1]]
+    else:
+        out = grid
+    return tuple(tuple(r) for r in out if any(c.strip() for c in r))
+
+
 def cells(text: str) -> tuple[tuple[str, ...], ...]:
     """A table block's text as rows of cells. A row that holds nothing is not a row."""
     return tuple(tuple(_one_line(c) for c in row.split(_CELL_JOIN)) for row in text.split("\n") if row.strip())
@@ -379,6 +399,9 @@ def compose(
                 column, width = cut.columns[block.id]
                 rows = tuple(tuple(c for i, c in enumerate(row) if i != column) if len(row) == width else row for row in rows)
                 less_a_column.append(block.id)
+            if block.id in cal.turned:
+                # After the cut: a column to cut is found in the grid as the extraction reads it (`srdcut`).
+                rows = upright(rows, cal.turned[block.id])
             nodes.append(Node(f"n{place}", block.id, block.page, "table", rows=rows, marks=marks - sum(went.values()), opens=named, **_went(went)))
             continue
         if kind in ("heading", "section_heading", "caption"):

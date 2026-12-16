@@ -34,6 +34,7 @@ import json
 import math
 import shutil
 from collections.abc import Iterable, Mapping, Sequence
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -61,6 +62,9 @@ class Picture:
     dpi: int = 0
     painted: int = 0
     parts: tuple[Mapping[str, object], ...] = ()  # a picture fused across a page turn: each part's id, pixel size, and where it is set in the image
+    turned: int = 0  # degrees the page prints it turned, which the image is turned back (D131)
+    layers: tuple[Mapping[str, object], ...] = ()  # the pictures it is made of, each as the PDF holds it (D131)
+    crop: Mapping[str, object] | None = None  # the page cut to its box, when `file` is the one picture it is (D131)
 
     def asset(self) -> dict[str, object]:
         if self.file is None:
@@ -70,6 +74,12 @@ class Picture:
             out["painted"] = self.painted
         if self.parts:
             out["parts"] = [dict(p) for p in self.parts]
+        if self.turned:
+            out["turned"] = self.turned
+        if self.layers:
+            out["layers"] = [dict(x) for x in self.layers]
+        if self.crop:
+            out["crop"] = dict(self.crop)
         return out
 
 
@@ -138,7 +148,8 @@ def _line_box(words: Sequence[audit.Word]) -> audit.Box:
 
 
 def crop_all(
-    cal: Calibration, pdf_path: Path, groups: Iterable[Sequence[str]], out_dir: Path, dpi: int = DPI
+    cal: Calibration, pdf_path: Path, groups: Iterable[Sequence[str]], out_dir: Path, dpi: int = DPI,
+    layers: Mapping[str, Sequence[str]] | None = None, whole: Mapping[str, str] | None = None,
 ) -> tuple[tuple[Picture, ...], str]:
     """Crop every picture in `groups` from the PDF into
     `out_dir/assets/pictures/`, replacing what an earlier run wrote there,
@@ -175,12 +186,17 @@ def crop_all(
         done: dict[tuple[str, ...], Picture] = {}
 
         def save(group: tuple[str, ...], cut, painted: int, parts: tuple[Mapping[str, object], ...] = ()) -> None:
+            # A picture printed turned on its page (a map set landscape on a portrait page) is turned back
+            # to read upright; the parts of one fused across a page turn are set as the pages print them.
+            turn = cal.turned.get(group[0], 0) if len(group) == 1 else 0
+            if turn:
+                cut = cut.rotate((360 - turn) % 360, expand=True)
             buf = io.BytesIO()
             cut.save(buf, format="PNG")
             data = buf.getvalue()
             rel = file_of(group[0])
             (out_dir / rel).write_bytes(data)
-            done[group] = Picture(group[0], rel, sha256=_digest(data), px=cut.size, dpi=dpi, painted=painted, parts=parts)
+            done[group] = Picture(group[0], rel, sha256=_digest(data), px=cut.size, dpi=dpi, painted=painted, parts=parts, turned=turn)
 
         reached: dict[tuple[str, ...], set[str]] = {}
 
@@ -204,12 +220,14 @@ def crop_all(
 
         for page_no, pids in sorted(by_page.items()):
             size = cal.book.page_sizes.get(page_no)
-            why = "the extraction holds no size for the page" if size is None else pdf.unusable(page_no, size)
+            # A page cut from a spread starts where the cut is: the render and the blocks are both
+            # measured from there, and the words are moved to match.
+            why = "the extraction holds no size for the page" if size is None else pdf.unusable(page_no, size, moved=True)
             if why:
                 for pid in pids:
                     part_done(pid, None, 0, f"no crop: {why}")
                 continue
-            words = pdf.words(page_no, size[1])
+            words = pdf.words(page_no, size[1], pdf.origin(page_no))
             stamped = by_block.get(page_no, []) + stamped_lines(stamps, words)
             page = pdf._doc[page_no - 1]
             try:
@@ -232,11 +250,106 @@ def crop_all(
                     draw.rectangle([math.floor((x0 - pad) * scale), math.floor((top - pad) * scale), math.ceil((x1 + pad) * scale), math.ceil((bottom + pad) * scale)], fill=_MASK_RGB)
                 cut = piece.crop((math.floor(box[0] * scale), math.floor(box[1] * scale), math.ceil(box[2] * scale), math.ceil(box[3] * scale)))
                 part_done(pid, cut, len({tuple(p) for p in paint}), "")
-        pictures = tuple(done[g] for g in wanted)
+        found = _layers(cal, pdf, {g[0]: list((layers or {}).get(g[0], ())) for g in wanted if len(g) == 1}, out_dir)
+        # A picture with lettering on it (text filed under it that is not furniture) is not taken whole:
+        # its words are not printed in the document (D18), so the crop, which shows them, stays its file.
+        lettered = {b.parent_id for b in cal.lettering()}
+        pictures = tuple(
+            _taken(cal, done[g], found.get(g[0], ()), None if g[0] in lettered else (whole or {}).get(g[0])) if done[g].file else done[g]
+            for g in wanted
+        )
         store(out_dir, cal.book.extraction_id, pictures)
         return pictures, ""
     finally:
         pdf.close()
+
+
+def _taken(cal: Calibration, cut: Picture, layers: Sequence[Mapping[str, object]], whole: str | None) -> Picture:
+    """A picture with its layers; one that is a single picture under the page
+    is that picture, as the PDF holds it, and its crop stands beside it: the
+    picture itself is wanted, and the crop as printed is kept (D131). One
+    with lettering on it is not given as `whole` (`crop_all`)."""
+    one = next((x for x in layers if x["id"] == whole), None) if whole else None
+    if one is None:
+        return dataclasses.replace(cut, layers=tuple(layers))
+    box = cal.by_id[cut.block_id].bbox
+    across = box.height if cal.turned.get(cut.block_id, 0) in (90, 270) else box.width
+    px = (int(one["px"][0]), int(one["px"][1]))  # type: ignore[index]
+    crop = {"file": cut.file, "sha256": cut.sha256, "px": list(cut.px), "dpi": cut.dpi, **({"painted": cut.painted} if cut.painted else {})}
+    return dataclasses.replace(
+        cut, file=str(one["file"]), sha256=str(one["sha256"]), px=px, dpi=round(px[0] * 72 / max(across, 1e-6)), painted=0, layers=tuple(layers), crop=crop,
+    )
+
+
+def _layers(cal: Calibration, pdf, wanted: Mapping[str, Sequence[str]], out_dir: Path) -> dict[str, tuple[dict[str, object], ...]]:
+    """Each picture's own pictures, beside its crop: a picture block is often
+    one picture under lettering, or pictures set over one another, and the
+    PDF holds each whole. Each is the PDF's own pixels, decoded by pdfium (a
+    CMYK JPEG is not shown inverted) and turned or mirrored as the page puts
+    it; one cut out by a mask, or set slanted, is drawn by pdfium as the
+    page shows it, with what is clear in it. One the page prints turned is
+    turned back with the crop. No words are in them. A JPEG is written as a
+    JPEG, any other as a PNG (D131)."""
+    from PIL import Image
+
+    from . import stream
+
+    flips = {2: Image.Transpose.FLIP_LEFT_RIGHT, 3: Image.Transpose.ROTATE_180, 4: Image.Transpose.FLIP_TOP_BOTTOM, 5: Image.Transpose.TRANSPOSE,
+             6: Image.Transpose.ROTATE_270, 7: Image.Transpose.TRANSVERSE, 8: Image.Transpose.ROTATE_90}
+
+    on: dict[int, list[str]] = {}
+    for pid, idents in wanted.items():
+        if idents:
+            on.setdefault(cal.by_id[pid].page, []).append(pid)
+    out: dict[str, tuple[dict[str, object], ...]] = {}
+    for page_no, pids in sorted(on.items()):
+        page = pdf._doc[page_no - 1]
+        textpage = page.get_textpage()
+        try:
+            drawn: dict[str, object] = {}
+            for obj, at in stream.objects(page, textpage):
+                if obj.type != pdf._raw.FPDF_PAGEOBJ_IMAGE:
+                    continue
+                try:
+                    ident = stream.picture_id(obj)
+                    if ident in drawn or not any(ident in wanted[p] for p in pids):
+                        continue
+                    shown = obj.get_bitmap(render=True, scale_to_original=True).to_pil()
+                    w, h = shown.size
+                    # pdfium leaves a picture's outermost pixels part clear where they fall between the page's;
+                    # one with clear pixels inside is cut out by a mask.
+                    masked = shown.mode == "RGBA" and w > 4 and h > 4 and shown.crop((2, 2, w - 2, h - 2)).getchannel("A").getextrema()[0] < 255
+                    way = stream.placed_as(stream._times(obj.get_matrix().get(), at))
+                    if not masked and way:
+                        shown = obj.get_bitmap(render=False).to_pil().convert("RGB")
+                        if way in flips:
+                            shown = shown.transpose(flips[way])
+                    drawn[ident] = (shown, obj.get_filters(skip_simple=True))
+                except Exception:  # a picture pdfium cannot draw costs only itself  # noqa: BLE001
+                    continue
+            for pid in pids:
+                made = []
+                for k, ident in enumerate(wanted[pid]):
+                    if ident not in drawn:
+                        continue
+                    image, filters = drawn[ident]  # type: ignore[misc]
+                    if image.mode == "RGBA" and image.getextrema()[3][0] == 255:
+                        image = image.convert("RGB")
+                    turn = cal.turned.get(pid, 0)
+                    if turn:
+                        image = image.rotate((360 - turn) % 360, expand=True)
+                    photo = image.mode == "RGB" and any(f in ("DCTDecode", "JPXDecode") for f in filters)
+                    rel = file_of(pid).removesuffix(".png") + f"-{k + 1}." + ("jpg" if photo else "png")
+                    buf = io.BytesIO()
+                    image.save(buf, format="JPEG", quality=92) if photo else image.save(buf, format="PNG")
+                    (out_dir / rel).write_bytes(buf.getvalue())
+                    made.append({"id": ident, "file": rel, "sha256": _digest(buf.getvalue()), "px": list(image.size)})
+                if made:
+                    out[pid] = tuple(made)
+        finally:
+            textpage.close()
+            page.close()
+    return out
 
 
 def stitch(cal: Calibration, group: Sequence[str], cuts: Sequence, dpi: int):
@@ -283,7 +396,11 @@ def stored(out_dir: Path, extraction: str, groups: Iterable[Sequence[str]], why_
         if a and a.get("file") and same:
             f = out_dir / str(a["file"])
             if f.is_file() and _digest(f.read_bytes()) == a.get("sha256"):
-                out.append(Picture(pid, str(a["file"]), sha256=str(a["sha256"]), px=tuple(a["px"]), dpi=int(a["dpi"]), painted=int(a.get("painted", 0)), parts=parts))  # type: ignore[arg-type]
+                kept = tuple(x for x in a.get("layers", ()) if (out_dir / str(x["file"])).is_file() and _digest((out_dir / str(x["file"])).read_bytes()) == x["sha256"])  # type: ignore[union-attr, index]
+                crop = a.get("crop")
+                if crop and not ((out_dir / str(crop["file"])).is_file() and _digest((out_dir / str(crop["file"])).read_bytes()) == crop["sha256"]):  # type: ignore[index]
+                    crop = None
+                out.append(Picture(pid, str(a["file"]), sha256=str(a["sha256"]), px=tuple(a["px"]), dpi=int(a["dpi"]), painted=int(a.get("painted", 0)), parts=parts, turned=int(a.get("turned", 0)), layers=kept, crop=crop))  # type: ignore[arg-type]
                 continue
         if a and not a.get("file") and same:
             out.append(Picture(pid, None, str(a.get("why", why_none))))

@@ -515,3 +515,23 @@ def test_a_mended_paragraph_keeps_its_symbols_and_their_counts():
     made = srd.mend(cal, srd.compose(cal))
     node = by_block(made.comp)[first.id]
     assert made.joined == ((first.id, second.id),) and node.symbols == 2 and node.text.count("[zorb]") == 2 and node.marks == 0
+
+
+UPRIGHT = (("Vorl", "Tumbles"), ("Grey", "6"), ("Tarrow", "4"))
+
+
+def test_a_table_printed_turned_is_read_upright():
+    # Docling reads the page as it stands: a table turned to read down the page comes as its columns, last row first.
+    down = (("Tarrow", "Grey", "Vorl"), ("4", "6", "Tumbles"))
+    up = (("Tumbles", "6", "4"), ("Vorl", "Grey", "Tarrow"))
+    assert srd.upright(down, 270) == srd.upright(up, 90) == srd.upright(tuple(r[::-1] for r in UPRIGHT[::-1]), 180) == UPRIGHT
+    assert srd.upright((("a", "b"), ("c",)), 0) == (("a", "b"), ("c", "")) and srd.upright((("", ""), ("x", "")), 270) == (("", "x"),)
+    b = BookBuilder()
+    table = b.table([list(r) for r in down])
+    built = b.build()
+    cal = Calibration(built, profile_for(built), {table.id: 270})
+    comp = srd.compose(cal)
+    assert by_block(comp)[table.id].rows == UPRIGHT and not comp.grid_mismatch, "the shape is the extraction's before it is turned"
+    # A column to cut is found in the grid as the extraction reads it, so it is cut before the table is turned.
+    cut = srd.Cut(blocks={}, sentences={}, asked=frozenset(), columns={table.id: (2, 3)})
+    assert by_block(srd.compose(cal, {}, cut))[table.id].rows == UPRIGHT[1:]

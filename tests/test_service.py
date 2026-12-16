@@ -6,7 +6,7 @@ import os
 import pytest
 from synth import PAGE_H, PAGE_W, BookBuilder, profile_for
 
-from ttrpg_extract import extract, ocr, outline, paths, service, store
+from ttrpg_extract import extract, ocr, outline, paths, service, store, stream
 
 MODEL = "some-model"
 PRICED = dict(outline_model=MODEL, prices={MODEL: (1.0, 5.0)})
@@ -49,7 +49,7 @@ class Commands:
         home = paths.stream_dir(self.root, book)
         home.mkdir(parents=True)
         for name in ("document.json", "style.json"):
-            (home / name).write_text("{}")
+            (home / name).write_text(json.dumps({"version": stream.VERSION}))
 
     def _ocr(self, book):
         folder = paths.ocr_dir(self.root, book)
@@ -65,6 +65,9 @@ class Commands:
 
     def _abbreviations(self, book):
         paths.abbreviations_path(self.root, book).write_text("{}")
+
+    def _navigation(self, book):
+        paths.navigation_path(self.root, book).write_text("{}")
 
     def _readings(self, book):
         paths.readings_path(self.root, book).write_text("{}")
@@ -112,7 +115,7 @@ def test_a_pdf_put_in_the_folder_goes_all_the_way_and_is_left_alone_after(place)
     s, c = make(place)
     (book,) = s.once()
     assert book.alias == "the-book-of-vorls-v2" and book.state == "done" and not book.needs_you
-    assert stages(c) == ["extract", "profile", "stream", "ocr", "source", "abbreviations", "readings"]
+    assert stages(c) == ["extract", "profile", "stream", "ocr", "source", "abbreviations", "navigation", "readings"]
     c.calls.clear()
     assert [b.state for b in s.once()] == ["done"] and c.calls == []
     again, c2 = make(place)  # a service started anew knows what is on disk
@@ -131,6 +134,24 @@ def test_a_changed_input_runs_what_is_made_from_it_again_and_nothing_else(place)
     os.utime(paths.profile_path(s.root, "the-book-of-vorls-v2"), ns=(later, later))
     s.once()
     assert stages(c)[0] == "source" and "extract" not in stages(c) and "ocr" not in stages(c)
+
+
+def test_a_newer_stream_makes_the_source_again_and_asks_no_model(place):
+    put(place)
+    s, c = make(place, **PRICED)
+    c.ended = True
+    s.once()
+    s.once()
+    alias = s.books[0].alias
+    assert s.books[0].state == "done" and "outline-collect" in stages(c)
+    spent, rows = s.purse.held(), dict(s.purse.rows())
+    c.calls.clear()
+    style = paths.stream_dir(s.root, alias) / "style.json"
+    later = os.stat(paths.source_dir(s.root, alias) / f"{alias}.manifest.json").st_mtime_ns + 10**9
+    os.utime(style, ns=(later, later))  # what a new version of the stream leaves: the turns of tables and pictures
+    s.once()
+    assert stages(c)[0] == "source" and not any(x.startswith("outline") for x in stages(c)), "only machine steps"
+    assert s.purse.held() == spent and dict(s.purse.rows()) == rows
 
 
 def test_one_file_under_two_names_is_one_book_and_two_files_of_one_name_are_two(place):
@@ -299,7 +320,7 @@ def test_every_stage_is_a_command_the_parser_knows(place):
     s.once()
     c.ended = True
     s.once()
-    assert seen == ["extract", "profile", "stream", "ocr", "outline", "outline", "source", "abbreviations", "readings"]
+    assert seen == ["extract", "profile", "stream", "ocr", "outline", "outline", "source", "abbreviations", "navigation", "readings"]
 
 
 def test_a_book_made_before_the_service_came_is_known_by_its_file_and_not_made_again(place, monkeypatch):
@@ -314,7 +335,7 @@ def test_a_book_made_before_the_service_came_is_known_by_its_file_and_not_made_a
     put(place, "Other.pdf", b"%PDF other")
     books = {b.pdf.name: b.alias for b in s.once()}
     assert books == {"Vorls.pdf": "vv", "Other.pdf": "other"}
-    assert stages(c, "vv") == ["stream", "ocr", "source", "abbreviations", "readings"] and "extract" in stages(c, "other")
+    assert stages(c, "vv") == ["stream", "ocr", "source", "abbreviations", "navigation", "readings"] and "extract" in stages(c, "other")
 
 
 def test_a_file_of_the_same_name_that_is_another_book_gets_a_folder_of_its_own(place, monkeypatch):
@@ -540,3 +561,36 @@ def test_a_build_waits_for_its_books_and_puts_them_first(place):
     for kind, books in (("novel", ["bbb"]), ("srd", []), ("srd", ["zzz"]), ("srd", "bbb")):
         with pytest.raises(ValueError):
             s.build(kind, books)
+
+
+def test_a_wiki_is_built_from_the_source_documents_with_no_model(place):
+    put(place, "Aaa.pdf", b"%PDF a")
+    s, c = make(place)
+    s.once()
+    asked = []
+
+    def wiki(book):
+        asked.append(c.calls[-1])
+        store.write_json(paths.exports_dir(s.root) / "lore-wiki.json", {"files": ["lore-wiki.tiddlers.json"], "books": {}, "checks_clean": True})
+
+    c._wiki = wiki
+    s.build("wiki", ["aaa"], "Lore")
+    assert s.unsorted("aaa", "wiki") == "", "a wiki waits for no sorting, only for the source document"
+    s.once()
+    assert asked == [("_exports", "wiki")] and s.builds[0]["id"] == "lore-wiki" and s.builds[0]["state"] == "done" and s.builds[0]["files"] == ["lore-wiki.tiddlers.json"]
+
+
+def test_two_books_of_one_name_make_two_builds_and_each_is_built_again_in_its_own_place(place):
+    put(place, "Aaa.pdf", b"%PDF a")
+    put(place, "Bbb.pdf", b"%PDF b")
+    s, _ = make(place)
+    s.once()
+    s.rename("aaa", "The Vorl Hold")
+    s.rename("bbb", "The Vorl Hold")
+    s.build("wiki", ["aaa"])
+    s.build("wiki", ["bbb"])
+    first, second = (b["id"] for b in s.builds)
+    assert first == "the-vorl-hold-wiki" and second != first and second.endswith("-wiki") and len(s.builds) == 2
+    s.build("wiki", ["bbb"], second[: -len("-wiki")])
+    s.build("wiki", ["aaa"], first[: -len("-wiki")])
+    assert sorted(b["id"] for b in s.builds) == sorted([first, second]) and len(s.builds) == 2

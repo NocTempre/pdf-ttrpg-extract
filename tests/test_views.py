@@ -104,3 +104,13 @@ def test_a_table_file_outside_the_document_is_not_read(place):  # noqa: F811
     (source.parent / "other.csv").write_text("a,b\n")
     (source / "aaa.md").write_text(entry("table", "[table](x)", id="#/tables/0", asset={"file": "../other.csv"}), encoding="utf-8")
     assert views.page_of(s, "aaa", 1)["entries"][0]["rows"] == []
+
+
+def test_art_the_extraction_missed_is_listed_beside_the_pictures(place):  # noqa: F811
+    s = book(place)
+    assert views.whole(s, "aaa", "pictures")["missed"] == []
+    home = paths.stream_dir(s.root, "aaa")
+    home.mkdir(parents=True, exist_ok=True)
+    store.write_json(home / "style.json", {"version": 2, "missed": [{"page": 1, "box": [10, 20, 200, 300], "id": "ab", "file": "images/ab.jpg", "px": [400, 600], "small": "small/ab.jpg"}]})
+    (missed,) = views.whole(s, "aaa", "pictures")["missed"]
+    assert missed == {"file": "images/ab.jpg", "small": "small/ab.jpg", "px": [400, 600], "places": [{"page": 1, "box": [10, 20, 200, 300], "size": [612.0, 792.0]}]}

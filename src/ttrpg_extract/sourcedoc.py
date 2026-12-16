@@ -434,6 +434,8 @@ def _fused(chain: Sequence[Entry], wide: bool = False, heads: Mapping[str, int] 
         leaders=sum(n.leaders for n in nodes),
     )
     asset = {"file": asset_path(first.ids[0], ".csv"), "rows": len(rows), "sha256": _digest(table_csv(rows)), "parts": parts}
+    if turned := sorted({int(e.asset["turned"]) for e in chain if e.asset and e.asset.get("turned")}):
+        asset["turned"] = turned[0] if len(turned) == 1 else turned
     order = [k for k, _ in first.repairs] + [k for e in chain[1:] for k, _ in e.repairs]
     return dataclasses.replace(
         first, ids=ids, spans=spans, node=node, asset=asset, repairs=tuple((k, repairs[k]) for k in dict.fromkeys(order)), unfinished=False
@@ -500,6 +502,8 @@ def make(
         asset = None
         if node.kind == "table":
             asset = {"file": asset_path(node.block_id, ".csv"), "rows": len(node.rows), "sha256": _digest(table_csv(node.rows))}
+            if node.block_id in cal.turned:
+                asset["turned"] = cal.turned[node.block_id]  # read off a page that prints it turned, and set upright (D131)
         entries.append(
             Entry(
                 order[node.block_id], ids, node.kind, spans(ids), cal.folio(first.page), under(node.block_id), node,
@@ -1126,11 +1130,22 @@ def render(source: Source, found: Check) -> str:
     )
     lines.append(
         f"assets      {found.tables_back} of {found.tables} table(s) written as CSV beside the file and read back as their entry's cells; "
-        + f"{found.pictures_back} of {found.pictures} picture(s) linked to their crop from the PDF, each found by its digest"
+        + f"{found.pictures_back} of {found.pictures} picture(s) linked to their image, each found by its digest"
+        + (f" ({whole} the one picture under the page, as the PDF holds it, its crop beside it; the rest cropped from the page)" if (whole := sum(1 for e in source.entries if e.asset is not None and e.asset.get("crop"))) else ", each cropped from the page")
         + (f" ({painted} with a purchaser's line painted out)" if (painted := sum(1 for e in source.entries if e.asset is not None and e.asset.get("painted"))) else "")
         + "; " + (", ".join(f"{n} with no image ({why})" for why, n in sorted(found.no_image.items())) or "every picture has its image")
         + f"; {len(found.stray_files)} file(s) no entry links{_first(found.stray_files)}"
     )
+    turned = [e.ids[0] for e in source.entries if e.asset is not None and e.asset.get("turned")]
+    if turned:
+        tables = sum(1 for e in source.entries if e.kind == "table" and e.asset is not None and e.asset.get("turned"))
+        lines.append(
+            f"turned      {len(turned)} table(s) and picture(s) printed turned on the page, read upright{_first(turned)}; "
+            + f"the cells of {tables} table(s) are the extraction's, read off a turned page, and are not checked against the page"
+        )
+    layered = [e for e in source.entries if e.asset is not None and e.asset.get("layers")]
+    if layered:
+        lines.append(f"layers      {sum(len(e.asset['layers']) for e in layered)} picture(s) as the PDF holds them, beside the crops of {len(layered)} picture(s)")  # type: ignore[index]
     if not found.in_order:
         lines.append("order       the printed entries do not stand in the order of the mended composition")
     if m := source.mended:

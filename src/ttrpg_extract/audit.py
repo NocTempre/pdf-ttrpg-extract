@@ -1229,16 +1229,17 @@ class _Pdf:
     def title(self) -> str:
         return self._doc.get_metadata_value("Title") or ""
 
-    def unusable(self, page_no: int, size: tuple[float, float]) -> str:
+    def unusable(self, page_no: int, size: tuple[float, float], moved: bool = False) -> str:
         """Why this page's own coordinates cannot be compared with the
         extraction's, or '' when they can: the page must be unrotated, start
-        at the origin, and have the size the extraction recorded."""
+        at the origin (unless `moved`: the caller places words from `origin`),
+        and have the size the extraction recorded."""
         page = self._doc[page_no - 1]
         try:
             if page.get_rotation():
                 return f"the PDF page is rotated {page.get_rotation()} degrees"
             left, bottom, right, top = page.get_bbox()
-            if abs(left) > SIZE_TOLERANCE or abs(bottom) > SIZE_TOLERANCE:
+            if not moved and (abs(left) > SIZE_TOLERANCE or abs(bottom) > SIZE_TOLERANCE):
                 return f"the PDF page box starts at ({left:.1f}, {bottom:.1f}), not at the origin"
             if abs((right - left) - size[0]) > SIZE_TOLERANCE or abs((top - bottom) - size[1]) > SIZE_TOLERANCE:
                 return (
@@ -1261,16 +1262,27 @@ class _Pdf:
         name = buffer.raw[: max(0, min(length, 256) - 1)].decode("utf-8", "replace") if length else ""
         return bool(flags.value & FORCE_BOLD) or bool(_BOLD_NAME.search(name))
 
-    def words(self, page_no: int, page_height: float) -> list[Word]:
+    def origin(self, page_no: int) -> tuple[float, float]:
+        """Where the page's box starts: (0, 0) on most pages; on a page cut from a spread, where the cut is."""
+        page = self._doc[page_no - 1]
+        try:
+            left, bottom, _, _ = page.get_bbox()
+            return left, bottom
+        finally:
+            page.close()
+
+    def words(self, page_no: int, page_height: float, origin: tuple[float, float] = (0.0, 0.0)) -> list[Word]:
         """The text layer as words with top-origin boxes. A word is a run of
         characters between whitespace; its box is the union of its glyphs'
-        tight boxes. Characters pdfium generates with no glyph are dropped."""
-        return [(box, text) for box, text, _ in self.styled_words(page_no, page_height)]
+        tight boxes. Characters pdfium generates with no glyph are dropped.
+        `origin`: where the page's box starts, measured from (`origin`)."""
+        return [(box, text) for box, text, _ in self.styled_words(page_no, page_height, origin)]
 
-    def styled_words(self, page_no: int, page_height: float) -> list[tuple[Box, str, bool]]:
+    def styled_words(self, page_no: int, page_height: float, origin: tuple[float, float] = (0.0, 0.0)) -> list[tuple[Box, str, bool]]:
         """`words`, each with whether every one of its characters is bold."""
         page = self._doc[page_no - 1]
         textpage = page.get_textpage()
+        ox, oy = origin
         try:
             out: list[tuple[Box, str, bool]] = []
             chars: list[str] = []
@@ -1281,7 +1293,7 @@ class _Pdf:
             def flush() -> None:
                 nonlocal chars, box, heavy
                 if chars and box is not None:
-                    out.append((top_origin(box, page_height), "".join(chars), heavy))
+                    out.append((top_origin((box[0] - ox, box[1] - oy, box[2] - ox, box[3] - oy), page_height), "".join(chars), heavy))
                 chars, box, heavy = [], None, True
 
             for i in range(textpage.count_chars()):

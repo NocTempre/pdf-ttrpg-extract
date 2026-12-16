@@ -18,9 +18,9 @@ PAGES = 4
 TITLE = "The Book of Vorls"
 
 
-def jpeg() -> bytes:
+def jpeg(colour=(200, 180, 150)) -> bytes:
     held = io.BytesIO()
-    Image.new("RGB", (24, 32), (200, 180, 150)).save(held, "JPEG")
+    Image.new("RGB", (24, 32), colour).save(held, "JPEG")
     return held.getvalue()
 
 
@@ -177,3 +177,98 @@ def test_text_over_a_picture_belongs_to_the_smaller_block(book):
     ground = over.blocks[0].model_copy(update={"id": "#/pictures/0", "label": type(over.blocks[0].label)("picture"), "spans": (Span(page=1, bbox=BBox(x0=0, top=0, x1=300, bottom=400)),)})
     made = stream.style(out, over.model_copy(update={"blocks": (ground, *(b.model_copy(update={"order": b.order + 1}) for b in over.blocks))}))
     assert {k: v["letters"] for k, v in made["by_kind"].items()} == {"picture": len("hidden"), "section_header": len("Tumbling"), "text": len("Avorltumbles")}
+
+
+def test_a_table_printed_turned_and_art_in_no_picture_block_are_found(tmp_path):
+    pymupdf = pytest.importorskip("pymupdf")
+    doc = pymupdf.open()
+    page = doc.new_page(width=300, height=400)
+    for k in range(4):
+        page.insert_text((60 + 14 * k, 30), f"Row {k} of vorls", fontsize=9, rotate=270)  # reads down the page
+    page.insert_text((60, 200), "A vorl tumbles past.", fontsize=9)
+    page.insert_image(pymupdf.Rect(150, 240, 290, 390), stream=jpeg(), keep_proportion=False)  # art, in no picture block
+    page.insert_image(pymupdf.Rect(20, 240, 28, 248), stream=jpeg(), keep_proportion=False)  # too small to list
+    page.insert_image(pymupdf.Rect(20, 300, 140, 390), stream=jpeg((20, 90, 200)), keep_proportion=False)  # art a picture block holds
+    page.insert_image(pymupdf.Rect(30, 310, 80, 340), stream=jpeg((200, 20, 20)), keep_proportion=False)  # and art set over it
+    doc.save(str(tmp_path / "x.pdf"))
+
+    def one(ident, label, box):
+        return Block(id=ident, order=0, label=label, spans=(Span(page=1, bbox=BBox(x0=box[0], top=box[1], x1=box[2], bottom=box[3])),), text="x")
+
+    made = BookBlocks(book="synth", docling_version="0", fingerprint=Fingerprint(page_count=1, title=""), page_sizes={1: (300.0, 400.0)}, blocks=(
+        one("#/tables/0", "table", (50, 20, 120, 140)), one("#/texts/0", "text", (55, 190, 200, 205)), one("#/pictures/0", "picture", (18, 298, 142, 392))))
+    out = tmp_path / "stream"
+    stream.read(tmp_path / "x.pdf", out)
+    style = stream.style(out, made)
+    assert json.loads((out / "page-0001.json").read_text(encoding="utf-8"))["turns"] == [[k, 270] for k in range(4)]
+    assert style["turned"] == {"#/tables/0": 270} and stream.turned(out, made) == {"#/tables/0": 270}
+    assert style["turned_pages"] == {}, "the page's own text stands upright"
+    assert list(style["layers"]) == ["#/pictures/0"] and len(style["layers"]["#/pictures/0"]) == 2, "both pictures it is made of, in the order drawn"
+    assert stream.layers(out, made) == style["layers"] and style["whole"] == {}, "a block of two pictures is not one picture"
+    (missed,) = style["missed"]
+    assert missed["page"] == 1 and missed["box"] == [150.0, 240.0, 290.0, 390.0] and missed["small"].endswith(".jpg") and (out / missed["small"]).is_file()
+    counted = json.loads((out / "style.json").read_text(encoding="utf-8"))
+    (out / "style.json").write_text(json.dumps({**counted, "extraction": "another"}), encoding="utf-8")
+    assert stream.turned(out, made) == {}, "turns counted from another extraction are not used"
+    (out / "style.json").write_text(json.dumps({**counted, "version": 1}), encoding="utf-8")
+    assert stream.turned(out, made) == {} and not stream.finished(out, tmp_path / "x.pdf"), "a stream of an older version is read again"
+
+
+@pytest.mark.parametrize(("m", "way"), [
+    ((80, 0, 0, 40, 0, 0), 1), ((-80, 0, 0, 40, 0, 0), 2), ((-80, 0, 0, -40, 0, 0), 3), ((80, 0, 0, -40, 0, 0), 4),
+    ((0, -80, -40, 0, 0, 0), 5), ((0, -80, 40, 0, 0, 0), 6), ((0, 80, 40, 0, 0, 0), 7), ((0, 80, -40, 0, 0, 0), 8), ((60, 60, -30, 30, 0, 0), 0),
+])
+def test_how_a_picture_is_put_on_the_page_is_named_as_exif_names_it(m, way):
+    assert stream.placed_as(m) == way
+
+
+def test_a_cmyk_picture_is_shown_as_pdfium_draws_it_and_kept_as_held(tmp_path):
+    pymupdf = pytest.importorskip("pymupdf")
+    held = io.BytesIO()
+    Image.new("CMYK", (24, 32), (0, 255, 255, 0)).save(held, "JPEG")  # red, in inks
+    doc = pymupdf.open()
+    doc.new_page(width=300, height=400).insert_image(pymupdf.Rect(20, 20, 200, 300), stream=held.getvalue(), keep_proportion=False)
+    doc.save(str(tmp_path / "x.pdf"))
+    document = stream.read(tmp_path / "x.pdf", tmp_path / "stream")
+    (image,) = document["images"].values()
+    assert image["file"].endswith(".jpg") and image["small"] == image["file"].replace("images/", "small/")
+    r, g, b = Image.open(tmp_path / "stream" / image["small"]).getpixel((5, 5))
+    assert r > 200 and g < 80 and b < 80
+
+
+def test_a_picture_is_turned_with_its_page_and_not_by_its_lettering(tmp_path):
+    pymupdf = pytest.importorskip("pymupdf")
+    doc = pymupdf.open()
+    for turn in (0, 90):
+        page = doc.new_page(width=300, height=400)
+        page.insert_image(pymupdf.Rect(20, 20, 280, 200), stream=jpeg(), keep_proportion=False)
+        page.insert_text((270, 190), "Drawn by Tessaly Vey", fontsize=9, rotate=90)  # a credit line up the side of the art
+        for k in range(3):  # the page's own text: upright, or printed on its side
+            page.insert_text((40, 300 + 14 * k) if turn == 0 else (60 + 14 * k, 380), "A vorl tumbles past the gate.", fontsize=9, rotate=turn)
+        if turn:
+            page.insert_text((150, 395), "361", fontsize=9)  # a folio drawn upright in the margin of a turned page
+            page.insert_image(pymupdf.Rect(140, 380, 175, 398), stream=jpeg(), keep_proportion=False, overlay=False)
+    doc.save(str(tmp_path / "x.pdf"))
+
+    def one(ident, label, page, box):
+        return Block(id=ident, order=0, label=label, spans=(Span(page=page, bbox=BBox(x0=box[0], top=box[1], x1=box[2], bottom=box[3])),), text="x")
+
+    made = BookBlocks(book="synth", docling_version="0", fingerprint=Fingerprint(page_count=2, title=""), page_sizes={1: (300.0, 400.0), 2: (300.0, 400.0)}, blocks=(
+        one("#/pictures/0", "picture", 1, (18, 18, 282, 202)), one("#/pictures/1", "picture", 2, (18, 18, 282, 202)),
+        one("#/texts/0", "text", 1, (35, 285, 260, 335)), one("#/texts/1", "text", 2, (50, 200, 100, 385)), one("#/pictures/2", "picture", 2, (138, 378, 177, 399))))
+    out = tmp_path / "stream"
+    stream.read(tmp_path / "x.pdf", out)
+    style = stream.style(out, made)
+    assert style["turned_pages"] == {"2": 90} and style["turned"] == {"#/pictures/1": 90}, "art on an upright page stays as printed, its credit line turned or not"
+
+
+def test_a_picture_that_would_be_the_whole_of_two_blocks_on_a_page_is_taken_for_neither():
+    from synth import BookBuilder
+
+    b = BookBuilder()
+    one = b.add("", "picture")
+    two = b.add("", "picture")
+    b.page_turn()
+    three = b.add("", "picture")
+    built = b.build()
+    assert stream._once(built, {one.id: "p1", two.id: "p1", three.id: "p1"}) == {three.id: "p1"}, "on another page it is that one's whole"

@@ -239,6 +239,10 @@ class BookProfile(Model):
         default=(),
         description="Tables or pictures the `splits` gate lists as maybe the part after a page turn of the one before, that are their own.",
     )
+    turned_ids: dict[str, Literal[0, 90, 180, 270]] = Field(
+        default_factory=dict,
+        description="Table or picture id -> the degrees it is printed turned on the page, read on the page where the stream's count of turned letters is wrong (D131): 0 says it stands upright.",
+    )
 
 
 # --------------------------------------------------------------------------

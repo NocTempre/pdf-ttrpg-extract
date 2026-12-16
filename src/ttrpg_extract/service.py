@@ -45,7 +45,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import connections, folders, ocr, outline, paths, runs, store, stream, tagger
+from . import connections, folders, naming, ocr, outline, paths, runs, store, stream, tagger
 from .calibration import Calibration
 
 HOME = "_service"
@@ -447,6 +447,7 @@ class Control:
         self.use: dict[str, dict[str, str]] = dict(kept.get("use", {}))  # book -> task -> the stored run to be put in use
         self.cancelled: list[list[str]] = list(kept.get("cancelled", ()))  # [book, task] whose batch was cancelled and is not back yet
         self.names: dict[str, str] = dict(kept.get("names", {}))  # book -> the name a person gave it
+        self.codes: dict[str, str] = dict(kept.get("codes", {}))  # book -> the code a person gave it, such as a product code (D135)
 
     def ask(self, action: str, books: str | Sequence[str], known: set[str], step: str = "") -> None:
         """Take one request, for one book or several. `known`: the books there are."""
@@ -500,7 +501,7 @@ class Control:
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        store.write_json(self.path, {"paused": self.paused, "hold": self.hold, "skip": sorted(self.skip), "first": self.first, "seen": sorted(self.seen), "redo": self.redo, "picks": self.picks, "use": self.use, "cancelled": self.cancelled, "names": self.names})
+        store.write_json(self.path, {"paused": self.paused, "hold": self.hold, "skip": sorted(self.skip), "first": self.first, "seen": sorted(self.seen), "redo": self.redo, "picks": self.picks, "use": self.use, "cancelled": self.cancelled, "names": self.names, "codes": self.codes})
 
     def take(self, left: list[Book]) -> Book:
         """The book to do next, out of those left."""
@@ -747,22 +748,43 @@ class Service:
     # -- what a book is called ---------------------------------------------
 
     def title(self, book: Book) -> str:
-        """The name given here, or the PDF's own title, or its file's name."""
+        """The name given here, or the PDF's own title, or its file's name (`naming.name`)."""
         if own := self.control.names.get(book.alias):
             return own
+        return naming.name("", self._own_title(book), book.pdf.stem.replace("_", " "), book.alias)
+
+    def _own_title(self, book: Book) -> str:
+        """The PDF's own title, read again only when the stream is."""
         path = paths.stream_dir(self.root, book.alias) / "document.json" if book.alias else book.pdf
         at = path.stat().st_mtime if book.alias and path.exists() else 0.0
         held = self.titles.get(book.alias)
         if held is None or held[0] != at:
-            said = str(store.read_json(path).get("metadata", {}).get("Title", "")) if at else ""  # type: ignore[union-attr]
-            said = re.sub(r"^microsoft word - |\.(docx?|indd|pdf|qxd|rtf|pages)$", "", " ".join(said.split()), flags=re.I)
-            held = self.titles[book.alias] = (at, said[:120] if len(said) > 3 and not said.lower().startswith("untitled") else "")
-        return held[1] or book.pdf.stem.replace("_", " ")
+            held = self.titles[book.alias] = (at, stream.title(store.read_json(path)) if at else "")  # type: ignore[arg-type]
+        return held[1]
+
+    def code(self, book: Book) -> str:
+        """The code given the book here; '' for none."""
+        return self.control.codes.get(book.alias, "")
+
+    def suggested_code(self, book: Book) -> str:
+        """A product code the file's name or the PDF's title holds, to offer when none is given; ''."""
+        return "" if self.code(book) else naming.suggest(book.pdf.stem, self._own_title(book))
+
+    def label(self, alias: str) -> str:
+        """How a book is listed: its code and its name."""
+        book = next((b for b in self.books if b.alias == alias), None)
+        return naming.label(self.title(book), self.code(book)) if book is not None else alias
+
+    def recode(self, book: str, code: str) -> None:
+        """Give a book a code, such as its product code; '' takes it away."""
+        self._there([book])
+        code = naming.clean(code, 16)
+        self.control.change(lambda: self.control.codes.__setitem__(book, code) if code else self.control.codes.pop(book, None))
 
     def rename(self, book: str, name: str) -> None:
         """Call a book something else on the page; '' gives it its own title back. Its short name and its files stay."""
         self._there([book])
-        name = " ".join("".join(c if c.isprintable() else " " for c in str(name)).split())[:120]
+        name = naming.clean(name, 120)
         self.control.change(lambda: self.control.names.__setitem__(book, name) if name else self.control.names.pop(book, None))
 
     # -- one task of one book (D129) ---------------------------------------
@@ -998,15 +1020,18 @@ class Service:
     def build(self, kind: str, books: Sequence[str], name: str = "") -> None:
         """Ask for one version of one or several books. A book whose passages
         are not sorted goes to the top of the queue, and the build waits."""
-        from .sorting import VERSIONS
+        from .sorting import BUILDS
 
         known = {b.alias for b in self.books if b.alias}
         books = list(dict.fromkeys(books)) if isinstance(books, list) else []
-        if kind not in VERSIONS:
+        if kind not in BUILDS:
             raise ValueError("no such version")
         if not books or not all(isinstance(b, str) and b in known for b in books):
             raise ValueError("no book is picked, or one is not known")
-        ident = (re.sub(r"[^a-z0-9]+", "-", (str(name) or "-".join(books)).lower()).strip("-")[:60].strip("-") or "build") + f"-{kind}"
+        base = re.sub(r"[^a-z0-9]+", "-", (str(name) or "-".join(self.label(b) for b in books)).lower()).strip("-")[:60].strip("-") or "build"
+        ident = f"{base}-{kind}"
+        if any(b["id"] == ident and b["books"] != books for b in self.builds):  # two books of one title, or one name given twice: a build replaces only its own
+            ident = f"{base[:52].strip('-')}-{hashlib.sha256(' '.join(books).encode()).hexdigest()[:6]}-{kind}"
         self.builds = [*(b for b in self.builds if b["id"] != ident), {"id": ident, "kind": kind, "books": books, "state": "waiting", "why": "", "files": []}]
         store.write_json(self.builds_path, self.builds)
         late = [b for b in books if self.unsorted(b, kind)]
@@ -1017,6 +1042,8 @@ class Service:
 
     def unsorted(self, book: str, kind: str) -> str:
         """Why a version of the book cannot be built yet, or ''."""
+        if kind == "wiki":
+            return "" if (paths.source_dir(self.root, book) / f"{book}.md").exists() else "its source document is not made yet"
         home = paths.book_dir(self.root, book)
         if any((home / "sort").glob("*/*/raw.jsonl")) or (kind == "srd" and any(paths.srd_readings_dir(self.root, book).glob("*.json"))):
             return ""
@@ -1037,7 +1064,11 @@ class Service:
                 continue
             first, *more = one["books"]
             try:
-                code = self.run("_exports", "export", ["export", "--book", first, *(["--with", *more] if more else []), "--kind", one["kind"], "--name", one["id"]])
+                with_more = ["--with", *more] if more else []
+                if one["kind"] == "wiki":
+                    code = self.run("_exports", "wiki", ["wiki", "--book", first, *with_more, "--name", one["id"]])
+                else:
+                    code = self.run("_exports", "export", ["export", "--book", first, *with_more, "--kind", one["kind"], "--name", one["id"]])
             except CutShort:
                 one["why"] = "stopped by you; build it again when you want it"
                 code = None
@@ -1047,7 +1078,7 @@ class Service:
                 one.update(state="done", files=found["files"], books_made=found["books"], why="" if found["checks_clean"] else "a check found something to look at; the log says what")
                 self.say(f"built {one['id']}")
             else:
-                one.update(state="stopped", why=one["why"] or self._why("_exports", "export", EXIT_REFUSED if code is None else code))
+                one.update(state="stopped", why=one["why"] or self._why("_exports", "wiki" if one["kind"] == "wiki" else "export", EXIT_REFUSED if code is None else code))
             store.write_json(self.builds_path, self.builds)
 
     def queue(self) -> list[str]:
@@ -1139,7 +1170,7 @@ class Service:
             if not self.do(book, "profile", ["profile", "--book", alias], _mtime(blocks)):
                 return
         if not stream.finished(paths.stream_dir(root, alias), blocks):
-            # Nothing is made from it yet but what a person reads, so the rest goes on without it.
+            # Without it a book's tables and pictures are read as the page stands, so the rest goes on without it.
             if not self.do(book, "stream", ["stream", "--book", alias, *pdf], _mtime(book.pdf, blocks)):
                 book.waits = False
         read = paths.ocr_dir(root, alias)
@@ -1153,12 +1184,15 @@ class Service:
             return
         self._asks(book)
         manifest = paths.source_dir(root, alias) / f"{alias}.manifest.json"
-        made_from = _mtime(blocks, profile, *answered, *self._stored_tags(alias))
+        # The stream says which tables and pictures the page prints turned (D131).
+        made_from = _mtime(blocks, profile, *answered, *self._stored_tags(alias), paths.stream_dir(root, alias) / "style.json")
         if _mtime(manifest) < made_from:
             if not self.do(book, "source", ["source", "--book", alias, *pdf], made_from, fine=(EXIT_OK, EXIT_GATE)):
                 return
         if _mtime(paths.abbreviations_path(root, alias)) < (newest := _mtime(blocks, profile)):
             self.do(book, "abbreviations", ["abbreviations", "--book", alias], newest)
+        if _mtime(paths.navigation_path(root, alias)) < (newest := _mtime(blocks, profile, *answered, paths.stream_dir(root, alias) / "document.json")):
+            self.do(book, "navigation", ["navigation", "--book", alias], newest)
         compared = paths.readings_path(root, alias)
         if ocr.finished(read, {}) and _mtime(compared) < (newest := _mtime(blocks, profile, read / ocr.META)):
             self.do(book, "readings", ["readings", "--book", alias], newest)
@@ -1476,6 +1510,7 @@ class Service:
                     ("highlighted pages", paths.source_audit_dir(self.root, b.alias) / "index.html"),
                     ("OCR comparison", paths.readings_path(self.root, b.alias)),
                     ("abbreviations", paths.abbreviations_path(self.root, b.alias)),
+                    ("contents and index", paths.navigation_path(self.root, b.alias)),
                 ):
                     if path.exists():
                         links.append(f'<a href="{html.escape(path.relative_to(self.root).as_posix())}">{name}</a>')

@@ -436,3 +436,15 @@ def test_a_span_item_stands_only_for_its_own_span(tmp_path):
     found.tags.extend([tagstore.Tag(**base, span=(0, 5)), tagstore.Tag(**base, span=(7, 9))])
     items = tagstore.items(found)
     assert tagstore.unplaced(found, items[:1]) == {"rule-model": 1} and tagstore.unplaced(found, items) == {}
+
+
+def test_a_rule_part_or_tie_request_whose_answer_is_an_error_shows_its_blocks_to_no_one():
+    cal, x = rule_book()
+    for build, adapt, key in ((modelparts.build_requests, tagstore.from_parts_run, "parts"), (modelties.build_requests, tagstore.from_ties_run, "ties")):
+        requests = build(cal)
+        answered = [RawTagResult(request_id=r.request_id, prompt_version="v", model="m", payload={key: []}) for r in requests]
+        run, tags = adapt(cal, "r", "m", requests, answered)
+        assert run.shown == (x["a"].id, x["c"].id, x["d"].id) and tags == ()
+        failed = [a.model_copy(update={"error": "overloaded"}) for a in answered]
+        run, tags = adapt(cal, "r", "m", requests, failed)
+        assert run.shown == () and tags == ()
