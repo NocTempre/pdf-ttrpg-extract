@@ -206,6 +206,26 @@ def take_in(worker: Service, name: str, size: int, read: Callable[[int], bytes])
     return ""
 
 
+def _built(worker: Service, now: dict) -> tuple[int, int] | None:
+    """(books begun, books in the build) while a build runs: each book's first line in its log ("-- book: ...")."""
+    if now.get("book") != "_exports" or not now.get("books"):
+        return None
+    log = worker._log("_exports", now["stage"])
+    begun = sum(1 for line in log.read_text(encoding="utf-8", errors="replace").splitlines() if line.startswith("-- ")) if log.exists() else 0
+    return min(begun, len(now["books"])), len(now["books"])
+
+
+def _titled(build: dict, worker: Service) -> str:
+    """What a build is, in words."""
+    from .sorting import BUILDS, Recipe, describe
+
+    held = worker.settings_of(build)
+    try:
+        return describe(Recipe.of(held)) if held is not None else BUILDS.get(build["kind"], build["kind"])
+    except ValueError:
+        return "settings this program no longer takes"
+
+
 def _pages(worker: Service, now: dict) -> tuple[int, int] | None:
     """(pages read, pages in the book) while OCR runs."""
     if now.get("stage") != "ocr":
@@ -238,7 +258,13 @@ def state(worker: Service) -> dict:
         pages = _pages(worker, now)
     except (OSError, ValueError, KeyError):
         pages = None
-    from .sorting import BUILDS
+    try:
+        built = _built(worker, now)
+    except OSError:
+        built = None
+    from .sorting import BUILDS, HEADING_RULES, KINDS, PRESETS, READERS
+
+    waiting = [b["id"] for b in worker.builds if b["state"] == "waiting" and b["id"] != now.get("build")]
 
     chosen, looked = worker.settings, _all_steps(worker)
     for b in books:
@@ -254,10 +280,11 @@ def state(worker: Service) -> dict:
         "card": card(), "can_set": bool(chosen.panel_password), "book_limit_usd": chosen.book_limit_usd,
         "models": [{"model": ref, "name": name, "at": at, "in": p[0], "out": p[1], "plan": (c := held.get(connections.split(ref)[0])) is not None and c.kind == "claude-code"} for ref, name, at, p in models],
         "features": [{"name": f, "label": label, "model": chosen.model(f), "answered": worker.answers[f][0], "out": worker.answers[f][1]} for f, label in service.FEATURES.items()],
-        "versions": BUILDS, "builds": [{k: b[k] for k in ("id", "kind", "books", "state", "why", "files")} for b in reversed(worker.builds)],
-        "api": batches(worker), "hold": control.hold, "twins": [{"pdf": n, "book": a, "first": f} for n, a, f in worker.twins],
+        "versions": BUILDS, "builds": [{**{k: b[k] for k in ("id", "kind", "books", "state", "why", "files")}, "settings": worker.settings_of(b), "title": _titled(b, worker), "place": waiting.index(b["id"]) + 1 if b["id"] in waiting else None} for b in reversed(worker.builds)],
+        "recipes": {n: p.recipe.settings() for n, p in PRESETS.items()}, "saved": getattr(worker, "saved", {}), "choices": {"kinds": dict(KINDS), "readers": dict(READERS), "headings": dict(HEADING_RULES)},
+        "api": batches(worker), "hold": control.hold, "twins": [{"pdf": n, "book": a, "first": f, "how": h, "kept": n in control.kept_copies} for n, a, f, h in worker.twins],
         "paused": control.paused, "halt": worker.halt(), "away": [w for w in worker.away.values() if w],
-        "now": {"book": now["book"], "stage": now["stage"], "seconds": round(time.time() - now["since"]), "pages": pages} if now else None,
+        "now": {"book": now["book"], "stage": now["stage"], "seconds": round(time.time() - now["since"]), "pages": pages, "build": now.get("build"), "books": now.get("books"), "built": built} if now else None,
         "books": books, "held_usd": round(worker.purse.held(), 4), "limit_usd": worker.settings.limit_usd,
         "free_gb": round(disk.free / 1e9, 1), "disk_gb": round(disk.total / 1e9, 1),
         "lines": [[time.strftime("%H:%M:%S", time.localtime(t)), line] for t, line in list(worker.lines)[-60:]],
@@ -307,7 +334,10 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
             self.send_header("Content-Length", str(len(body) if body is not None else found.stat().st_size))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-cache")
-            if ending != ".pdf":  # a browser shows no PDF in a sandbox
+            if ending == ".html" and found.parent == paths.exports_dir(worker.root):
+                # A built TiddlyWiki runs its own scripts, in a sandbox of another origin than the page's, so it reaches neither the page's password nor its requests (D138).
+                self.send_header("Content-Security-Policy", "sandbox allow-scripts allow-popups allow-modals allow-downloads; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src 'self' data: blob:; font-src data:; frame-ancestors 'self'")
+            elif ending != ".pdf":  # a browser shows no PDF in a sandbox
                 self.send_header("Content-Security-Policy", "sandbox allow-popups allow-same-origin; default-src 'none'; frame-ancestors 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'")
             self.end_headers()
             if body is not None:
@@ -418,6 +448,11 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                     else:
                         worker.drop_run(books[0], step, run)
                     _steps[1] = None
+                elif asked["action"] in ("drop_copy", "keep_copy", "show_copy"):
+                    if not worker.settings.panel_password:
+                        raise ValueError("files are deleted here only when the settings give the page a password")
+                    name = str(asked.get("pdf", ""))
+                    worker.drop_copy(name) if asked["action"] == "drop_copy" else worker.keep_copy(name, asked["action"] == "keep_copy")
                 elif asked["action"] == "rename":
                     if "name" in asked:
                         worker.rename(books[0], str(asked["name"]))
@@ -430,8 +465,13 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                         raise ValueError("a step can be done again from here only when the settings give the page a password")
                     worker.again(str(asked.get("step", "")), books)
                     _steps[1] = None  # looked at again at once
+                elif asked["action"] == "save_settings":
+                    worker.save_settings(str(asked.get("name", "")), asked.get("settings"))
+                elif asked["action"] == "forget_settings":
+                    worker.forget_settings(str(asked.get("name", "")))
                 elif asked["action"] == "build":
-                    worker.build(str(asked.get("kind", "")), books, str(asked.get("name", "")))
+                    held = asked.get("settings")
+                    worker.build(str(asked.get("kind", "")), books, str(asked.get("name", "")), held if isinstance(held, dict) else None)
                 else:
                     worker.control.ask(str(asked["action"]), books if isinstance(books, list) else [None], {b.alias for b in list(worker.books) if b.alias})
                     if asked["action"] == "skip" and worker.now.get("book") in books:

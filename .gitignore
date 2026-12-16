@@ -8,5 +8,7 @@ __pycache__/
 # Book-derived data never enters git (see CLAUDE.md)
 /data/
 /out/
+# TiddlyWiki's own empty file, fetched by deploy/install.sh
+/vendor/
 *.pdf
 *.docling.json

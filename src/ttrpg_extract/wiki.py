@@ -269,6 +269,26 @@ def make(books: Sequence[Book], when: datetime | None = None) -> Made:
     return made
 
 
+STORE_AREA = '<div id="storeArea"'
+"""Where an empty TiddlyWiki (5.2 or later) ends its tiddler stores; a store put before it is read after the others."""
+
+EMPTY = "tiddlywiki-empty.html"
+"""The name TiddlyWiki's own empty file is kept under, in the program's `vendor` folder (`deploy/install.sh` fetches it)."""
+
+
+def as_html(made: Made, empty: str, title: str) -> str:
+    """One TiddlyWiki file to open in a browser (D138): TiddlyWiki's own empty
+    file, with the tiddlers in a store of their own before its store area,
+    the site's title, and the contents shown first. `<` is written `\\u003C`
+    in the store, as TiddlyWiki writes it, so no word of a book ends the script."""
+    at = empty.find(STORE_AREA)
+    if at < 0 or 'class="tiddlywiki-tiddler-store"' not in empty[:at]:
+        raise ValueError("not an empty TiddlyWiki of version 5.2 or later: it has no tiddler store before its store area")
+    own = [{"title": "$:/SiteTitle", "text": title}, {"title": "$:/SiteSubtitle", "text": "made from the books' own text"}, {"title": "$:/DefaultTiddlers", "text": f"[[{ROOT}]]"}]
+    data = json.dumps([*made.tiddlers, *own], ensure_ascii=False).replace("<", "\\u003C").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+    return empty[:at] + f'<script class="tiddlywiki-tiddler-store" type="application/json">{data}</script>\n' + empty[at:]
+
+
 def write(made: Made, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(made.tiddlers, ensure_ascii=False, indent=0), encoding="utf-8", newline="\n")

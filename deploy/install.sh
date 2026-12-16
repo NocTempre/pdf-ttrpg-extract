@@ -42,6 +42,18 @@ if "$home/.venv/bin/pip" show -q "$other" 2>/dev/null; then "$home/.venv/bin/pip
 # PyMuPDF asks for the processor's build of ONNX Runtime, for a part this tool does not use. Taken along, it would overwrite the card's.
 "$home/.venv/bin/pip" install -q --no-deps -c "$home/deploy/constraints.txt" pymupdf
 
+# The wiki build writes one TiddlyWiki file to open in a browser from TiddlyWiki's own empty file (BSD 3-clause), fetched once.
+mkdir -p "$home/vendor"
+[ -s "$home/vendor/tiddlywiki-empty.html" ] || "$home/.venv/bin/python" - "$home/vendor/tiddlywiki-empty.html" <<'PY' || echo "could not fetch TiddlyWiki's empty file: the wiki build writes its tiddlers file only" >&2
+import os, sys, urllib.request
+data = urllib.request.urlopen("https://tiddlywiki.com/empty.html", timeout=60).read()
+if b'class="tiddlywiki-tiddler-store"' not in data:
+    sys.exit("what came back is not an empty TiddlyWiki")
+with open(sys.argv[1] + ".part", "wb") as fh:
+    fh.write(data)
+os.replace(sys.argv[1] + ".part", sys.argv[1])
+PY
+
 mkdir -p "$data/inbox" "$data/data" "$etc"
 # Only the folders themselves: what is in a bind-mounted folder keeps its owner.
 chown ttrpg:ttrpg "$data/inbox" "$data/data" || echo "could not take $data: on the host, chown the bind-mounted folder to $((100000 + uid))" >&2

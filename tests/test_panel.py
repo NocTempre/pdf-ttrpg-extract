@@ -352,3 +352,27 @@ def test_the_installer_keeps_the_processors_onnx_runtime_away_from_the_cards():
     script = (Path(__file__).resolve().parents[1] / "deploy" / "install.sh").read_text(encoding="utf-8")
     lines = [x for x in script.splitlines() if "pip\" install" in x and not x.lstrip().startswith("#")]
     assert any("--no-deps" in x and "pymupdf" in x for x in lines) and not any("export" in x for x in lines)
+
+
+def test_a_built_wiki_runs_its_scripts_in_a_sandbox_of_its_own_and_other_files_run_none(place):  # noqa: F811
+    import base64
+
+    s, _ = two(place, panel_password="a word")
+    s.once()
+    made = paths.exports_dir(s.root)
+    made.mkdir()
+    (made / "lore-wiki.html").write_text("<html></html>")
+    (made / "lore-wiki.tiddlers.json").write_text("[]")
+    s.builds = [{"id": "lore-wiki", "kind": "wiki", "books": ["aaa"], "state": "done", "why": "", "files": ["lore-wiki.html", "lore-wiki.tiddlers.json"]}]
+    server = panel.start(s, 0, "127.0.0.1")
+    try:
+        def policy(path):
+            ask = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}{path}", None, {"Authorization": "Basic " + base64.b64encode(b"me:a word").decode()})
+            with urllib.request.urlopen(ask, timeout=10) as r:
+                return r.headers["Content-Security-Policy"]
+
+        wiki, plain = policy("/files/_exports/lore-wiki.html"), policy("/files/_exports/lore-wiki.tiddlers.json")
+        assert "allow-scripts" in wiki and "allow-same-origin" not in wiki and "connect-src" not in wiki and "default-src 'none'" in wiki
+        assert "allow-scripts" not in plain and "script-src" not in plain
+    finally:
+        server.shutdown()

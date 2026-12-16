@@ -120,3 +120,13 @@ def test_a_copy_that_fails_half_way_leaves_no_file_and_is_made_the_next_time(pla
     assert "No space left" in why and not [n for n in names(place / "out") if n.endswith((".part", "vorls.md"))]
     monkeypatch.setattr(folders.shutil, "copyfile", real)
     assert outward.send("vorls") == (5 - copied, "")
+
+
+def test_what_was_built_goes_out_and_each_build_record_stays(place):
+    book(place)
+    made = paths.exports_dir(place / "data")
+    for name in ("vaults.csv", "vaults.jsonl", "vaults.json", "lore-wiki.html", "lore-wiki.tiddlers.json", "lore-wiki.json"):
+        put(made / name, b"x")
+    outward = folders.Outward(place / "data", place / "out", place / "data" / "_service" / "sent.json")
+    assert outward.send(None) == (5, "")
+    assert [n for n in names(place / "out") if n.startswith("_exports/")] == ["_exports/lore-wiki.html", "_exports/lore-wiki.tiddlers.json", "_exports/vaults.csv", "_exports/vaults.jsonl"]

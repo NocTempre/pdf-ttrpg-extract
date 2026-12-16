@@ -22,6 +22,7 @@ class Commands:
 
     def __call__(self, book, stage, arguments):
         self.calls.append((book, stage))
+        self.given = list(arguments)
         assert all(isinstance(a, str) for a in arguments)
         log = self.root / service.HOME / "logs" / book / f"{stage}.txt"
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -524,7 +525,7 @@ def test_a_second_copy_is_refused_and_said_and_hashed_once(place, monkeypatch):
     put(place, "sub/B.pdf", b"%PDF one")
     s, c = make(place)
     s.once()
-    assert [b.alias for b in s.books] == ["a"] and s.twins == [("sub/B.pdf", "a", "A.pdf")] and "sub/B.pdf is the same file as A.pdf" in (s.root / "index.html").read_text(encoding="utf-8")
+    assert [b.alias for b in s.books] == ["a"] and s.twins == [("sub/B.pdf", "a", "A.pdf", "copy")] and "sub/B.pdf is the same file as A.pdf" in (s.root / "index.html").read_text(encoding="utf-8")
     monkeypatch.setattr(service, "_sha", lambda path: 1 / 0)
     s.once()
     assert len(s.twins) == 1 and len(s.books) == 1
@@ -594,3 +595,190 @@ def test_two_books_of_one_name_make_two_builds_and_each_is_built_again_in_its_ow
     s.build("wiki", ["bbb"], second[: -len("-wiki")])
     s.build("wiki", ["aaa"], first[: -len("-wiki")])
     assert sorted(b["id"] for b in s.builds) == sorted([first, second]) and len(s.builds) == 2
+
+
+def stamped(stamp: str, revised: bool = False, pages: int = 6) -> bytes:
+    """A real PDF of a few pages, each with a purchaser's line and words of its own."""
+    pymupdf = pytest.importorskip("pymupdf")
+    doc = pymupdf.open()
+    for i in range(1, pages + 1):
+        page = doc.new_page()
+        page.insert_text((72, 40), stamp)
+        words = "The vorl hides in the fourth wall" if revised and i == 2 else "The vorl hides in the third wall"
+        for line in range(6):
+            page.insert_text((72, 100 + 20 * line), f"{words}, page {i}, line {line}.")
+    return doc.tobytes()
+
+
+def test_a_copy_with_another_watermark_is_the_same_book_and_either_copy_can_be_deleted(place):
+    os = __import__("os")
+    (place / "books-in" / "sub").mkdir(parents=True)
+    for name, data in (("sub/Vorls.pdf", stamped("Sold to A. Reader #1")), ("Vorls again.pdf", stamped("Sold to B. Other #2")), ("Vorls twin.pdf", None)):
+        (place / "books-in" / name).write_bytes(data if data is not None else (place / "books-in" / "sub" / "Vorls.pdf").read_bytes())
+        os.utime(place / "books-in" / name, (1e9, 1e9))
+    (place / "books-in" / "Vorls revised.pdf").write_bytes(stamped("Sold to A. Reader #1", revised=True))
+    os.utime(place / "books-in" / "Vorls revised.pdf", (1e9, 1e9))
+    s, _ = make(place, folder_in=place / "books-in", panel_password="w")
+    s.once()
+    twins = {t[0]: t for t in s.twins}
+    assert [b.alias for b in s.books if b.alias] == ["vorls", "vorls-revised"]
+    assert twins["Vorls again.pdf"][1:] == ("vorls", "sub/Vorls.pdf", "watermark") and twins["Vorls twin.pdf"][3] == "copy"
+    assert "another version of Vorls: 1 of 6 pages differ" in next(b for b in s.books if b.alias == "vorls-revised").notes
+    s.keep_copy("Vorls twin.pdf")
+    assert "Vorls twin.pdf" in s.control.kept_copies
+    with pytest.raises(ValueError):
+        s.drop_copy("sub/Vorls.pdf")  # the book's own file is no refused copy
+    s.drop_copy("Vorls again.pdf")
+    s.drop_copy("Vorls twin.pdf")
+    assert not (place / "in" / "Vorls again.pdf").exists() and not (place / "books-in" / "Vorls again.pdf").exists()
+    assert not (place / "books-in" / "Vorls twin.pdf").exists() and "Vorls twin.pdf" not in s.control.kept_copies
+    assert (place / "books-in" / "sub" / "Vorls.pdf").exists() and (place / "in" / "sub" / "Vorls.pdf").exists()
+    s.once()
+    assert s.twins == [] and [b.alias for b in s.books if b.alias] == ["vorls", "vorls-revised"]
+
+
+def test_a_copy_is_not_deleted_when_it_is_no_longer_the_same(place):
+    put(place, "Aaa.pdf", b"%PDF one")
+    put(place, "Bbb.pdf", b"%PDF one")
+    s, _ = make(place)
+    s.once()
+    assert [t[0] for t in s.twins] == ["Bbb.pdf"]
+    (place / "in" / "Bbb.pdf").write_bytes(b"%PDF two")
+    with pytest.raises(ValueError, match="no longer the same"):
+        s.drop_copy("Bbb.pdf")
+    assert (place / "in" / "Bbb.pdf").exists()
+
+
+def test_the_book_is_its_registered_file_whichever_comes_first_in_the_folder(place):
+    put(place, "b/Vorls.pdf", b"%PDF one")
+    s, _ = make(place)
+    s.once()
+    put(place, "a/Vorls.pdf", b"%PDF one")
+    s.once()
+    assert [b.pdf.relative_to(place / "in").as_posix() for b in s.books] == ["b/Vorls.pdf"] and [t[0] for t in s.twins] == ["a/Vorls.pdf"]
+
+
+def test_a_build_is_the_running_step_and_says_which_book_of_how_many_it_is_on(place):
+    from ttrpg_extract import panel
+
+    put(place, "Aaa.pdf", b"%PDF a")
+    put(place, "Bbb.pdf", b"%PDF b")
+    s, c = make(place)
+    s.once()
+    s.build("wiki", ["aaa", "bbb"], "Lore")
+    s.build("wiki", ["bbb"], "Bee")
+    assert [(b["id"], b["place"]) for b in panel.state(s)["builds"]] == [("bee-wiki", 2), ("lore-wiki", 1)]
+    seen = []
+
+    def wiki(book):
+        log = s._log("_exports", "wiki")
+        log.write_text("-- aaa: read\n-- bbb: read\n" if s.now["build"] == "lore-wiki" else "", encoding="utf-8")
+        seen.append(panel.state(s)["now"])
+        store.write_json(paths.exports_dir(s.root) / f"{s.now['build']}.json", {"files": [], "books": {}, "checks_clean": True})
+
+    c._wiki = wiki
+    s.once()
+    assert [(n["build"], n["built"], n["books"]) for n in seen] == [("lore-wiki", (2, 2), ["aaa", "bbb"]), ("bee-wiki", (0, 1), ["bbb"])]
+    assert s.now == {} and all(b["place"] is None for b in panel.state(s)["builds"])
+
+
+def test_a_build_by_its_own_settings_is_held_with_them_and_built_again_by_them(place):
+    import re
+
+    from ttrpg_extract import sorting
+
+    put(place, "Aaa.pdf", b"%PDF a")
+    s, c = make(place)
+    s.once()
+    s.build("custom", ["aaa"], "Secrets", {"kinds": ["lore"], "readers": ["judge", "spoiler"]})
+    one = s.builds[-1]
+    assert one["id"] == "secrets-custom" and one["kind"] == "custom" and one["settings"]["readers"] == ["judge", "spoiler"] and one["settings"]["headings"] == "printed"
+    s.build("custom", ["aaa"], "Secrets", sorting.PRESETS["srd"].recipe.settings())
+    assert s.builds[-1]["id"] == "secrets-srd" and s.builds[-1]["kind"] == "srd", "the SRD's settings are the SRD"
+    s.build("custom", ["aaa"], "Secrets", {"kinds": ["rule"], "readers": ["anyone"]})
+    assert re.fullmatch(r"secrets-[0-9a-f]{6}-custom", s.builds[-1]["id"]), "one name and other settings: a place of its own"
+    s.build("custom", ["aaa"], "Secrets", {"kinds": ["lore"], "readers": ["judge", "spoiler"]})
+    assert [b["id"] for b in s.builds] == ["secrets-srd", s.builds[1]["id"], "secrets-custom"], "built again in its own place"
+    old = {"id": "old-player", "kind": "player", "books": ["aaa"], "state": "done", "why": "", "files": []}
+    assert s.settings_of(old) == sorting.PRESETS["player"].recipe.settings() and s.settings_of({**old, "kind": "wiki"}) is None
+    for bad in ({"kinds": ["rule"], "readers": ["anyone"], "unread": True}, {"kinds": []}, None):
+        with pytest.raises(ValueError):
+            s.build("custom", ["aaa"], "X", bad)
+    run = paths.book_dir(s.root, "aaa") / "sort" / "v" / "r"
+    run.mkdir(parents=True)
+    (run / "raw.jsonl").write_text("", encoding="utf-8")
+    sent = {}
+
+    def export(book):
+        name = c.given[c.given.index("--name") + 1]
+        sent[name] = c.given
+        store.write_json(paths.exports_dir(s.root) / f"{name}.json", {"files": [], "books": {}, "checks_clean": True})
+
+    c._export = export
+    s.once()
+    assert all(b["state"] == "done" for b in s.builds) and len(sent) == 3
+    held = sent["secrets-custom"]
+    assert held[held.index("--kind") + 1] == "custom" and json.loads(held[held.index("--settings") + 1]) == s.builds[-1]["settings"]
+    assert "--settings" not in sent["secrets-srd"] and sent["secrets-srd"][sent["secrets-srd"].index("--kind") + 1] == "srd"
+
+
+def test_rule_snips_wait_for_the_tag_store_and_are_built_with_no_settings(place):
+    put(place, "Aaa.pdf", b"%PDF a")
+    s, c = make(place)
+    s.once()
+    s.build("snips", ["aaa"], "Vaults", {"kinds": ["rule"], "readers": ["anyone"]})
+    one = s.builds[-1]
+    assert one["id"] == "vaults-snips" and one["settings"] is None and "tag store" in s.unsorted("aaa", "snips")
+    sent = []
+
+    def snips(book):
+        sent.append(c.given)
+        store.write_json(paths.exports_dir(s.root) / "vaults-snips.json", {"files": ["vaults-snips.csv"], "books": {}, "checks_clean": True})
+
+    c._snips = snips
+    s.once()
+    assert not sent and one["state"] == "waiting" and "tag store" in one["why"]
+    home = paths.tagstore_dir(s.root, "aaa")
+    home.mkdir(parents=True)
+    (home / "tags.jsonl").write_text("", encoding="utf-8")
+    s.once()
+    assert sent == [["snips", "--book", "aaa", "--name", "vaults-snips"]] and s.builds[-1]["state"] == "done"
+
+
+def test_a_redacted_build_waits_for_a_stored_redaction_and_says_so(place):
+    from ttrpg_extract import sorting
+
+    put(place, "Aaa.pdf", b"%PDF a")
+    s, c = make(place)
+    s.once()
+    settings = {**sorting.PRESETS["srd"].recipe.settings(), "redact": True}
+    assert s.unsorted("aaa", "custom", settings).startswith("it has no stored redaction")
+    home = paths.srd_redactions_dir(s.root, "aaa")
+    home.mkdir(parents=True)
+    (home / "names.json").write_text("{}", encoding="utf-8")
+    assert not s.unsorted("aaa", "custom", settings).startswith("it has no stored redaction")
+    assert not s.unsorted("aaa", "srd").startswith("it has no stored redaction")
+
+
+def test_a_build_whose_checks_find_something_is_done_with_its_files_and_says_so(place):
+    from ttrpg_extract import sorting
+
+    put(place, "Aaa.pdf", b"%PDF a")
+    s, c = make(place)
+    s.once()
+    for there in (paths.book_dir(s.root, "aaa") / "sort" / "v" / "m" / "raw.jsonl", paths.srd_redactions_dir(s.root, "aaa") / "names.json"):
+        there.parent.mkdir(parents=True, exist_ok=True)
+        there.write_text("{}", encoding="utf-8")
+    s.build("custom", ["aaa"], "Named out", {**sorting.PRESETS["srd"].recipe.settings(), "redact": True})
+    asked = []
+
+    def run(book, stage, arguments):
+        asked.append(list(arguments))
+        store.write_json(paths.exports_dir(s.root) / "named-out-custom.json", {"files": ["named-out-custom.md"], "books": {"aaa": {}}, "checks_clean": False})
+        return service.EXIT_GATE
+
+    s.run = run
+    s._build()
+    one = s.builds[-1]
+    assert asked and "--settings" in asked[0] and '"redact": true' in asked[0][asked[0].index("--settings") + 1]
+    assert one["state"] == "done" and one["files"] == ["named-out-custom.md"] and one["why"].startswith("a check found something")

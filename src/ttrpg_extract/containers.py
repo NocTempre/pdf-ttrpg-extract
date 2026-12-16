@@ -110,6 +110,23 @@ def children(found: Sequence[Container]) -> dict[str, tuple[str, ...]]:
     return {cid: tuple(ids) for cid, ids in out.items()}
 
 
+def headings_over(cal: Calibration, found: Sequence[Container] | None = None) -> dict[str, tuple[str, ...]]:
+    """Each block's headings, outermost first: the first line of the heading
+    of its container and of each container above that one. A heading is
+    under itself."""
+    found = contain(cal) if found is None else found
+    by_id = {c.container_id: c for c in found}
+    over: dict[str, tuple[str, ...]] = {}
+    for c in found:
+        path, at = [], c
+        while at is not None:
+            if at.heading_id and at.heading_id in cal.by_id:
+                path.append(" ".join(cal.by_id[at.heading_id].text.split("\n")[0].split()))
+            at = by_id.get(at.parent_id) if at.parent_id else None
+        over[c.container_id] = tuple(reversed(path))
+    return {block: over.get(cid, ()) for block, cid in by_block(found).items()}
+
+
 def by_block(found: Sequence[Container]) -> dict[str, str]:
     """Block id -> the container it is in. A heading is in the container it
     opens."""

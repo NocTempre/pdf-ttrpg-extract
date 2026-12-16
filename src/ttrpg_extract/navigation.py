@@ -28,6 +28,7 @@ is written under the data directory; `render` reports counts and ids only.
 
 from __future__ import annotations
 
+import bisect
 import json
 import re
 from collections import Counter, defaultdict
@@ -351,6 +352,92 @@ def make(cal: Calibration, stream: Path | None, unread: Mapping[str, str] | None
         "headings_not_named": [h for h in flow_heads if h not in named],
         "index_dropped": dict(dropped),
     }
+
+
+def sections(cal: Calibration, made: Mapping | None, bookmarks: Sequence[Mapping] | None = None) -> dict[str, tuple[str, ...]]:
+    """Each block of the flow's bookmark titles, outermost first (D142).
+
+    `bookmarks` are the PDF's own, every one in the book's order (the
+    stream's `document.json`); without them, those of the contents record,
+    where two of one title on one page are one. A bookmark starts at the
+    heading the contents record matched to it (by its title and page), or,
+    when none was, on its page at the first heading after the bookmark
+    before it, else where that one starts or at the page's first block. A
+    book may keep lists beside its outline (its tables, its classes, A to
+    Z) whose bookmarks point back into the chapters: only the longest run of
+    bookmarks, in the book's order, whose places never go back is read as
+    the outline, and a bookmark out of it gives no section. A bookmark holds
+    the flow from its start to the next one of its level or a higher one (a
+    smaller number). A book with no bookmark gives none. The layout's
+    containers nest one level only; the bookmarks nest as the book's makers
+    set them."""
+    rows = [r for r in (made or {}).get("contents", ()) if r.get("source") == "bookmark"]
+    matched = {(key(str(r.get("title", ""))), r.get("page")): r["heading"] for r in rows if r.get("heading") in cal.by_id}
+    marks = [(m.get("level"), title(str(m.get("title", ""))), m.get("page")) for m in bookmarks] if bookmarks is not None else [
+        (r.get("level"), str(r.get("title", "")), r.get("page")) for r in rows]
+    flow = list(cal.flow)
+    where = {b.id: i for i, b in enumerate(flow)}
+    first: dict[int, int] = {}
+    for i, block in enumerate(flow):
+        first.setdefault(block.spans[0].page, i)
+    placed: list[tuple[int, int, str, int]] = []  # (order, level, title, place in the flow)
+    last = -1
+    for n, (level, words, page) in enumerate(marks):
+        if not isinstance(level, int):
+            continue
+        heading = matched.get((key(words), page))
+        if heading in where:
+            at = where[heading]
+        elif page in first:
+            at = max(first[page], last)
+            at = next((i for i in range(at + 1, len(flow)) if flow[i].spans[0].page == page and cal.kind(flow[i]) in HEADING_KINDS),
+                      at if flow[at].spans[0].page == page else first[page])
+        else:
+            continue
+        last = at
+        placed.append((n, level, " ".join(words.split()), at))
+    starts: dict[int, list[tuple[int, int, str]]] = defaultdict(list)
+    for n, level, words, at in _forward(placed):
+        starts[at].append((level, n, words))
+    if not starts:
+        return {}
+    out: dict[str, tuple[str, ...]] = {}
+    held: list[tuple[int, str]] = []
+    for i, block in enumerate(flow):
+        for level, _, words in sorted(starts.get(i, ())):
+            while held and held[-1][0] >= level:
+                held.pop()
+            held.append((level, words))
+        out[block.id] = tuple(w for _, w in held)
+    return out
+
+
+def _forward(placed: Sequence[tuple[int, int, str, int]]) -> list[tuple[int, int, str, int]]:
+    """The longest run of `placed`, in its order, whose places (the last
+    item) never go back; of runs as long, the one the earliest places end."""
+    tails: list[int] = []
+    ends: list[int] = []
+    back: list[int | None] = []
+    for i, item in enumerate(placed):
+        k = bisect.bisect_right(tails, item[3])
+        back.append(ends[k - 1] if k else None)
+        if k == len(tails):
+            tails.append(item[3])
+            ends.append(i)
+        else:
+            tails[k], ends[k] = item[3], i
+    run, i = [], ends[-1] if ends else None
+    while i is not None:
+        run.append(placed[i])
+        i = back[i]
+    return run[::-1]
+
+
+def bookmarks_of(stream: Path) -> list[dict] | None:
+    """The PDF's bookmarks in the book's order, from the stream's document
+    record; None when the book has no stream."""
+    found = stream / "document.json"
+    return list(json.loads(found.read_text(encoding="utf-8")).get("bookmarks", ())) if found.is_file() else None
 
 
 def render(made: Mapping) -> str:

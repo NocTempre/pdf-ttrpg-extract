@@ -13,7 +13,7 @@ import pytest
 
 from test_service import MODEL, make, place, put  # noqa: F401
 from test_views import book
-from ttrpg_extract import panel, paths, service
+from ttrpg_extract import panel, paths, service, store
 
 sync_api = pytest.importorskip("playwright.sync_api")
 WORD = "sk-vorl-0123456789abcdef"
@@ -301,3 +301,103 @@ def test_the_books_picked_for_a_build_are_listed_by_name_and_put_in_order_by_arr
     page.click("#bgo")
     sync_api.expect(page.locator("#bsaid")).to_contain_text("Asked for")
     assert s.builds[-1]["books"] == ["bbb", "aaa"] and s.builds[-1]["id"] == "bbb-aaa-" + s.builds[-1]["kind"]
+
+
+def test_a_second_copy_is_deleted_or_kept_from_the_page(opened):
+    s, _, page = opened
+    put(s.inbox.parent, "copies/Aaa.pdf", b"%PDF one")
+    put(s.inbox.parent, "copies/Bbb.pdf", b"%PDF two")
+    s.once()
+    page.reload()
+    page.on("dialog", lambda d: d.accept())
+    sync_api.expect(page.locator("#warn")).to_contain_text("Refused: copies/Aaa.pdf is the same file as Aaa.pdf (Aaa)")
+    page.click('[aria-label="Delete copies/Aaa.pdf"]')
+    sync_api.expect(page.locator("#warn")).not_to_contain_text("copies/Aaa.pdf")
+    assert not (s.inbox / "copies" / "Aaa.pdf").exists() and (s.inbox / "Aaa.pdf").exists()
+    page.click('[aria-label="Keep copies/Bbb.pdf"]')
+    sync_api.expect(page.locator("#warn")).to_contain_text("1 second copies are kept as you asked")
+    assert s.control.kept_copies == {"copies/Bbb.pdf"} and (s.inbox / "copies" / "Bbb.pdf").exists()
+
+
+def test_a_build_is_made_by_settings_a_preset_fills_and_build_again_sends_them_back(opened):
+    s, _, page = opened
+    page.get_by_role("tab", name="Build").click()
+    box = lambda name: page.locator(f'#bset input[data-key][value="{name}"]')  # noqa: E731
+    sync_api.expect(page.locator('#kinds input[value="player"]')).to_be_checked()
+    sync_api.expect(box("lore")).to_be_checked()
+    sync_api.expect(box("front")).not_to_be_checked()
+    sync_api.expect(box("judge")).not_to_be_checked()
+    sync_api.expect(page.locator("#bf-unread")).to_be_disabled()
+    box("judge").check()
+    box("spoiler").check()
+    sync_api.expect(page.locator('#kinds input[value="custom"]')).to_be_checked()
+    sync_api.expect(page.locator("#bf-unread")).to_be_enabled()
+    page.locator('#kinds input[value="srd"]').check()
+    sync_api.expect(box("lore")).not_to_be_checked()
+    sync_api.expect(page.locator("#bf-unread")).to_be_checked()
+    page.check("#bf-redact")
+    sync_api.expect(page.locator('#kinds input[value="custom"]')).to_be_checked()
+    page.uncheck("#bf-redact")
+    sync_api.expect(page.locator('#kinds input[value="srd"]')).to_be_checked()
+    page.fill("#bsubj", " fighter ,  grey   vorls,fighter")
+    page.locator("#bsubj").dispatch_event("change")
+    sync_api.expect(page.locator('#kinds input[value="custom"]')).to_be_checked()
+    page.fill("#bsubj", "")
+    page.locator("#bsubj").dispatch_event("change")
+    sync_api.expect(page.locator('#kinds input[value="srd"]')).to_be_checked()
+    page.fill("#bsubj", " fighter ,  grey   vorls,fighter")
+    page.locator("#bsubj").dispatch_event("change")
+    box("lore").check()
+    sync_api.expect(page.locator('#kinds input[value="custom"]')).to_be_checked()
+    page.get_by_role("checkbox", name="Aaa").check()
+    page.fill("#bname", "Lore rules")
+    page.click("#bgo")
+    sync_api.expect(page.locator("#bsaid")).to_contain_text("Asked for")
+    made = s.builds[-1]
+    assert made["id"] == "lore-rules-custom" and made["settings"]["kinds"] == ["lore", "rule"] and made["settings"]["unread"] is True
+    assert made["settings"]["subjects"] == ["fighter", "grey vorls"]
+    sync_api.expect(page.locator("#builds")).to_contain_text("Own settings: rule, lore, for every reader, with what no answer covers; only under headings naming fighter, grey vorls")
+    s.builds = [dict(made)]
+    page.reload()  # the form is the player version's again: Build again sends the row's settings, not the form's
+    page.get_by_role("tab", name="Build").click()
+    page.get_by_role("button", name="Build again").click()
+    sync_api.expect(page.locator("#bsaid")).to_contain_text("Asked for")
+    assert [b["id"] for b in s.builds] == ["lore-rules-custom"] and s.builds[0]["settings"] == made["settings"]
+
+
+def test_settings_are_saved_under_a_name_picked_again_and_forgotten(opened):
+    s, _, page = opened
+    page.get_by_role("tab", name="Build").click()
+    page.locator('#kinds input[value="srd"]').check()
+    page.fill("#bsubj", "fighter")
+    page.locator("#bsubj").dispatch_event("change")
+    page.fill("#bsavename", "  Fighter   SRD ")
+    page.click("#bsave")
+    sync_api.expect(page.locator('#bsaved option[value="Fighter SRD"]')).to_have_count(1)
+    assert s.saved["Fighter SRD"]["subjects"] == ["fighter"] and s.saved["Fighter SRD"]["kinds"] == ["rule"]
+    page.locator('#kinds input[value="player"]').check()
+    sync_api.expect(page.locator("#bsubj")).to_have_value("")
+    page.select_option("#bsaved", "Fighter SRD")
+    sync_api.expect(page.locator('#kinds input[value="custom"]')).to_be_checked()
+    sync_api.expect(page.locator("#bsubj")).to_have_value("fighter")
+    page.fill("#bsavename", "")
+    page.click("#bsave")
+    sync_api.expect(page.locator("#bsaid")).to_contain_text("1 to 60 characters")
+    page.select_option("#bsaved", "Fighter SRD")
+    page.click("#bforget")
+    sync_api.expect(page.locator('#bsaved option[value="Fighter SRD"]')).to_have_count(0)
+    assert "Fighter SRD" not in s.saved and store.read_json(s.saved_path) == {}
+
+
+def test_a_built_wiki_in_its_sandbox_shows_a_picture_that_stands_beside_the_books(opened):
+    s, _, page = opened
+    made = paths.exports_dir(s.root)
+    made.mkdir(parents=True, exist_ok=True)
+    (made / "pic-wiki.html").write_text('<!doctype html><img id="pic" src="../aaa/source/assets/pictures/2.png">', encoding="utf-8")
+    there = paths.source_dir(s.root, "aaa") / "assets" / "pictures" / "2.png"
+    there.parent.mkdir(parents=True, exist_ok=True)
+    there.write_bytes(picture())
+    s.builds = [*s.builds, {"id": "pic-wiki", "kind": "wiki", "books": ["aaa"], "state": "done", "why": "", "files": ["pic-wiki.html"]}]
+    page.goto(page.url.split("#")[0].rstrip("/") + "/files/_exports/pic-wiki.html")
+    page.wait_for_function("document.getElementById('pic').complete")
+    assert page.evaluate("document.getElementById('pic').naturalWidth") > 0, "a sandbox has no origin of its own: its pictures are named by the page's address (D138)"

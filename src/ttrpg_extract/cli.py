@@ -8,6 +8,7 @@ repository. Console output is structural: ids, counts, and short snippets.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -34,6 +35,37 @@ AUDIT_JPEG = 80
 
 def _say(text: str = "") -> None:
     sys.stdout.write(text + "\n")
+
+
+def _navigation(root: Path, book: str, cal: Calibration) -> dict | None:
+    """The book's navigation record, or None when it has none or it was made from another extraction."""
+    found = paths.navigation_path(root, book)
+    nav = store.read_json(found) if found.exists() else None
+    return nav if isinstance(nav, dict) and nav.get("extraction") == cal.book.extraction_id else None
+
+
+def _notes_after(texts: list[Path]) -> list[str]:
+    """Each file's text, its footnotes numbered on from the files before it,
+    so the files joined hold each footnote once."""
+    out, before = [], 0
+    for path in texts:
+        text, most = path.read_text(encoding="utf-8").strip(), 0
+
+        def on(match: re.Match) -> str:
+            nonlocal most
+            most = max(most, int(match.group(1)))
+            return f"[^{int(match.group(1)) + before}]"
+
+        out.append(re.sub(r"(?<!\\)\[\^(\d+)\]", on, text))
+        before += most
+    return out
+
+
+def _sections(root: Path, book: str, cal: Calibration) -> dict[str, tuple[str, ...]]:
+    """Each block's bookmark titles, outermost first (`navigation.sections`), from the PDF's own bookmarks."""
+    from . import navigation
+
+    return navigation.sections(cal, _navigation(root, book, cal), navigation.bookmarks_of(paths.stream_dir(root, book)))
 
 
 def _calibration(root: Path, book: str) -> Calibration:
@@ -742,12 +774,19 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
     checks one; several are then put one after the other under one name."""
     import shutil
 
-    from . import naming, sorting, srd
+    from . import naming, navigation, sorting, srd, srdmd
 
     try:
         import pymupdf
     except ImportError:
         pymupdf = None
+    try:  # the settings, from a preset's name or given whole (D140)
+        recipe = sorting.Recipe.of(json.loads(args.settings)) if args.settings else sorting.recipe_of(args.kind)
+    except (ValueError, TypeError) as error:
+        _say(f"REFUSED: {error}{'; --kind custom is given with --settings' if args.kind == sorting.CUSTOM and not args.settings else ''}; nothing was written")
+        return EXIT_REFUSED
+    args.kind = sorting.preset_of(recipe)
+    suffix = args.kind if args.kind != sorting.CUSTOM else f"custom-{hashlib.sha256(json.dumps(recipe.settings(), sort_keys=True).encode()).hexdigest()[:6]}"
     books = list(dict.fromkeys([args.book, *(args.more or ())]))
     ready = []
     for book in books:  # all of them are looked at before anything is written
@@ -756,7 +795,7 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
             return EXIT_REFUSED
         cal = _calibration(root, book)
         found, run = sorting.stored(root, cal)
-        readings, why = _srd_readings(root, book, cal) if args.kind == "srd" else ([], "")
+        readings, why = _srd_readings(root, book, cal) if recipe.labels else ([], "")
         inks, no_inks = _symbol_inks(root, book, cal)
         if readings is None or inks is None:
             _say(f"REFUSED: {book}: {why if readings is None else no_inks}; nothing was written")
@@ -764,29 +803,42 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
         if found is None and not readings:
             _say(f"REFUSED: {book}: {run}; nothing was written")
             return EXIT_REFUSED
-        ready.append((book, cal, found, run, readings, inks))
+        redactions = None
+        if recipe.redact:
+            redactions, said = _srd_redactions(root, book, cal)
+            if not redactions:
+                _say(f"REFUSED: {book}: {said if redactions is None else 'it has no stored redaction (srd-redact stores one)'}; nothing was written")
+                return EXIT_REFUSED
+        ready.append((book, cal, found, run, readings, inks, redactions))
     out, name = paths.exports_dir(root), args.name or f"{'-'.join(books)[:60]}-{args.kind}"
     if name != Path(name).name or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
         _say("REFUSED: a name holds small letters, figures and hyphens only")
         return EXIT_REFUSED
     out.mkdir(parents=True, exist_ok=True)
-    counted, worst, texts, sheets = {}, EXIT_OK, [], []
-    for book, cal, found, run, readings, inks in ready:
+    counted, worst, texts, sheets, notes = {}, EXIT_OK, [], [], 0
+    for book, cal, found, run, readings, inks, redactions in ready:
         _say(f"-- {book}: {args.kind}, by {run if found is not None else 'stored readings only'}")
         unread, _note = _outline_unread(root, book, cal, None)
-        made = sorting.cut(cal, found, args.kind, readings)
+        made = sorting.cut(cal, found, recipe, readings, _sections(root, book, cal) if recipe.subjects else None)
         comp = srd.compose(cal, unread or {}, made.cut, inks)
         _say(srd.render_composition(comp))
         printed, mended = len(comp.nodes), srd.mend(cal, comp)
-        comp, one = mended.comp, argparse.Namespace(**{**vars(args), "book": book, "columns": 1, "examples_stay": args.kind == "player"})
+        comp, one = mended.comp, argparse.Namespace(**{**vars(args), "book": book, "columns": 1, "examples_stay": "example" in recipe.kinds})
         counted[book] = {"run": run if found is not None else None, "flow": comp.flow, "printed": printed, "left_out": dict(Counter(comp.left_out.values()).most_common()), "stale": made.stale}
         if not comp.nodes:
             _say(f"{book}: nothing is left to print in this version")
             continue
-        folios, title, file = {p: cal.folio(p) for p in {n.page for n in comp.nodes}}, f"{naming.labelled(root, book)}: {sorting.VERSIONS[args.kind]}", f"{book}-{args.kind}"
-        codes = [_srd_markdown(one, root, cal, comp, mended, made, printed, file, title, folios)]
+        folios, title, file = {p: cal.folio(p) for p in {n.page for n in comp.nodes}}, f"{naming.labelled(root, book)}: {sorting.describe(recipe)}", f"{book}-{suffix}"
+        applied = None
+        if redactions:  # a rewording is printed only with its footnote, which the Markdown file alone has (D144)
+            from . import srdredact
+
+            applied = srdredact.apply(comp, redactions)
+            comp = applied.comp
+            notes += len(applied.notes)
+        codes = [_srd_markdown(one, root, cal, comp, mended, made, printed, file, title, folios, applied)]
         texts.append(paths.srd_dir(root, book) / f"{file}.md")
-        if pymupdf is not None:
+        if pymupdf is not None and not recipe.redact:
             codes.append(_srd_pdf(one, root, cal, comp, mended, made, printed, file, title, folios))
             sheets.append((book, paths.srd_dir(root, book) / f"{file}.pdf"))
         counted[book]["checks_clean"] = max(codes) == EXIT_OK
@@ -794,8 +846,11 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
     if not texts:
         _say("REFUSED: no book has anything to print in this version")
         return EXIT_REFUSED
-    (out / f"{name}.md").write_text("\n\n".join(p.read_text(encoding="utf-8").strip() for p in texts) + "\n", encoding="utf-8")
+    (out / f"{name}.md").write_text("\n\n".join(_notes_after(texts)) + "\n", encoding="utf-8")
     files = [f"{name}.md"]
+    if recipe.redact and len(srdmd.notes(out / f"{name}.md")) != notes:
+        _say(f"GATE: the joined file holds {len(srdmd.notes(out / f'{name}.md'))} footnote(s) of {notes} made")
+        worst = max(worst, EXIT_GATE)
     if len(sheets) == 1:
         shutil.copyfile(sheets[0][1], out / f"{name}.pdf")
     elif sheets:
@@ -808,7 +863,7 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
             whole.set_toc(marks)
             whole.save(out / f"{name}.pdf", garbage=3, deflate=True)
     files += [f"{name}.pdf"] if sheets else []
-    store.write_json(out / f"{name}.json", {"kind": args.kind, "books": counted, "files": files, "checks_clean": worst == EXIT_OK})
+    store.write_json(out / f"{name}.json", {"kind": args.kind, "settings": recipe.settings(), "books": counted, "files": files, "checks_clean": worst == EXIT_OK})
     _say(f"export written: {', '.join(str(out / f) for f in files)}")
     return worst
 
@@ -833,6 +888,7 @@ def cmd_wiki(args: argparse.Namespace, root: Path) -> int:
         nav = store.read_json(found) if found.exists() else None
         if nav is not None and nav.get("extraction") != cal.book.extraction_id:
             nav = None
+        _say(f"-- {book}: read")
         ready.append(wiki.Book(book, naming.labelled(root, book), cal, entries, written.parent, nav))
     out, name = paths.exports_dir(root), args.name or f"{'-'.join(books)[:60]}-wiki"
     if name != Path(name).name or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
@@ -841,8 +897,53 @@ def cmd_wiki(args: argparse.Namespace, root: Path) -> int:
     made = wiki.make(ready)
     wiki.write(made, out / f"{name}.tiddlers.json")
     _say(wiki.render(made, ready))
-    store.write_json(out / f"{name}.json", {"kind": "wiki", "books": {b.alias: {"index": bool((b.navigation or {}).get("index"))} for b in ready}, "files": [f"{name}.tiddlers.json"], "checks_clean": True, **dict(made.counts)})
-    _say(f"wiki written: {out / f'{name}.tiddlers.json'}; import it into a TiddlyWiki")
+    files, empty = [f"{name}.tiddlers.json"], Path(args.empty) if args.empty else paths.REPO_ROOT / "vendor" / wiki.EMPTY
+    if empty.is_file():
+        try:
+            page = wiki.as_html(made, empty.read_text(encoding="utf-8"), ", ".join(b.name for b in ready))
+        except ValueError as error:
+            _say(f"REFUSED: {empty}: {error}; nothing was written")
+            return EXIT_REFUSED
+        (out / f"{name}.html").write_text(page, encoding="utf-8", newline="\n")
+        files.insert(0, f"{name}.html")
+        _say(f"wiki written: {out / f'{name}.html'}, to open in a browser, and its tiddlers alone in {name}.tiddlers.json")
+    else:
+        _say(f"wiki written: {out / f'{name}.tiddlers.json'}; import it into a TiddlyWiki. No HTML file: TiddlyWiki's empty file is not at {empty} (deploy/install.sh fetches it)")
+    store.write_json(out / f"{name}.json", {"kind": "wiki", "books": {b.alias: {"index": bool((b.navigation or {}).get("index"))} for b in ready}, "files": files, "checks_clean": True, **dict(made.counts)})
+    return EXIT_OK
+
+
+def cmd_snips(args: argparse.Namespace, root: Path) -> int:
+    """A table locating each rule passage, value and keyword of one book or
+    several, a line each, from their tag stores; no model (D141)."""
+    from . import naming, snips
+
+    books, ready = list(dict.fromkeys([args.book, *(args.more or ())])), []
+    for book in books:  # all of them are looked at before anything is written
+        if book not in paths.stored_books(root):
+            _say(f"REFUSED: {book} has no extraction and profile; nothing was written")
+            return EXIT_REFUSED
+        cal = _calibration(root, book)
+        found, why = snips.load(root, book, cal)
+        if found is None:
+            _say(f"REFUSED: {book}: {why}; nothing was written")
+            return EXIT_REFUSED
+        ready.append(snips.Book(book, naming.labelled(root, book), cal, found, _navigation(root, book, cal), _sections(root, book, cal)))
+    out, name = paths.exports_dir(root), args.name or f"{'-'.join(books)[:60]}-snips"
+    if name != Path(name).name or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
+        _say("REFUSED: a name holds small letters, figures and hyphens only")
+        return EXIT_REFUSED
+    made = snips.Made()
+    for one in ready:
+        _say(f"-- {one.alias}: read")
+        part = snips.rows(one)
+        made.rows.extend(part.rows)
+        made.counts.update(part.counts)
+    snips.write(made.rows, out / f"{name}.csv", out / f"{name}.jsonl")
+    _say(snips.render(made))
+    per = {b.alias: {k.split(": ", 1)[1]: n for k, n in made.counts.items() if k.startswith(b.alias + ": ")} for b in ready}
+    store.write_json(out / f"{name}.json", {"kind": "snips", "books": per, "files": [f"{name}.csv", f"{name}.jsonl"], "rows": len(made.rows), "checks_clean": True})
+    _say(f"snips written: {out / f'{name}.csv'} and {name}.jsonl, the same rows")
     return EXIT_OK
 
 
@@ -2287,16 +2388,22 @@ def _parser() -> argparse.ArgumentParser:
                 "none is ruled, and each keeps its runs apart; give the same one to --collect",
             )
 
-    from .sorting import VERSIONS
+    from .sorting import CUSTOM, VERSIONS
 
     sp = add("export", cmd_export, "build one version of one or several books: " + "; ".join(VERSIONS.values()))
     sp.add_argument("--with", dest="more", nargs="+", help="further books, put after the first in this order")
-    sp.add_argument("--kind", required=True, choices=tuple(VERSIONS))
+    sp.add_argument("--kind", default=CUSTOM, choices=(*VERSIONS, CUSTOM), help="a preset; with --settings, the settings decide")
+    sp.add_argument("--settings", help='the settings, as JSON: {"kinds": [...], "readers": [...], "unread": false, "example_labels": false, "labels": false, "headings": "printed"} (sorting.Recipe)')
     sp.add_argument("--name", help="the file's name, without an ending; by default the books' names and the kind")
+
+    sp = add("snips", cmd_snips, "a table locating each rule passage, value and keyword of one book or several, a line each, from their tag stores; no model")
+    sp.add_argument("--with", dest="more", nargs="+", help="further books, put after the first in this order")
+    sp.add_argument("--name", help="the files' name, without an ending; by default the books' names and 'snips'")
 
     sp = add("wiki", cmd_wiki, "a TiddlyWiki of one book or several, each section and index term a tiddler, cross-linked; from the source documents, no model")
     sp.add_argument("--with", dest="more", nargs="+", help="further books, put after the first in this order")
     sp.add_argument("--name", help="the file's name, without an ending; by default the books' names and 'wiki'")
+    sp.add_argument("--empty", help="TiddlyWiki's own empty file, to write one HTML file to open in a browser; by default vendor/tiddlywiki-empty.html in the program's folder")
 
     sp = add("audience-compare", cmd_audience_compare, "count where two collected audience runs of a book agree on the headings both were shown; sends nothing")
     sp.add_argument("--run", required=True, help="the first run's name: its --run, or its model's name")

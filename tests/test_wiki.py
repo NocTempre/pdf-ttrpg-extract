@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+
+import pytest
 import re
 from datetime import datetime, timezone
 
@@ -118,11 +120,41 @@ def test_the_command_refuses_a_book_with_no_source_and_writes_the_wiki_and_its_r
             (home / f.relative_to(tmp_path / "made" / "vv" / "source")).parent.mkdir(parents=True, exist_ok=True)
             (home / f.relative_to(tmp_path / "made" / "vv" / "source")).write_bytes(f.read_bytes())
     store.write_json(paths.navigation_path(root, "vv"), dict(one.navigation))
-    assert cli.main(["--data-dir", str(root), "wiki", "--book", "vv", "--name", "lore"]) == cli.EXIT_OK
+    # The program's own vendor folder holds the empty file wherever the installer ran, so the test names one that is not there.
+    assert cli.main(["--data-dir", str(root), "wiki", "--book", "vv", "--name", "lore", "--empty", str(tmp_path / "no-such.html")]) == cli.EXIT_OK
     record = store.read_json(paths.exports_dir(root) / "lore.json")
     held = json.loads((paths.exports_dir(root) / "lore.tiddlers.json").read_text(encoding="utf-8"))
     assert record["files"] == ["lore.tiddlers.json"] and record["terms"] == 2 and any(t["title"] == "Tumbles" for t in held)
+    empty = tmp_path / "empty.html"
+    empty.write_text(EMPTY, encoding="utf-8")
+    assert cli.main(["--data-dir", str(root), "wiki", "--book", "vv", "--name", "lore", "--empty", str(empty)]) == cli.EXIT_OK
+    assert store.read_json(paths.exports_dir(root) / "lore.json")["files"] == ["lore.html", "lore.tiddlers.json"]
+    assert stores((paths.exports_dir(root) / "lore.html").read_text(encoding="utf-8"))[1][-3]["text"] == "vv"
+    empty.write_text("<html>no store</html>", encoding="utf-8")
+    assert cli.main(["--data-dir", str(root), "wiki", "--book", "vv", "--name", "lore", "--empty", str(empty)]) == cli.EXIT_REFUSED
     assert Builder  # the synthetic builder is the only source of words here
+
+
+EMPTY = '<!doctype html><html><body><script class="tiddlywiki-tiddler-store" type="application/json">[{"title":"$:/core"}]</script><div id="storeArea" style="display:none;"></div></body></html>'
+"""The shape of TiddlyWiki's empty file (5.2 and later), without its core."""
+
+
+def stores(page):
+    """Each tiddler store of a TiddlyWiki file, read as TiddlyWiki reads it."""
+    import re
+
+    return [json.loads(m) for m in re.findall(r'<script class="tiddlywiki-tiddler-store" type="application/json">(.*?)</script>', page, re.S)]
+
+
+def test_one_html_file_holds_the_tiddlers_in_a_store_of_their_own_and_no_word_ends_its_script():
+    made = wiki.Made(tiddlers=[{"title": "Contents", "text": "</script><script>alert(1)</script> and \u2028"}], counts={})
+    page = wiki.as_html(made, EMPTY, "Vorls")
+    core, own = stores(page)
+    assert core == [{"title": "$:/core"}] and page.index("tiddler-store", page.index("$:/core")) < page.index('id="storeArea"')
+    assert own[0]["text"] == "</script><script>alert(1)</script> and \u2028" and page.count("</script>") == 2
+    assert {t["title"]: t["text"] for t in own[1:]} == {"$:/SiteTitle": "Vorls", "$:/SiteSubtitle": "made from the books' own text", "$:/DefaultTiddlers": "[[Contents]]"}
+    with pytest.raises(ValueError):
+        wiki.as_html(made, "<html><body></body></html>", "Vorls")
 
 
 def test_a_section_under_a_table_that_names_its_thing_takes_the_heading_above(tmp_path):

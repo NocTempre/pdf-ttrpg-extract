@@ -45,7 +45,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import connections, folders, naming, ocr, outline, paths, runs, store, stream, tagger
+from . import connections, copies, folders, naming, ocr, outline, paths, runs, store, stream, tagger
 from .calibration import Calibration
 
 HOME = "_service"
@@ -383,7 +383,53 @@ class Register:
 
     def known(self) -> dict[tuple[str, int, int], str]:
         """(path, size, time) of every file hashed so far -> its digest."""
-        return {tuple(m): d for d, b in self.books.items() for m in ([b["path"], b["size"], b["mtime"]], *b.get("also", ()))}
+        return {tuple(m): d for d, b in self.books.items() for m in ([b["path"], b["size"], b["mtime"]], *b.get("also", ()), *b.get("variants", ()))}
+
+    def entry(self, alias: str) -> dict:
+        """What the register holds of a book; {} when it holds nothing."""
+        return next((b for b in self.books.values() if b.get("alias") == alias), {})
+
+    def how(self, pdf: Path) -> str:
+        """`watermark` when the file is another copy of a book's document whose bytes differ; `copy` otherwise."""
+        stat = pdf.stat()
+        mark = [str(pdf), stat.st_size, stat.st_mtime_ns]
+        return "watermark" if any(mark in b.get("variants", ()) for b in self.books.values()) else "copy"
+
+    def _words(self, entry: dict) -> list[str] | None:
+        """The page digests of a registered file (`copies.fingerprint`), worked out once and kept."""
+        if "words" not in entry:
+            if not Path(entry["path"]).is_file():
+                return None
+            entry["words"] = copies.fingerprint(copies.page_lines(Path(entry["path"])))
+            self._save()
+        return entry["words"]
+
+    def _same_document(self, pdf: Path, mark: tuple, digest: str) -> tuple[str | None, list | None, list[str] | None]:
+        """(the book this file is another copy of, or None; [book, pages that
+        differ, pages] when it is another version of one; its page digests)."""
+        words = copies.fingerprint(copies.page_lines(pdf))
+        if words is None:
+            return None, None, None
+        version = None
+        for entry in list(self.books.values()):
+            if "pages" not in entry and Path(entry["path"]).is_file():
+                theirs = self._words(entry)
+                entry["pages"] = len(theirs) if theirs else 0
+            if not entry.get("pages") or abs(entry["pages"] - len(words)) * 2 > max(entry["pages"], len(words)):
+                continue
+            theirs = self._words(entry)
+            if not theirs:
+                continue
+            how, differ = copies.compare(words, theirs)
+            if how == copies.SAME:
+                if not Path(entry["path"]).is_file():
+                    raise ServiceError(f"the same document as {entry['alias']}, with another watermark, whose own file is gone; put that file back, or take this one away")
+                entry["variants"] = [m for m in entry.get("variants", ()) if m[0] != mark[0]] + [list(mark)]
+                self._save()
+                return entry["alias"], None, words
+            if how == copies.VERSION and (version is None or differ < version[1]):
+                version = [entry["alias"], differ, max(len(words), len(theirs))]
+        return None, version, words
 
     def alias(self, pdf: Path, aliases: Mapping[str, str]) -> str:
         stat = pdf.stat()
@@ -400,6 +446,9 @@ class Register:
                 self.books[digest] = {"alias": before["alias"], "path": mark[0], "size": mark[1], "mtime": mark[2]}
             self._save()
             return before["alias"]
+        same, version, words = self._same_document(pdf, mark, digest)
+        if same is not None:
+            return same
         taken = {b["alias"] for b in self.books.values()}
         named = aliases.get(pdf.name)
         known = None if named else self._adopted(pdf, digest, taken)
@@ -409,7 +458,9 @@ class Register:
             alias = f"{alias[:25].strip('-')}-{digest[:6]}"
         if alias in taken:
             raise ServiceError(f"the short name {alias!r} is given to two different files")
-        self.books[digest] = {"alias": alias, "path": mark[0], "size": mark[1], "mtime": mark[2]}
+        self.books[digest] = {"alias": alias, "path": mark[0], "size": mark[1], "mtime": mark[2], "words": words, "pages": len(words or ())}
+        if version is not None:
+            self.books[digest]["version_of"] = version
         self._save()
         return alias
 
@@ -448,6 +499,7 @@ class Control:
         self.cancelled: list[list[str]] = list(kept.get("cancelled", ()))  # [book, task] whose batch was cancelled and is not back yet
         self.names: dict[str, str] = dict(kept.get("names", {}))  # book -> the name a person gave it
         self.codes: dict[str, str] = dict(kept.get("codes", {}))  # book -> the code a person gave it, such as a product code (D135)
+        self.kept_copies: set[str] = set(kept.get("kept_copies", ()))  # second copies a person keeps in the inbox, not shown as refused (D136)
 
     def ask(self, action: str, books: str | Sequence[str], known: set[str], step: str = "") -> None:
         """Take one request, for one book or several. `known`: the books there are."""
@@ -501,7 +553,7 @@ class Control:
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        store.write_json(self.path, {"paused": self.paused, "hold": self.hold, "skip": sorted(self.skip), "first": self.first, "seen": sorted(self.seen), "redo": self.redo, "picks": self.picks, "use": self.use, "cancelled": self.cancelled, "names": self.names, "codes": self.codes})
+        store.write_json(self.path, {"paused": self.paused, "hold": self.hold, "skip": sorted(self.skip), "first": self.first, "seen": sorted(self.seen), "redo": self.redo, "picks": self.picks, "use": self.use, "cancelled": self.cancelled, "names": self.names, "codes": self.codes, "kept_copies": sorted(self.kept_copies)})
 
     def take(self, left: list[Book]) -> Book:
         """The book to do next, out of those left."""
@@ -549,9 +601,11 @@ class Service:
         self.now: dict = {}  # the stage that runs: book, stage, since
         self.builds_path = self.root / "_service" / "builds.json"
         self.builds: list[dict] = store.read_json(self.builds_path) if self.builds_path.exists() else []  # type: ignore[assignment]
+        self.saved_path = self.root / "_service" / "saved-settings.json"
+        self.saved: dict[str, dict] = store.read_json(self.saved_path) if self.saved_path.exists() else {}  # type: ignore[assignment]
         self.process: subprocess.Popen | None = None
         self.cutting = False
-        self.twins: list[tuple[str, str, str]] = []  # files refused: name, the book they are, the file that came first
+        self.twins: list[tuple[str, str, str, str]] = []  # files refused: name, the book they are, the book's own file, `copy` or `watermark` (D136)
         self.books: list[Book] = []
         self.before: dict[str, str] = {}  # how far each book was on the pass before
         self.needs: dict[str, str] = {}
@@ -702,7 +756,7 @@ class Service:
     def _command(self, book: str, stage: str, arguments: Sequence[str]) -> int:
         log = self._log(book, stage)
         log.parent.mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ)
+        env = {**os.environ, "PYTHONUNBUFFERED": "1"}  # what a command prints reaches its log as it goes, so the page can show how far it is
         own = self.settings.connections.get(connections.ANTHROPIC)
         if stage in ASKS_A_MODEL and (key := own.key if own and own.key else self.settings.api_key):
             env["ANTHROPIC_API_KEY"] = key
@@ -900,6 +954,39 @@ class Service:
         self.swept = 0.0
         self.control.ask("retry", [book], {book})
 
+    def drop_copy(self, name: str) -> None:
+        """Delete a refused second copy of a book's document, from the inbox and
+        from the 'in' folder, so the two hold one copy (D136). Only a file the
+        last pass refused, and only while the book's own file is there and the
+        two are still the same document."""
+        twin = next((t for t in self.twins if t[0] == name), None)
+        if twin is None:
+            raise ValueError("no such second copy")
+        _, alias, first, how = twin
+        copy, own = self.inbox / name, self.inbox / first
+        if not own.is_file() or not copy.is_file():
+            raise ValueError(f"{first if not own.is_file() else name} is gone; nothing was deleted")
+        if how == "copy":
+            same = _sha(copy) == _sha(own)
+        else:
+            mine = copies.fingerprint(copies.page_lines(copy))
+            same = mine is not None and mine == copies.fingerprint(copies.page_lines(own))
+        if not same:
+            raise ValueError(f"{name} is no longer the same as {first}; nothing was deleted")
+        outside = self.settings.folder_in / name if self.settings.folder_in else None
+        if outside is not None and outside.is_file() and outside.stat().st_size == copy.stat().st_size:
+            outside.unlink()
+        copy.unlink()
+        self.twins = [t for t in self.twins if t[0] != name]
+        self.control.change(lambda: self.control.kept_copies.discard(name))
+        self.say(f"{name} deleted by you: a second copy of {self.label(alias)}, kept as {first}")
+
+    def keep_copy(self, name: str, keep: bool = True) -> None:
+        """Leave a refused second copy where it is and stop showing it; it is still not read."""
+        if keep and not any(t[0] == name for t in self.twins):
+            raise ValueError("no such second copy")
+        self.control.change(lambda: self.control.kept_copies.add(name) if keep else self.control.kept_copies.discard(name))
+
     def drop_run(self, book: str, feature: str, ident: str) -> None:
         self._there([book], feature)
         if self.control.use.get(book, {}).get(feature) == ident:
@@ -1017,10 +1104,30 @@ class Service:
             self.before.pop(book, None)
             self.control.change(lambda b=book: self.control.use.pop(b, None))
 
-    def build(self, kind: str, books: Sequence[str], name: str = "") -> None:
-        """Ask for one version of one or several books. A book whose passages
-        are not sorted goes to the top of the queue, and the build waits."""
-        from .sorting import BUILDS
+    def save_settings(self, name: str, settings: object) -> None:
+        """Keep a build's settings under a name the Build tab offers again: a
+        reader of the owner's own, such as a class's SRD or what a domain's
+        holder reads, made of kinds, readers and subjects (D145)."""
+        from .sorting import Recipe
+
+        name = " ".join(str(name).split())
+        if not 1 <= len(name) <= 60:
+            raise ValueError("a name for settings is 1 to 60 characters")
+        if not isinstance(settings, Mapping):
+            raise ValueError("no settings were given")
+        self.saved = {**self.saved, name: Recipe.of(settings).settings()}
+        store.write_json(self.saved_path, self.saved)
+
+    def forget_settings(self, name: str) -> None:
+        """Forget settings kept under a name; the builds made by them keep theirs."""
+        self.saved = {k: v for k, v in self.saved.items() if k != name}
+        store.write_json(self.saved_path, self.saved)
+
+    def build(self, kind: str, books: Sequence[str], name: str = "", settings: Mapping | None = None) -> None:
+        """Ask for one version of one or several books, by a preset's name or
+        by its settings (D140). A book whose passages are not sorted goes to
+        the top of the queue, and the build waits."""
+        from .sorting import APART, BUILDS, Recipe, preset_of, recipe_of
 
         known = {b.alias for b in self.books if b.alias}
         books = list(dict.fromkeys(books)) if isinstance(books, list) else []
@@ -1028,24 +1135,44 @@ class Service:
             raise ValueError("no such version")
         if not books or not all(isinstance(b, str) and b in known for b in books):
             raise ValueError("no book is picked, or one is not known")
+        held = None
+        if kind not in APART:
+            recipe = Recipe.of(settings) if settings is not None else recipe_of(kind)
+            kind, held = preset_of(recipe), recipe.settings()
         base = re.sub(r"[^a-z0-9]+", "-", (str(name) or "-".join(self.label(b) for b in books)).lower()).strip("-")[:60].strip("-") or "build"
         ident = f"{base}-{kind}"
-        if any(b["id"] == ident and b["books"] != books for b in self.builds):  # two books of one title, or one name given twice: a build replaces only its own
-            ident = f"{base[:52].strip('-')}-{hashlib.sha256(' '.join(books).encode()).hexdigest()[:6]}-{kind}"
-        self.builds = [*(b for b in self.builds if b["id"] != ident), {"id": ident, "kind": kind, "books": books, "state": "waiting", "why": "", "files": []}]
+        if any(b["id"] == ident and (b["books"] != books or self.settings_of(b) != held) for b in self.builds):  # two books of one title, or one name given twice: a build replaces only its own
+            told = " ".join(books) + (json.dumps(held, sort_keys=True) if kind == "custom" else "")
+            ident = f"{base[:52].strip('-')}-{hashlib.sha256(told.encode()).hexdigest()[:6]}-{kind}"
+        self.builds = [*(b for b in self.builds if b["id"] != ident), {"id": ident, "kind": kind, "books": books, "settings": held, "state": "waiting", "why": "", "files": []}]
         store.write_json(self.builds_path, self.builds)
-        late = [b for b in books if self.unsorted(b, kind)]
+        late = [b for b in books if self.unsorted(b, kind, held)]
         if late:
             self.control.ask("include", late, known)
             self.control.ask("first", late, known)
         self.control.wake.set()
 
-    def unsorted(self, book: str, kind: str) -> str:
+    @staticmethod
+    def settings_of(build: Mapping) -> dict | None:
+        """The settings a build is made by; a build asked for before they were held has its preset's."""
+        from .sorting import PRESETS
+
+        held = build.get("settings")
+        return held if held is not None or build["kind"] not in PRESETS else PRESETS[build["kind"]].recipe.settings()
+
+    def unsorted(self, book: str, kind: str, settings: Mapping | None = None) -> str:
         """Why a version of the book cannot be built yet, or ''."""
         if kind == "wiki":
             return "" if (paths.source_dir(self.root, book) / f"{book}.md").exists() else "its source document is not made yet"
+        if kind == "snips":
+            return "" if (paths.tagstore_dir(self.root, book) / "tags.jsonl").exists() else "its tag store is not made yet: it is made with the source document"
         home = paths.book_dir(self.root, book)
-        if any((home / "sort").glob("*/*/raw.jsonl")) or (kind == "srd" and any(paths.srd_readings_dir(self.root, book).glob("*.json"))):
+        from .sorting import READERS, Recipe, recipe_of
+
+        recipe = Recipe.of(settings) if settings is not None else recipe_of(kind)  # stored readings alone make a build that withholds no reader's passages
+        if recipe.redact and not any(paths.srd_redactions_dir(self.root, book).glob("*.json")):
+            return "it has no stored redaction: the build takes the setting's names out with the redactions stored by the srd-redact command"
+        if any((home / "sort").glob("*/*/raw.jsonl")) or (recipe.labels and recipe.readers == set(READERS) and any(paths.srd_readings_dir(self.root, book).glob("*.json"))):
             return ""
         if any((home / "sort").glob("*/*/batch.json")):
             return "its passages are being sorted at the API"
@@ -1059,26 +1186,36 @@ class Service:
         for one in [b for b in self.builds if b["state"] == "waiting"]:
             if self.control.paused:
                 return
-            one["why"] = self.halt() or "; ".join(f"{b}: {why}" for b in one["books"] if (why := self.unsorted(b, one["kind"])))
+            try:
+                one["why"] = self.halt() or "; ".join(f"{b}: {why}" for b in one["books"] if (why := self.unsorted(b, one["kind"], self.settings_of(one))))
+            except ValueError as error:  # settings this program no longer takes
+                one.update(state="stopped", why=f"its settings: {error}")
+                store.write_json(self.builds_path, self.builds)
+                continue
             if one["why"]:
                 continue
             first, *more = one["books"]
+            stage = one["kind"] if one["kind"] in ("wiki", "snips") else "export"
+            self.now = {"book": "_exports", "stage": stage, "build": one["id"], "books": list(one["books"]), "since": time.time()}
             try:
                 with_more = ["--with", *more] if more else []
-                if one["kind"] == "wiki":
-                    code = self.run("_exports", "wiki", ["wiki", "--book", first, *with_more, "--name", one["id"]])
+                if stage != "export":
+                    code = self.run("_exports", stage, [stage, "--book", first, *with_more, "--name", one["id"]])
                 else:
-                    code = self.run("_exports", "export", ["export", "--book", first, *with_more, "--kind", one["kind"], "--name", one["id"]])
+                    held = ["--settings", json.dumps(self.settings_of(one))] if one["kind"] == "custom" else []
+                    code = self.run("_exports", "export", ["export", "--book", first, *with_more, "--kind", one["kind"], *held, "--name", one["id"]])
             except CutShort:
                 one["why"] = "stopped by you; build it again when you want it"
                 code = None
+            finally:
+                self.now = {}
             made = paths.exports_dir(self.root) / f"{one['id']}.json"
             if code in (EXIT_OK, EXIT_GATE) and made.exists():
                 found: dict = store.read_json(made)  # type: ignore[assignment]
                 one.update(state="done", files=found["files"], books_made=found["books"], why="" if found["checks_clean"] else "a check found something to look at; the log says what")
                 self.say(f"built {one['id']}")
             else:
-                one.update(state="stopped", why=one["why"] or self._why("_exports", "wiki" if one["kind"] == "wiki" else "export", EXIT_REFUSED if code is None else code))
+                one.update(state="stopped", why=one["why"] or self._why("_exports", stage, EXIT_REFUSED if code is None else code))
             store.write_json(self.builds_path, self.builds)
 
     def queue(self) -> list[str]:
@@ -1424,7 +1561,7 @@ class Service:
     def once(self) -> list[Book]:
         """One pass: every PDF in the inbox, as far as each goes."""
         books: dict[str, Book] = {}
-        twins: list[tuple[str, str, str]] = []
+        twins: list[tuple[str, str, str, str]] = []
         if self.inward is not None:
             self._moved("in", *self.inward.take())
         for pdf in self.pdfs():
@@ -1435,13 +1572,22 @@ class Service:
                 continue
             if alias not in books:
                 books[alias] = Book(alias, pdf)
-            else:
-                twins.append((pdf.relative_to(self.inbox).as_posix(), alias, books[alias].pdf.relative_to(self.inbox).as_posix()))
-        for name, alias, first in twins:
-            if (name, alias, first) not in self.twins:
-                self.say(f"refused {name}: the same file as {first} ({alias})")
+                continue
+            if self.register.entry(alias).get("path") == str(pdf):  # the book is its registered file, whichever comes first in the folder
+                books[alias], pdf = Book(alias, pdf), books[alias].pdf
+            try:
+                how = self.register.how(pdf)
+            except OSError:
+                continue
+            twins.append((pdf.relative_to(self.inbox).as_posix(), alias, books[alias].pdf.relative_to(self.inbox).as_posix(), how))
+        for twin in twins:
+            if twin not in self.twins and twin[0] not in self.control.kept_copies:
+                self.say(f"refused {twin[0]}: {'the same document, another watermark,' if twin[3] == 'watermark' else 'the same file'} as {twin[2]} ({twin[1]})")
         self.twins = twins
         self.books = list(books.values())
+        for book in self.books:
+            if version := self.register.entry(book.alias).get("version_of") if book.alias else None:
+                book.notes.append(f"another version of {self.label(version[0])}: {version[1]} of {version[2]} pages differ")
         self.control.meet([b.alias for b in self.books if b.alias])
         there = self._inbox()
         self.write_status(self.books)
@@ -1530,7 +1676,7 @@ class Service:
             f"{f' of ${limit:.2f}' if limit else ', no limit set'}. "
             f"Written {time.strftime('%Y-%m-%d %H:%M')}.</p>"
             + "".join(f'<p class="look">{html.escape(why)}</p>' for why in self.away.values() if why)
-            + "".join(f'<p class="look">Refused: {html.escape(name)} is the same file as {html.escape(first)} ({html.escape(alias)}).</p>' for name, alias, first in self.twins)
+            + "".join(f'<p class="look">Refused: {html.escape(name)} is {"the same document, with another watermark," if how == "watermark" else "the same file"} as {html.escape(first)} ({html.escape(self.label(alias))}).</p>' for name, alias, first, how in self.twins if name not in self.control.kept_copies)
             + ('<p><a href="abbreviations.csv">Every book\'s abbreviations</a></p>' if (self.root / "abbreviations.csv").exists() else "")
             + "<table><tr><th>book</th><th>file</th><th>state</th><th>why</th><th>output</th></tr>" + "".join(rows) + "</table></body></html>\n"
         )

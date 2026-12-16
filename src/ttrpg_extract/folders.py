@@ -8,7 +8,8 @@ or writes over the network.
 
 - Neither folder is ever made. A drive that is not attached leaves an empty
   folder behind, and a folder made there would fill the machine's own disk.
-- Nothing is ever deleted, in either. A PDF taken away from `in` stays known.
+- Nothing is ever deleted, in either, but a second copy of a book's document a
+  person deletes on the page (D136). A PDF taken away from `in` stays known.
 - A PDF still on its way to `in` is left until it has stopped changing.
 - A file gets its name in the other place only when it is there whole.
 """
@@ -112,6 +113,8 @@ class Outward:
         """What a person reads of one book, or of the whole library when None."""
         if book is None:
             yield from (self.root / name for name in TOP)
+            # What was built of one book or several, without the record of each build (D141).
+            yield from sorted(p for p in paths.exports_dir(self.root).glob("*") if p.is_file() and p.suffixes != [".json"])
             return
         home = paths.book_dir(self.root, book)
         yield from (home / name for name in OF_A_BOOK)
