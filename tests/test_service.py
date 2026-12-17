@@ -6,7 +6,7 @@ import os
 import pytest
 from synth import PAGE_H, PAGE_W, BookBuilder, profile_for
 
-from ttrpg_extract import extract, ocr, outline, paths, service, store, stream
+from ttrpg_extract import extract, naming, ocr, outline, paths, service, store, stream
 
 MODEL = "some-model"
 PRICED = dict(outline_model=MODEL, prices={MODEL: (1.0, 5.0)})
@@ -1053,3 +1053,43 @@ def test_a_source_drawn_before_its_pictures_kept_a_record_is_drawn_again_once(pl
     s.once()
     s.once()
     assert stages(c).count("source") == 1
+
+
+def titled_pdf(title: str) -> bytes:
+    """One empty page, and a title in the file's metadata."""
+    made = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>", b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>", b"<< /Title (%s) >>" % title.encode()]
+    out, at = b"%PDF-1.5\n", []
+    for n, body in enumerate(made, 1):
+        at.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (n, body)
+    table = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(made) + 1) + b"".join(b"%010d 00000 n \n" % x for x in at)
+    return out + b"trailer\n<< /Size %d /Root 1 0 R /Info 4 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(made) + 1, table)
+
+
+def test_a_new_book_is_named_by_its_pdfs_title_before_any_stage_runs(place):
+    put(place, "vorl_scan_final.pdf", titled_pdf("VH 12 The Tumbling Vorl"))
+    s, commands = make(place)
+    s.control.paused = True
+    s.once()
+    book = next(b for b in s.books if b.alias)
+    assert not commands.calls and not paths.stream_dir(s.root, book.alias).exists()
+    assert s.title(book) == "VH 12 The Tumbling Vorl" and s.suggested_code(book) == "VH12"
+    assert naming.named(s.root, book.alias) == "VH 12 The Tumbling Vorl"
+    # A book registered before titles were kept is given its title on the next pass.
+    del s.register.entry(book.alias)["title"]
+    s.register._save()
+    s, _ = make(place)
+    s.control.paused = True
+    s.once()
+    book = next(b for b in s.books if b.alias)
+    assert s.title(book) == "VH 12 The Tumbling Vorl" and s.register.entry(book.alias)["title"] == "VH 12 The Tumbling Vorl"
+
+
+def test_a_file_whose_title_cannot_be_read_is_named_by_its_file(place):
+    put(place, "Vorl_Hold.pdf", b"%PDF not a pdf")
+    s, _ = make(place)
+    s.control.paused = True
+    s.once()
+    book = next(b for b in s.books if b.alias)
+    assert s.title(book) == "Vorl Hold" and s.register.entry(book.alias)["title"] == ""

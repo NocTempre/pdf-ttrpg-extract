@@ -33,9 +33,11 @@ def _held(root: Path, file: str) -> dict:
 
 
 def own_title(root: Path, book: str) -> str:
-    """The PDF's own title, as the stream stored its metadata; '' when there is none."""
+    """The PDF's own title, as the stream stored its metadata, or before the
+    stream is read as the service's register kept it; '' when there is none."""
     held = paths.stream_dir(root, book) / "document.json"
-    return stream.title(store.read_json(held)) if held.exists() else ""  # type: ignore[arg-type]
+    said = stream.title(store.read_json(held)) if held.exists() else ""  # type: ignore[arg-type]
+    return said or next((str(e.get("title") or "") for e in _held(root, "books.json").values() if isinstance(e, dict) and e.get("alias") == book), "")
 
 
 def file_name(root: Path, book: str) -> str:

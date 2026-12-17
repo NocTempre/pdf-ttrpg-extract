@@ -341,6 +341,24 @@ def title(document: Mapping) -> str:
     return said[:120] if len(said) > 3 and not said.lower().startswith("untitled") else ""
 
 
+def file_title(pdf: Path) -> str:
+    """The title a PDF file's metadata gives (`title`), read without reading a
+    page, so a book is named as soon as it comes; '' when the file gives none
+    or cannot be read."""
+    try:
+        import pypdfium2
+
+        doc = pypdfium2.PdfDocument(str(pdf))
+    except Exception:  # noqa: BLE001 - a file pdfium refuses has no title to give
+        return ""
+    try:
+        return title({"metadata": {"Title": doc.get_metadata_value("Title") or ""}})
+    except Exception:  # noqa: BLE001
+        return ""
+    finally:
+        doc.close()
+
+
 def _digest(path: Path) -> str:
     with open(path, "rb") as fh:
         return hashlib.file_digest(fh, "sha256").hexdigest()

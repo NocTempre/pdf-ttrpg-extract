@@ -406,6 +406,18 @@ class Register:
         """What the register holds of a book; {} when it holds nothing."""
         return next((b for b in self.books.values() if b.get("alias") == alias), {})
 
+    def titled(self, alias: str) -> None:
+        """Keep the title a book's PDF gives, read once (`stream.file_title`),
+        for a book registered before titles were kept."""
+        entry = self.entry(alias)
+        if entry and "title" not in entry and Path(entry["path"]).is_file():
+            entry["title"] = stream.file_title(Path(entry["path"]))
+            self._save()
+
+    def title(self, alias: str) -> str:
+        """The title the book's PDF gave when it was registered; ''. Only read here, so the page may ask it."""
+        return next((str(b.get("title") or "") for b in list(self.books.values()) if b.get("alias") == alias), "")
+
     def how(self, pdf: Path) -> str:
         """`watermark` when the file is another copy of a book's document whose bytes differ; `copy` otherwise."""
         stat = pdf.stat()
@@ -475,7 +487,7 @@ class Register:
             alias = f"{alias[:25].strip('-')}-{digest[:6]}"
         if alias in taken:
             raise ServiceError(f"the short name {alias!r} is given to two different files")
-        self.books[digest] = {"alias": alias, "path": mark[0], "size": mark[1], "mtime": mark[2], "words": words, "pages": len(words or ())}
+        self.books[digest] = {"alias": alias, "path": mark[0], "size": mark[1], "mtime": mark[2], "words": words, "pages": len(words or ()), "title": stream.file_title(pdf)}
         if version is not None:
             self.books[digest]["version_of"] = version
         self._save()
@@ -833,13 +845,16 @@ class Service:
         return naming.name("", self._own_title(book), book.pdf.stem.replace("_", " "), book.alias)
 
     def _own_title(self, book: Book) -> str:
-        """The PDF's own title, read again only when the stream is."""
-        path = paths.stream_dir(self.root, book.alias) / "document.json" if book.alias else book.pdf
-        at = path.stat().st_mtime if book.alias and path.exists() else 0.0
+        """The PDF's own title: as the stream read it, read again only when the
+        stream is; before the stream is read, as the register kept it."""
+        if not book.alias:
+            return ""
+        path = paths.stream_dir(self.root, book.alias) / "document.json"
+        at = path.stat().st_mtime if path.exists() else 0.0
         held = self.titles.get(book.alias)
         if held is None or held[0] != at:
             held = self.titles[book.alias] = (at, stream.title(store.read_json(path)) if at else "")  # type: ignore[arg-type]
-        return held[1]
+        return held[1] or self.register.title(book.alias)
 
     def code(self, book: Book) -> str:
         """The code given the book here; '' for none."""
@@ -1882,6 +1897,7 @@ class Service:
                 continue
             if alias not in books:
                 books[alias] = Book(alias, pdf)
+                self.register.titled(alias)
                 continue
             if self.register.entry(alias).get("path") == str(pdf):  # the book is its registered file, whichever comes first in the folder
                 books[alias], pdf = Book(alias, pdf), books[alias].pdf

@@ -285,3 +285,10 @@ def test_a_run_drawn_outside_its_clip_is_listed_as_clipped(tmp_path):
     texts = [r[4] for r in page["text"]]
     clipped = {texts[i] for i in page["clipped"]}
     assert "Facing" in clipped and "Kept" not in clipped and "A vorl tumbles." not in clipped
+
+
+def test_a_files_title_is_read_without_its_pages(tmp_path):
+    good, bad = tmp_path / "good.pdf", tmp_path / "bad.pdf"
+    good.write_bytes(pdf(jpeg()))
+    bad.write_bytes(b"%PDF not a pdf")
+    assert stream.file_title(good) == TITLE and stream.file_title(bad) == "" and stream.file_title(tmp_path / "gone.pdf") == ""
