@@ -153,33 +153,55 @@ def page_painted(cal: Calibration, pdf_path: Path, page_no: int, dpi: int = 72):
     book was extracted from, and a page where a line holding one is left
     unpainted is not drawn. The lines are found as a crop finds them: the
     extraction's blocks that hold one, and the page's own text lines."""
+    image, _, painted, why = part_painted(cal, pdf_path, page_no, None, dpi / 72.0)
+    return image, painted, why
+
+
+def page_part(page, box: audit.Box | None, scale: float):
+    """(a PDF page's `box`, or all of it, drawn at `scale` pixels to the
+    point; the box the picture holds, which is `box` to the pixel). Measured
+    from the page's top left corner."""
+    w, h = page.get_size()
+    x0, top, x1, bottom = (0.0, 0.0, w, h) if box is None else (max(0.0, box[0]), max(0.0, box[1]), min(w, box[2]), min(h, box[3]))
+    if x1 - x0 < 1 or bottom - top < 1:
+        raise ValueError("the box is not on the page")
+    image = page.render(scale=scale, crop=(x0, h - bottom, w - x1, top)).to_pil().convert("RGB")
+    left, up = math.ceil(x0 * scale) / scale, math.ceil(top * scale) / scale
+    return image, (left, up, left + image.width / scale, up + image.height / scale)
+
+
+def part_painted(cal: Calibration, pdf_path: Path, page_no: int, box: audit.Box | None, scale: float):
+    """(`box` of a page, or all of it, drawn with every purchaser's line on
+    the page painted out; the box it holds; lines painted; '') or (None, None,
+    0, why not), as `page_painted` refuses a page."""
     from PIL import ImageDraw  # lazy, with pypdfium2
 
     pdf = audit._Pdf(pdf_path)
     try:
         fp = cal.book.fingerprint
         if pdf.page_count != fp.page_count or pdf.title != fp.title:
-            return None, 0, "the PDF is not the one the book was extracted from"
+            return None, None, 0, "the PDF is not the one the book was extracted from"
         size = cal.book.page_sizes.get(page_no)
         why = "the extraction holds no size for the page" if size is None else pdf.unusable(page_no, size, moved=True)
         if why:
-            return None, 0, why
+            return None, None, 0, why
         words = pdf.words(page_no, size[1], pdf.origin(page_no))
         stamps = gates.stamp_lines(cal)
         paint = _stamped_boxes(cal, stamps).get(page_no, []) + stamped_lines(stamps, words)
         left = [w for w in words if not audit.is_covered(w[0], paint)]
         if stamps and any(gates.stamps_in(stamps, " ".join(w[1] for w in line)) for line in audit.reading_lines(left)):
-            return None, 0, "a purchaser's line on the page could not be painted out"
+            return None, None, 0, "a purchaser's line on the page could not be painted out"
         page = pdf._doc[page_no - 1]
         try:
-            image = page.render(scale=dpi / 72.0).to_pil().convert("RGB")
+            image, held = page_part(page, box, scale)
         finally:
             page.close()
-        scale, pad = dpi / 72.0, audit.MASK_PAD
+        pad = audit.MASK_PAD
         draw = ImageDraw.Draw(image)
         for x0, top, x1, bottom in paint:
-            draw.rectangle([math.floor((x0 - pad) * scale), math.floor((top - pad) * scale), math.ceil((x1 + pad) * scale), math.ceil((bottom + pad) * scale)], fill=_MASK_RGB)
-        return image, len(paint), ""
+            if audit.intersect((x0 - pad, top - pad, x1 + pad, bottom + pad), held) is not None:
+                draw.rectangle([math.floor((x0 - pad - held[0]) * scale), math.floor((top - pad - held[1]) * scale), math.ceil((x1 + pad - held[0]) * scale), math.ceil((bottom + pad - held[1]) * scale)], fill=_MASK_RGB)
+        return image, held, len(paint), ""
     finally:
         pdf.close()
 

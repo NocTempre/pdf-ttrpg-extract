@@ -254,13 +254,14 @@ def test_a_heading_its_words_name_links_back_and_a_term_is_joined_to_the_heading
 
 def test_every_link_from_a_section_is_answered_by_its_target(tmp_path):
     for books in ([written(tmp_path / "a", "vv", "Tarrows"), written(tmp_path / "a", "ww", "Snibbets")], [contents_book(tmp_path / "b")],
-                  [contents_book(tmp_path / "c", short=True)], [with_keywords(contents_book(tmp_path / "d", short=True))]):
+                  [contents_book(tmp_path / "c", short=True)], [with_keywords(contents_book(tmp_path / "d", short=True))],
+                  [with_pictures(with_keywords(pictured_book(tmp_path / "e", "pa"))), with_pictures(pictured_book(tmp_path / "e", "pb"))]):
         made = wiki.make(books, WHEN)
         by = {t["title"]: t for t in made.tiddlers}
         pairs = [(t["title"], target) for t in made.tiddlers if "''See:''" in t["text"]
                  for target in re.findall(r"\[\[([^\]|]+)\]\]", t["text"].split("''See:''")[1].split("\n")[0])]
         # ... and every link from a term or a gathered name, the index's own included.
-        pairs += [(t["title"], target) for t in made.tiddlers if any(g in t.get("tags", "") for g in (wiki.INDEX, wiki.SHARED, wiki.ABBREVIATIONS, wiki.KEYWORDS))
+        pairs += [(t["title"], target) for t in made.tiddlers if any(g in t.get("tags", "") for g in (wiki.INDEX, wiki.SHARED, wiki.ABBREVIATIONS, wiki.KEYWORDS, wiki.PICTURES))
                   for target in re.findall(r"\[\[([^\]|]+)\]\]", t["text"])]
         assert pairs and all(f"[[{source}]]" in by[target]["text"] for source, target in pairs), [p for p in pairs if f"[[{p[0]}]]" not in by[p[1]]["text"]]
 
@@ -328,3 +329,126 @@ def test_the_command_reads_the_keywords_of_a_book_with_a_tag_store(tmp_path):
     assert record["books"]["vorls"]["keywords"] is True and record["version"] == wiki.VERSION
     assert by[wiki.KEYWORDS]["text"] == "* [[gribble key]]\n* [[gribble wall]]"
     assert "''Defined in:'' [[VAULTS]], page" in by["gribble wall"]["text"] and "''Keywords:'' [[gribble key]] · [[gribble wall]]" in by["VAULTS"]["text"]
+
+
+def pictured_book(tmp_path, alias: str):
+    """A picture before the first heading, two under TUMBLING and one under Vorl Herding; "Tumbling" is an index term."""
+    b = BookBuilder(alias)
+    b.add("", "picture", height=60.0)
+    b.page_turn()
+    b.heading("TUMBLING")
+    b.text("A vorl tumbles past the gate; vorl herding brings it home at dusk.")
+    b.add("", "picture", height=60.0)
+    b.add("", "picture", height=60.0)
+    b.page_turn()
+    b.heading("Vorl Herding")
+    b.text("Grey vorls are herded at dusk, and tumbling ones are herded twice.")
+    b.add("", "picture", height=60.0)
+    b.page_turn()
+    index_head = b.heading("Index")
+    index_line = b.text("Tumbling 2")
+    built = b.build()
+    cal = Calibration(built, profile_for(built))
+    unread = {index_head.id: "index", index_line.id: "index"}
+    source = sourcedoc.make(cal, unread, made_from={"outline": "synthetic", "profile": sourcedoc.profile_digest(cal)})
+    out = tmp_path / alias / "source" / f"{alias}.md"
+    sourcedoc.write(source, out, title=f"{alias}: source document")
+    _, entries = sourcedoc.read(out)
+    return wiki.Book(alias, f"Book {alias}", cal, entries, out.parent, navigation.make(cal, None, unread))
+
+
+def with_pictures(book):
+    """The book with what a run said of its four pictures, as `modeldepicts.stored` gives it, one answer
+    in error and one for a picture the source document does not hold."""
+    import dataclasses
+
+    from ttrpg_extract.modeldepicts import Depicted, Subject
+
+    front, first, second, herded = [b for b in book.cal.book.blocks if b.label == "picture"]
+
+    def said(block, kinds=(), subjects=(), **more):
+        return Depicted(f"{book.alias}-g{block.order:05d}", block.id, block.page, "m", kinds=kinds, subjects=subjects, **more)
+
+    return dataclasses.replace(book, depicted=(
+        said(front, ("ornament",)),
+        said(first, ("creature", "character"), (Subject("Ser Hollin", in_text=True), Subject("goblin"), Subject("dusk"))),
+        said(second, error="max_tokens"),
+        said(herded, ("creature",), (Subject("goblins", in_caption=True), Subject("tumbling"), Subject("order #123456"))),
+        dataclasses.replace(said(herded, ("map",), (Subject("lost keep"),)), picture_id="#/pictures/99"),
+    ))
+
+
+def test_a_picture_is_found_by_its_kind_and_subject_and_linked_both_ways_with_its_section(tmp_path):
+    book = with_pictures(with_keywords(pictured_book(tmp_path, "pa")))
+    made = wiki.make([book], WHEN)
+    by = {t["title"]: t for t in made.tiddlers}
+    kind = lambda k: f"{wiki.PICTURES}: {k}"  # noqa: E731
+    # A creature that is a character too is under both kinds, as stored; the unnamed one under one.
+    assert by[kind("creature")]["text"] == wiki.PRAGMA + "\n\n* [[TUMBLING]], page 2: [[Ser Hollin]] · [[goblin]] · [[dusk]]\n* [[Vorl Herding]], page 3: [[goblin]] · [[Tumbling]]"
+    assert "Vorl Herding" not in by[kind("character")]["text"] and by[kind("creature")]["tags"] == wiki.PICTURES
+    assert by[kind("ornament")]["text"].endswith("* [[Book pa]], page 1") and f"''Pictures:'' [[{kind('ornament')}]]" in by["Book pa"]["text"], "a picture before the first heading stands in the book's tiddler"
+    # A subject lists its pictures, singular and plural as one, and says where the book prints it.
+    assert by["goblin"]["text"] == wiki.PRAGMA + f"\n\n''Pictured in:''\n\n* [[TUMBLING]], page 2: [[{kind('creature')}]] · [[{kind('character')}]]\n* [[Vorl Herding]], page 3: [[{kind('creature')}]] (named in its caption)"
+    assert by["Ser Hollin"]["text"].endswith("(named in the text around it)") and by["goblin"]["tags"] == wiki.PICTURES
+    # One the index or a keyword holds joins that tiddler.
+    assert "''Pictured in:''\n\n* [[Vorl Herding]], page 3" in by["Tumbling"]["text"] and by["Tumbling"]["tags"] == wiki.INDEX
+    assert "''Pictured in:''\n\n* [[TUMBLING]], page 2" in by["dusk"]["text"] and by["dusk"]["tags"] == wiki.KEYWORDS
+    assert f"''Pictures:'' [[{kind('creature')}]] · [[{kind('character')}]] · [[dusk]] · [[goblin]] · [[Ser Hollin]]" in by["TUMBLING"]["text"]
+    listed = by[wiki.PICTURES]
+    assert listed["tags"] == wiki.ROOT and wiki.PICTURES_NOTE in listed["text"] and f"* [[{kind('creature')}]]: 2" in listed["text"]
+    assert _named(listed["list"]) == [kind("creature"), kind("character"), kind("ornament"), "goblin", "Ser Hollin"]
+    # What is not shown is counted: no answer, no such picture in the document, a purchaser's marks.
+    assert made.counts["pictures unanswered"] == made.counts["pictures not in the document"] == made.counts["subjects held"] == 1
+    assert kind("map") not in by and "123456" not in json.dumps(made.tiddlers) and "lost keep" not in by
+    titles = set(by)
+    assert set(re.findall(r"\[\[(?:[^|\]]*\|)?([^\]]+)\]\]", " ".join(t["text"] for t in made.tiddlers))) <= titles
+    report = wiki.render(made, [book])
+    assert "3 picture(s) listed" in report and "goblin" not in report and "hollin" not in report.lower()
+
+
+def test_pictures_of_several_books_share_their_kinds_and_a_book_with_no_run_is_built_as_before(tmp_path):
+    one, two = pictured_book(tmp_path, "pa"), pictured_book(tmp_path, "pb")
+    made = wiki.make([with_pictures(one), two], WHEN)
+    by = {t["title"]: t for t in made.tiddlers}
+    assert "//Book pa//, page 2" in by[f"{wiki.PICTURES}: creature"]["text"] and "Book pb" not in by[f"{wiki.PICTURES}: creature"]["text"]
+    assert "no picture run: pb" in wiki.render(made, [with_pictures(one), two])
+    bare = wiki.make([one, two], WHEN)
+    assert not any(t["title"].startswith(wiki.PICTURES) or "''Pictures:''" in t["text"] or "Pictured in" in t["text"] for t in bare.tiddlers)
+    assert "no picture run: pa, pb" in wiki.render(bare, [one, two])
+
+
+def test_the_command_reads_a_picture_run_of_this_extraction_and_passes_over_one_of_another(tmp_path):
+    from ttrpg_extract import cli, modeldepicts, paths, store
+    from ttrpg_extract.models import PageRequest, RawTagResult
+
+    book = pictured_book(tmp_path / "made", "pa")
+    root = tmp_path / "data"
+    store.save_extraction(root, "pa", {}, book.cal.book)
+    store.save_profile(root, book.cal.profile)
+    home = paths.source_dir(root, "pa")
+    home.mkdir(parents=True)
+    for f in book.source.iterdir():
+        if f.is_file():
+            (home / f.name).write_bytes(f.read_bytes())
+
+    def built_wiki():
+        assert cli.main(["--data-dir", str(root), "wiki", "--book", "pa", "--name", "pics", "--empty", str(tmp_path / "none.html")]) == cli.EXIT_OK
+        out = paths.exports_dir(root)
+        return {t["title"]: t for t in json.loads((out / "pics.tiddlers.json").read_text(encoding="utf-8"))}, store.read_json(out / "pics.json")
+
+    by, record = built_wiki()
+    assert record["books"]["pa"]["pictures"] is False and wiki.PICTURES not in by, "no run: built without"
+    picture = [b for b in book.cal.book.blocks if b.label == "picture"][-1]
+    request = PageRequest(request_id="pa-g1", book="pa", page=picture.page, blocks=(picture,))
+    run = paths.depicts_dir(root, "pa", modeldepicts.PROMPT_VERSION, "m")
+    run.mkdir(parents=True)
+    store.write_jsonl(run / "requests.jsonl", [request])
+    store.write_jsonl(run / "raw.jsonl", [RawTagResult(request_id="pa-g1", prompt_version=modeldepicts.PROMPT_VERSION, model="m", payload={"kinds": ["creature"], "subjects": ["goblin"]})])
+    batch = {"collected_sha": store.jsonl_digest([request])}
+    store.write_json(run / "batch.json", {**batch, "extraction": "another"})
+    by, record = built_wiki()
+    assert record["books"]["pa"]["pictures"] is False and "goblin" not in by, "a run of another extraction is passed over"
+    store.write_json(run / "batch.json", {**batch, "extraction": book.cal.book.extraction_id})
+    by, record = built_wiki()
+    assert record["books"]["pa"]["pictures"] is True and record["version"] == wiki.VERSION
+    assert "[[Vorl Herding]], page 3" in by["goblin"]["text"] and "[[goblin]]" in by["Vorl Herding"]["text"]

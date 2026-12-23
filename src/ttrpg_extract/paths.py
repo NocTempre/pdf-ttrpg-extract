@@ -184,6 +184,13 @@ def depicts_dir(root: Path, book: str, prompt_version: str, run: str) -> Path:
     return book_dir(root, book) / "depicts" / prompt_version / re.sub(r"[^A-Za-z0-9._-]", "_", run)
 
 
+def walls_dir(root: Path, book: str) -> Path:
+    """Where a book's maps made into walls are written (D160): each map's
+    recipe, resolved walls, Universal VTT file and overlay. The last two hold
+    the map's picture."""
+    return book_dir(root, book) / "walls"
+
+
 def exports_dir(root: Path) -> Path:
     """The versions built of one or several books (`export`)."""
     return root / "_exports"
@@ -276,6 +283,11 @@ def abbreviations_path(root: Path, book: str) -> Path:
     so. The library's are in `abbreviations.json` and `.csv` in the data
     directory itself."""
     return book_dir(root, book) / "abbreviations.json"
+
+
+def cells_path(root: Path, book: str) -> Path:
+    """What the check of the book's table cells against its page text found (`cellcheck`, D159)."""
+    return book_dir(root, book) / "cells.json"
 
 
 def navigation_path(root: Path, book: str) -> Path:

@@ -30,6 +30,14 @@ array of objects whose every value is a string (TiddlerFiles, tiddlywiki.com).
   gathered name of its words or is a tiddler of its own, which lists the
   sections that define it and those it is located in, and each such section
   links to it. A book without a tag store is built without them.
+- When a book has a collected picture run (D153), what a model said each
+  picture shows (D158): one tiddler for each kind, listing its pictures by the
+  section each stands in, with their subjects; and each subject, joined to the
+  gathered name or keyword of its words or a tiddler of its own, listing the
+  sections it is pictured in. Each such section links to the kinds and
+  subjects of its pictures. The tags are printed as stored, and the list of
+  them says that no check was made of what a picture shows. A book without
+  such a run is built without them.
 
 The book's words are printed as written. TiddlyWiki reads some sequences as
 markup (`''`, `//`, `[[`, a line opening with `!`); each such sequence is
@@ -48,10 +56,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import containers, navigation, snips, sourcedoc, textnorm
+from . import containers, gates, navigation, snips, sourcedoc, textnorm
 from .calibration import Calibration
+from .modeldepicts import KINDS, Depicted
 
-VERSION = 4
+VERSION = 5
 HEADINGS = ("heading", "section_heading")
 JOIN = "‍"
 PIPE = "∣"
@@ -61,6 +70,8 @@ INDEX = "Index"
 SHARED = "Shared headings"
 ABBREVIATIONS = "Abbreviations"
 KEYWORDS = "Keywords"
+PICTURES = "Pictures"
+PICTURES_NOTE = "//What each picture shows was said by a model shown the picture, its caption and the text around it. It was not checked against the picture.//"
 # Each character of a doubled mark ('' // __ ^^ ,, ~~ [[ ]] {{ }} << >> @@ `` --)
 # that the same character follows, so a run of three is broken twice; a "<"
 # that opens an HTML tag or widget; an entity.
@@ -82,6 +93,7 @@ class Book:
     navigation: Mapping | None = None
     abbreviations: Mapping | None = None  # the book's `abbreviations.record`, made from the same extraction
     keywords: Sequence[Mapping] | None = None  # the `keyword` rows of `snips.rows` (text, block, basis, folio), from the same extraction
+    depicted: Sequence[Depicted] | None = None  # what `modeldepicts.stored` holds for the same extraction
 
 
 @dataclass
@@ -135,6 +147,8 @@ def make(books: Sequence[Book], when: datetime | None = None) -> Made:
     made = Made()
     stamp = (when or datetime.now(timezone.utc)).strftime("%Y%m%d%H%M%S%f")[:17]
     taken: set[str] = {ROOT, INDEX, SHARED, ABBREVIATIONS, KEYWORDS}
+    if any(b.depicted is not None for b in books):  # a wiki with no picture run keeps the titles it had
+        taken.add(PICTURES)
 
     def unique(title: str, *more: str, bare: bool = True) -> str:
         for t in ((title,) if bare else ()) + tuple(f"{title} ({m})" for m in more):
@@ -307,6 +321,56 @@ def make(books: Sequence[Book], when: datetime | None = None) -> Made:
         parts = [("''Defined in:'' " + " · ".join(f"{_link(t)}, page {f}" for t, f in defined))] if defined else []
         return parts + ([grouped("Keyword in", found)] if found else [])
 
+    # What the books' picture runs say each picture shows: a row a picture, in reading order, with the section
+    # it stands in; each subject joins the gathered name or the keyword of its words, keyed as a keyword is.
+    shown: list[dict] = []
+    subjects: dict[str, Counter] = {}  # a subject's key -> its words as given
+    for b in books:
+        stamps = gates.stamp_lines(b.cal) if b.depicted else frozenset()
+        for p in b.depicted or ():
+            if p.error:
+                made.counts["pictures unanswered"] += 1
+                continue
+            if (b.alias, p.picture_id) not in section_of:  # ruled out of the source document since it was asked
+                made.counts["pictures not in the document"] += 1
+                continue
+            held: dict[str, str] = {}  # key -> where the book prints the subject, when it does
+            for s in p.subjects:
+                if gates.holds_stamp_mark(s.words) or (stamps and gates.stamps_in(stamps, s.words)):
+                    made.counts["subjects held"] += 1
+                    continue
+                if key := snips._term_key(s.words):
+                    subjects.setdefault(key, Counter())[_clean_title(s.words)] += 1
+                    held[key] = held.get(key) or ("named in its caption" if s.in_caption else "named in the text around it" if s.in_text else "")
+            if p.kinds or held:
+                shown.append({"at": place(b.alias, p.picture_id), "folio": b.cal.folio(p.page), "kinds": p.kinds, "subjects": held})
+    kind_titles = {k: unique(f"{PICTURES}: {k}") for k in KINDS if any(k in p["kinds"] for p in shown)}
+    subject_titles = {key: by_term.get(key) or kw_titles.get(key) or unique(words.most_common(1)[0][0], "pictured")
+                      for key, words in sorted(subjects.items(), key=lambda x: x[1].most_common(1)[0][0].casefold())}
+    subject_of = {title: key for key, title in subject_titles.items()}
+    shown_at: dict[str, list[dict]] = defaultdict(list)  # a section's or book's title -> the pictures that stand in it
+    for p in shown:
+        shown_at[p["at"]].append(p)
+
+    def picture_line(target: str) -> str:
+        """The kinds, then the subjects, of the pictures that stand in this section."""
+        here = shown_at.get(target, ())
+        found = [kind_titles[k] for k in KINDS if any(k in p["kinds"] for p in here)]
+        found += sorted({subject_titles[s] for p in here for s in p["subjects"]}, key=str.casefold)
+        made.counts["picture links"] += len(found)
+        return (f"\n\n''{PICTURES}:'' " + " · ".join(_link(t) for t in found)) if found else ""
+
+    def picture_row(p: Mapping, tags: Sequence[str], note: str = "") -> str:
+        book = f", //{plain(names[book_of[p['at']]])}//" if len(books) > 1 and p["at"] not in names.values() else ""
+        return f"* {_link(p['at'])}{book}, page {p['folio']}" + (": " + " · ".join(_link(t) for t in tags) if tags else "") + (f" ({note})" if note else "")
+
+    def pictured(title: str) -> list[str]:
+        """The pictures the subject of this tiddler is said to be in, by the section each stands in."""
+        key = subject_of.get(title)
+        rows = [picture_row(p, [kind_titles[k] for k in p["kinds"]], p["subjects"][key]) for p in shown if key in p["subjects"]] if key else []
+        made.counts["longest subject"] = max(made.counts["longest subject"], len(rows))
+        return ["''Pictured in:''\n\n" + "\n".join(rows)] if rows else []
+
     def short_line(target: str, found: set[str]) -> str:
         found = found | said_at.get(target, set())
         made.counts["short links"] += len(found)
@@ -396,6 +460,7 @@ def make(books: Sequence[Book], when: datetime | None = None) -> Made:
                 printed_in[s].append(title)
             text += short_line(title, prints)
             text += kw_line(title, [*links, own])
+            text += picture_line(title)
             tags = [titles[(b.alias, parent)] if parent else names[b.alias]]
             kids = order.get(ident, ())
             sections[title] = tiddler(title, f"{PRAGMA}\n\n{text}", tags, book=b.alias, folio=folio, page=page, block=ident,
@@ -403,7 +468,7 @@ def make(books: Sequence[Book], when: datetime | None = None) -> Made:
             made.tiddlers.append(sections[title])
         front = "\n\n".join(bodies.get(None, ()))
         tree = f"<<toc-selective-expandable tag:\"\"\"{names[b.alias]}\"\"\">>"
-        front += indexed_under(names[b.alias], ()) + short_line(names[b.alias], set()) + kw_line(names[b.alias], ())
+        front += indexed_under(names[b.alias], ()) + short_line(names[b.alias], set()) + kw_line(names[b.alias], ()) + picture_line(names[b.alias])
         made.tiddlers.append(tiddler(names[b.alias], f"{PRAGMA}\n\n{front.strip()}\n\n{tree}" if front else tree, [ROOT], book=b.alias, list=" ".join(_quoted(k) for k in order.get(None, ()))))
     # Each link back: a section that another's words name lists that other.
     for title, made_one in sections.items():
@@ -424,6 +489,7 @@ def make(books: Sequence[Book], when: datetime | None = None) -> Made:
         if title in kw_of:
             parts += kw_parts(title, [t for t, _ in at] + headed + named_in.get(title, []))
             made.counts["keywords joined"] += 1
+        parts += pictured(title)
         made.tiddlers.append(tiddler(title, f"{PRAGMA}\n\n" + "\n\n".join(parts), [INDEX if at else SHARED]))
         made.counts["terms" if at else "names"] += 1
     if term_titles:
@@ -433,10 +499,26 @@ def make(books: Sequence[Book], when: datetime | None = None) -> Made:
     # Each keyword that no gathered name took.
     own_kw = sorted((t for t in kw_of if t not in gathered.values()), key=str.casefold)
     for title in own_kw:
-        made.tiddlers.append(tiddler(title, f"{PRAGMA}\n\n" + "\n\n".join(kw_parts(title, [])), [KEYWORDS]))
+        made.tiddlers.append(tiddler(title, f"{PRAGMA}\n\n" + "\n\n".join(kw_parts(title, []) + pictured(title)), [KEYWORDS]))
         made.counts["keywords"] += 1
     if own_kw:
         made.tiddlers.append(tiddler(KEYWORDS, "\n".join(f"* {_link(t)}" for t in own_kw), [ROOT]))
+    # Each kind of picture and each subject no other tiddler took, then the list of them all.
+    for kind, title in kind_titles.items():
+        rows = [picture_row(p, [subject_titles[s] for s in p["subjects"]]) for p in shown if kind in p["kinds"]]
+        made.tiddlers.append(tiddler(title, f"{PRAGMA}\n\n" + "\n".join(rows), [PICTURES]))
+    own_subjects = sorted((t for t in subject_of if t not in kw_of and t not in gathered.values()), key=str.casefold)
+    for title in own_subjects:
+        made.tiddlers.append(tiddler(title, f"{PRAGMA}\n\n" + "\n\n".join(pictured(title)), [PICTURES]))
+    made.counts["pictures tagged"] = len(shown)
+    made.counts["subjects"], made.counts["subjects joined"] = len(own_subjects), len(subject_of) - len(own_subjects)
+    if shown:
+        text = f"{PRAGMA}\n\n{PICTURES_NOTE}"
+        if kind_titles:
+            text += "\n\n''By kind:''\n\n" + "\n".join(f"* {_link(t)}: {sum(k in p['kinds'] for p in shown)}" for k, t in kind_titles.items())
+        if subject_of:
+            text += "\n\n''By subject:''\n\n" + "\n".join(f"* {_link(t)}" for t in sorted(subject_of, key=str.casefold))
+        made.tiddlers.append(tiddler(PICTURES, text, [ROOT], list=" ".join(_quoted(t) for t in [*kind_titles.values(), *own_subjects])))
     # Each short form: what it stands for and where that is said, then the sections that print it.
     for short, title in sorted(short_titles.items(), key=lambda x: x[1].casefold()):
         lines = []
@@ -490,5 +572,7 @@ def render(made: Made, books: Sequence[Book]) -> str:
         f"links       {c['links']} link(s) from a section to a term or heading its words name; " + (f"{c['pipes']} '|' in table cells printed as '{PIPE}'" if c["pipes"] else "no '|' in a table cell"),
         f"short forms {c['abbreviations']} abbreviation(s) from the books' records, {c['short links']} link(s) from a section that prints or says one, at most {c['longest printed']} sections printing one; no record: " + (", ".join(b.alias for b in books if not (b.abbreviations or {}).get("abbreviations")) or "none"),
         f"keywords    {c['keywords']} keyword(s) of their own and {c['keywords joined']} joined to a gathered name, from the tag stores; {c['keyword links']} link(s) from a section to one, at most {c['longest keyword']} sections on one; no tag store: " + (", ".join(b.alias for b in books if b.keywords is None) or "none"),
+        f"shown       {c['pictures tagged']} picture(s) listed by what a model said they show, not checked against the picture; {c['subjects']} subject(s) of their own and {c['subjects joined']} joined to a gathered name or keyword; {c['picture links']} link(s) from a section to a kind or subject, at most {c['longest subject']} pictures on one subject; "
+        f"left out: {c['pictures unanswered']} with no answer, {c['pictures not in the document']} not in the source document, {c['subjects held']} subject(s) with a purchaser's marks; no picture run: " + (", ".join(b.alias for b in books if b.depicted is None) or "none"),
         "no index    " + (", ".join(b.alias for b in books if not (b.navigation or {}).get("index")) or "every book has a matched index"),
     ])

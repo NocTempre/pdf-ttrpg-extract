@@ -31,7 +31,7 @@ ttrpg-extract = "ttrpg_extract.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-ttrpg_extract = ["vocabulary.json", "games.toml", "panel.html", "icon.svg"]
+ttrpg_extract = ["vocabulary.json", "games.toml", "panel.html", "icon.svg", "walltrace.mjs"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

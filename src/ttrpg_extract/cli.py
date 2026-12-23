@@ -22,7 +22,7 @@ from . import canon as canon_mod
 from pydantic import ValidationError
 
 from . import paths, store, stream, textnorm
-from .calibration import Calibration
+from .calibration import Calibration, CoherenceError
 from .models import PageRequest, RawTagResult
 
 EXIT_OK = 0
@@ -999,7 +999,7 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
 def cmd_wiki(args: argparse.Namespace, root: Path) -> int:
     """A TiddlyWiki of one book or several, cross-linked within them, from
     their source documents and their matched contents and index."""
-    from . import abbreviations, naming, snips, sourcedoc, wiki
+    from . import abbreviations, modeldepicts, naming, snips, sourcedoc, wiki
 
     books, ready = list(dict.fromkeys([args.book, *(args.more or ())])), []
     for book in books:  # all of them are looked at before anything is written
@@ -1024,8 +1024,9 @@ def cmd_wiki(args: argparse.Namespace, root: Path) -> int:
         keywords = None if items is None else [
             {k: r[k] for k in ("text", "block", "basis", "folio")}
             for r in snips.rows(snips.Book(book, naming.labelled(root, book), cal, items, nav, _sections(root, book, cal))).rows if r["what"] == "keyword"]
+        depicted, _ = modeldepicts.stored(root, cal)  # a book with no picture run of this extraction is built without what its pictures show
         _say(f"-- {book}: read")
-        ready.append(wiki.Book(book, naming.labelled(root, book), cal, entries, written.parent, nav, short, keywords))
+        ready.append(wiki.Book(book, naming.labelled(root, book), cal, entries, written.parent, nav, short, keywords, depicted))
     out, name = paths.exports_dir(root), args.name or f"{'-'.join(books)[:60]}-wiki"
     if name != Path(name).name or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
         _say("REFUSED: a name holds small letters, figures and hyphens only")
@@ -1045,7 +1046,7 @@ def cmd_wiki(args: argparse.Namespace, root: Path) -> int:
         _say(f"wiki written: {out / f'{name}.html'}, to open in a browser, and its tiddlers alone in {name}.tiddlers.json")
     else:
         _say(f"wiki written: {out / f'{name}.tiddlers.json'}; import it into a TiddlyWiki. No HTML file: TiddlyWiki's empty file is not at {empty} (deploy/install.sh fetches it)")
-    store.write_json(out / f"{name}.json", {"kind": "wiki", "version": wiki.VERSION, "books": {b.alias: {"index": bool((b.navigation or {}).get("index")), "abbreviations": bool((b.abbreviations or {}).get("abbreviations")), "keywords": b.keywords is not None} for b in ready}, "files": files, "checks_clean": True, **dict(made.counts)})
+    store.write_json(out / f"{name}.json", {"kind": "wiki", "version": wiki.VERSION, "books": {b.alias: {"index": bool((b.navigation or {}).get("index")), "abbreviations": bool((b.abbreviations or {}).get("abbreviations")), "keywords": b.keywords is not None, "pictures": b.depicted is not None} for b in ready}, "files": files, "checks_clean": True, **dict(made.counts)})
     return EXIT_OK
 
 
@@ -1834,6 +1835,138 @@ def cmd_source(args: argparse.Namespace, root: Path) -> int:
     return EXIT_OK if found.clean and not tagstore.unplaced(found_tags, items) else EXIT_GATE
 
 
+def cmd_walls(args: argparse.Namespace, root: Path) -> int:
+    """Make a map printed on a square grid into walls (D160), in two steps.
+    First its grid is found and every mode of the wall tracer tried: a recipe
+    with no walls and an overlay a mode are written, and it exits 3, for a
+    person to look. Then --pick names the mode to go by, and the resolved
+    walls, a Universal VTT file and their overlay are written. --retrace goes
+    by the stored recipe as it stands, a person's corrections among it."""
+    from . import mapwalls, pictures
+
+    cal = _calibration(root, args.book)
+    tracer = mapwalls.tracer_path(args.tracer)
+    pdf, why = _source_pdf(args, root, args.book)
+    if pdf is None:
+        _say(f"REFUSED: {why or 'the map is drawn from the PDF: pass --pdf or --pdf-dir'}; nothing was written")
+        return EXIT_REFUSED
+    block = cal.by_id.get(f"#/pictures/{args.picture.rsplit('/', 1)[-1]}")
+    if block is None or block.label != "picture":
+        _say("REFUSED: the extraction holds no such picture; nothing was written")
+        return EXIT_REFUSED
+    page, box = block.page, (block.bbox.x0, block.bbox.top, block.bbox.x1, block.bbox.bottom)
+    if args.box:
+        box = args.box
+    home, name = paths.walls_dir(root, args.book), block.id.rsplit("/", 1)[-1]
+    recipe_path = home / f"{name}.recipe.json"
+    held = None
+    if args.retrace or args.pick:
+        if not recipe_path.is_file():
+            _say("REFUSED: no recipe is stored for this picture; run it without --retrace or --pick first")
+            return EXIT_REFUSED
+        held = store.read_json(recipe_path)
+        if held.get("extraction") != cal.book.extraction_id:
+            _say("REFUSED: the stored recipe was made from another extraction; nothing was written")
+            return EXIT_REFUSED
+        if args.box is None:
+            box = mapwalls.crop_of(held["crop"])
+        if args.pick:
+            held = mapwalls.picked(held, args.pick)
+    elif recipe_path.is_file() and not args.replace:
+        _say("REFUSED: a recipe is stored for this picture; --pick or --retrace goes by it, --replace finds a new one and loses its corrections")
+        return EXIT_REFUSED
+
+    def draw(part, scale):
+        image, at, _, not_drawn = pictures.part_painted(cal, pdf, page, part, scale)
+        if image is None:
+            raise mapwalls.MapWallsError(not_drawn)
+        return image, at
+
+    recipe, made, offers = mapwalls.read_map(draw, tracer, page, box, held)
+    recipe |= {"extraction": cal.book.extraction_id, "picture": block.id}
+    if args.feet:
+        recipe["grid"] |= {"distance": args.feet, "units": "ft"}
+    grid, crop = mapwalls.Grid.of(recipe["grid"]), mapwalls.crop_of(recipe["crop"])
+    image, at = draw(crop, min(args.square / grid.px, (mapwalls.MAX_PIXELS / ((crop[2] - crop[0]) * (crop[3] - crop[1]))) ** 0.5))
+    sheet = mapwalls.on_squares(image, at, grid, args.square)
+    home.mkdir(parents=True, exist_ok=True)
+    store.write_json(recipe_path, recipe)
+    _, cols, rows = mapwalls.frame(grid, crop)
+    _say(f"grid        {grid.px:.2f} x {grid.py:.2f} pt a square, {cols} x {rows} squares{'' if held and held.get('grid') else ': found, check it on an overlay'}")
+    # What an earlier run drew from another recipe is not left beside this one.
+    for stale in (f"{name}.uvtt", f"{name}.walls.json", f"{name}.png", *(() if made else (f"{name}.{m}.png" for m in mapwalls.MODES))):
+        (home / stale).unlink(missing_ok=True)
+    if made is None:
+        for offer in offers:
+            walls = offer.trace["walls"]
+            mapwalls.overlay(walls, grid, crop, sheet, args.square).save(home / f"{name}.{offer.mode}.png")
+            n = mapwalls.counts(walls)
+            _say(f"{offer.mode:<11} at {offer.trace['threshold']}: {n['walls']} wall(s), {n['doors']} door(s), {n['secret_doors']} secret, the same at {offer.run} of {len(mapwalls.THRESHOLDS)} thresholds; {name}.{offer.mode}.png")
+        _say("needs a person: look at the overlays, then run it with --pick MODE, or --pick MODE@THRESHOLD; when the grid is wrong, correct it in the recipe, take out its offers and run --retrace")
+        _say(f"written: {recipe_path.name} and {len(offers)} overlay(s) in {home}")
+        return EXIT_GATE
+    walls = made["walls"]
+    mapwalls.overlay(walls, grid, crop, sheet, args.square).save(home / f"{name}.png")
+    store.write_json(home / f"{name}.walls.json", {"extraction": cal.book.extraction_id, "page": page, "tracer": made["version"], "walls": walls})
+    store.write_json(home / f"{name}.uvtt", mapwalls.uvtt(walls, grid, crop, sheet, args.square))
+    n = mapwalls.counts(walls)
+    _say(f"settings    {made['mode']} at {made['threshold']}: by the recipe, {len(recipe['walls'].get('corrections', []))} correction(s)")
+    _say(f"walls       {n['walls']} wall(s), {n['doors']} door(s), {n['secret_doors']} secret door(s) written as plain walls in the .uvtt, {n['seen_through']} seen through")
+    _say("not checked: whether the walls are the map's; look at the overlay. No light is placed, and a .uvtt does not say what a square measures")
+    _say(f"written: {recipe_path.name}, {name}.walls.json, {name}.uvtt and {name}.png in {home}")
+    return EXIT_OK
+
+
+def cmd_walls_check(args: argparse.Namespace, root: Path) -> int:
+    """Score `walls` against the finished recipes of the module's register,
+    each map given by its crop alone. Prints and stores figures, no picture
+    and no wall."""
+    import pypdfium2
+
+    from . import mapwalls, pictures
+
+    tracer = mapwalls.tracer_path(args.module)
+    given = json.loads(args.pdfs)
+    rows = [r for r in mapwalls.finished(Path(args.module), sorted(given)) if not args.only or r["id"] in args.only.split(",")]
+    if not rows:
+        _say("REFUSED: the module's register holds no walled square map of these books")
+        return EXIT_REFUSED
+    out = []
+    for row in rows:
+        pdf = pypdfium2.PdfDocument(given[row["id"].split(".")[0]])
+        page = pdf[row["pages"][0] - 1]
+        try:
+            one = mapwalls.score(row, lambda box, scale, page=page: pictures.page_part(page, box, scale), tracer)
+        except mapwalls.MapWallsError as error:
+            one = {"id": row["id"], "refused": str(error)}
+        finally:
+            page.close()
+            pdf.close()
+        out.append(one)
+        _say(json.dumps(one))
+    root.mkdir(parents=True, exist_ok=True)
+    store.write_json(root / "_walls-check.json", out)
+    with_rooms = [r for r in out if r.get("bare", {}).get("rooms", [0, 0])[1]]
+    _say(f"{len(out)} drawing(s), {len(with_rooms)} with a room to meet; every room met:")
+    met = lambda one: bool(one) and one["rooms"][0] == one["rooms"][1]  # noqa: E731
+    for way, what in (("own", "by an offer, from the crop alone"), ("given_grid", "by an offer, on the recipe's grid")):
+        _say(f"  {sum(any(met(o) for o in r.get(way, {}).values()) for r in with_rooms):>3} {what}")
+    for way, what in (("best", "by the nearest setting swept, on the recipe's grid"), ("bare", "by the recipe's setting without its corrections")):
+        _say(f"  {sum(met(r.get(way)) for r in with_rooms):>3} {what}")
+    return EXIT_OK
+
+
+def _box_arg(text: str) -> tuple[float, float, float, float]:
+    """`--box`: x0,top,x1,bottom in page points."""
+    try:
+        x0, top, x1, bottom = (float(v) for v in text.split(","))
+    except ValueError:
+        raise argparse.ArgumentTypeError("four numbers, x0,top,x1,bottom in page points") from None
+    if not (0 <= x0 < x1 and 0 <= top < bottom):
+        raise argparse.ArgumentTypeError("x0,top is the top left corner and x1,bottom the bottom right")
+    return x0, top, x1, bottom
+
+
 LAYOUT_HELP = (
     'how it is laid out: plain (default), a letter page in a serif; book, each book\'s own page, columns, type, colours and furniture, '
     'read from its stream, with its fonts and furniture taken from its PDF; or the settings as JSON: '
@@ -2015,6 +2148,70 @@ def cmd_navigation(args: argparse.Namespace, root: Path) -> int:
         _say(f"outline     {note}: contents and index pages are not known, so only bookmarks are matched")
     _say(f"written: {paths.navigation_path(root, args.book)}")
     return EXIT_OK
+
+
+def cmd_cells(args: argparse.Namespace, root: Path) -> int:
+    """Compare every table's cells with the text its page holds (D159).
+    Corrects nothing. Exits with the gate code when a table has a defect."""
+    import csv
+
+    from . import cellcheck
+
+    stored = paths.stored_books(root)
+    if args.book and args.book not in stored:
+        _say(f"REFUSED: {args.book} has no extraction and profile")
+        return EXIT_REFUSED
+    made: dict[str, dict] = {}
+    without: Counter[str] = Counter()
+    left: list[str] = []
+    for book in [args.book] if args.book else stored:
+        held, saved = paths.stream_dir(root, book), paths.docling_json_path(root, book)
+        why = "no stream" if not (held / "document.json").is_file() else "no saved Docling document" if not saved.is_file() else ""
+        cal = document = None
+        if not why:
+            document = store.read_json(held / "document.json")
+            try:
+                cal = _calibration(root, book)
+            except (CoherenceError, ValidationError):
+                # One book whose files do not fit each other does not stop the library.
+                if args.book:
+                    raise
+                why = "a profile that does not fit the extraction"
+        if not why and document.get("version") != stream.VERSION:  # type: ignore[union-attr]
+            why = "a stream of an older version"
+        elif not why and document["pdf"]["pages"] < max(cal.book.page_sizes, default=0):  # type: ignore[index,union-attr]
+            why = "a stream of another PDF"
+        if why:
+            without[why] += 1
+            left.append(book)
+            paths.cells_path(root, book).unlink(missing_ok=True)
+            continue
+
+        def page_of(n: int, held: Path = held) -> dict | None:
+            path = held / f"page-{n:04d}.json"
+            return store.read_json(path) if path.is_file() else None  # type: ignore[return-value]
+
+        found = cellcheck.check_book(cal, store.read_json(saved), document, page_of)  # type: ignore[arg-type]
+        made[book] = cellcheck.record(cal, document, found)  # type: ignore[arg-type]
+        store.write_json(paths.cells_path(root, book), made[book])
+        if args.book:
+            report = cellcheck.gate(found)
+            _say(f"gate {report.gate:<10} {report.status:<4} {len(report.findings)} finding(s); {report.note}")
+    if without:
+        _say("not checked " + "; ".join(f"{n} book(s) with {why}" for why, n in without.items()) + f": {' '.join(left)}")
+    if not made:
+        return EXIT_REFUSED
+    _say(cellcheck.render(made, args.limit))
+    if args.book:
+        _say(f"written: {paths.cells_path(root, args.book)}")
+    else:
+        with open(root / "cells.csv", "w", encoding="utf-8-sig", newline="") as fh:
+            out = csv.writer(fh, lineterminator="\n")
+            out.writerow(cellcheck.COLUMNS)
+            out.writerows(row for book, one in made.items() for row in cellcheck.rows(book, one))
+        _say(f"written: {root / 'cells.csv'}, and cells.json in each book's folder")
+    bad = any(t.get(kind) for one in made.values() for t in one["tables"] for kind in cellcheck.KINDS)
+    return EXIT_GATE if bad else EXIT_OK
 
 
 def cmd_abbreviations(args: argparse.Namespace, root: Path) -> int:
@@ -2582,6 +2779,7 @@ def _expected_pieces(cal: Calibration, comp, plan, swap, pages: Sequence[int]):
 
 
 def _parser() -> argparse.ArgumentParser:
+    from .mapwalls import TRACER_ENV
     from .marking import CHECK_SIZES as marking_check_sizes
     from .marking import SIZES as marking_sizes
 
@@ -2777,6 +2975,24 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--pdf", help="the book's source PDF, the one the extraction was made from: each picture is cropped from it")
     sp.add_argument("--pdf-dir", help="a folder holding the book's source PDF under the file name Docling recorded, found when one file has it or every file that has it holds the same bytes")
 
+    sp = add("walls", cmd_walls, "make a map on a square grid into walls and doors for a virtual tabletop: a recipe, a Universal VTT file and an overlay to check; no model")
+    sp.add_argument("--picture", required=True, help="the map's picture block, e.g. 12 for #/pictures/12")
+    sp.add_argument("--box", type=_box_arg, help="the part of its page that is the map, x0,top,x1,bottom in page points, to leave out a legend or a title; by default the picture's box")
+    sp.add_argument("--feet", type=float, help="the feet one square stands for, kept in the recipe")
+    sp.add_argument("--square", type=int, default=100, choices=range(50, 301), metavar="50-300", help="pixels to a square of the picture written (100)")
+    sp.add_argument("--pick", metavar="MODE[@THRESHOLD]", help="write the walls of this one of the stored recipe's offers, e.g. stroke, or of a threshold you state, stroke@120")
+    sp.add_argument("--retrace", action="store_true", help="go by the stored recipe, its grid, settings and corrections, and find only what it lacks")
+    sp.add_argument("--replace", action="store_true", help="find a new recipe in place of the stored one")
+    sp.add_argument("--tracer", help=f"a checkout of foundryvtt-acks-extras, whose wall tracer is run (or set {TRACER_ENV}); needs Node")
+    sp.add_argument("--pdf", help="the book's source PDF")
+    sp.add_argument("--pdf-dir", help=f"a folder holding the book's PDF under the name Docling recorded (or set {paths.PDF_DIR_ENV})")
+
+    sp = sub.add_parser("walls-check", help="score `walls` against the finished map recipes of a foundryvtt-acks-extras checkout; prints figures only")
+    sp.set_defaults(func=cmd_walls_check)
+    sp.add_argument("--module", required=True, help="the checkout")
+    sp.add_argument("--pdfs", required=True, help='each book\'s PDF by the register\'s name for it, as JSON: {"ax1": "path"}')
+    sp.add_argument("--only", help="only these scene ids, comma-separated")
+
     sp = add("tags", cmd_tags, "read every stored classification of the book into its tag store, each tag with its run and its check, and count what was refused")
     sp.add_argument("--outline-run", help="which collected outline run says what is unread today, for the projection, when there are several")
 
@@ -2902,6 +3118,11 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--book", help="read this book again and take the others as stored; without it, read every book")
     sp.add_argument("--limit", type=int, default=20, help="short forms with more than one sense to print; all are stored")
 
+    sp = sub.add_parser("cells", help="compare every table's cells with the text its page holds, over the whole library: printed rows merged, phrases cut between columns, columns joined, words left out; changes nothing (3: a table has a defect)")
+    sp.set_defaults(func=cmd_cells)
+    sp.add_argument("--book", help="check this book alone; without it, every stored book, with the list in cells.csv")
+    sp.add_argument("--limit", type=int, default=30, help="tables to print, those with the most defects first; all are stored")
+
     sp = sub.add_parser("navigation", help="match the book's contents, bookmarks and index to its headings and blocks, from the PDF's own links; no model")
     sp.set_defaults(func=cmd_navigation)
     sp.add_argument("--book", required=True)
@@ -2923,10 +3144,10 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     from .audit import AuditError
-    from .calibration import CoherenceError
     from .connections import ConnectionsError
     from .extract import ExtractionError
     from .index import IndexRefusedError
+    from .mapwalls import MapWallsError
     from .marking import MarkingError
     from .tagger import ImageError, KeyRefusedError
 
@@ -2934,7 +3155,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         root = paths.data_dir(args.data_dir)
         return args.func(args, root)
-    except (paths.DataDirError, store.StoreError, IndexRefusedError, CoherenceError, ExtractionError, AuditError, MarkingError, KeyRefusedError, ConnectionsError, ImageError) as exc:
+    except (paths.DataDirError, store.StoreError, IndexRefusedError, CoherenceError, ExtractionError, AuditError, MarkingError, KeyRefusedError, ConnectionsError, ImageError, MapWallsError) as exc:
         _say(f"REFUSED: {exc}")
         return EXIT_REFUSED
     except ValidationError as exc:
