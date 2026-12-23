@@ -302,6 +302,28 @@ def test_a_row_is_left_whole_when_the_cut_is_not_certain():
     assert cellcheck._count(["QuellBrindle"], [["Quell"], ["Brindle"]], cellcheck._key) is None, "no word is cut"
 
 
+@pytest.mark.parametrize("columns, top", (
+    ((("Vorl of the", "far Fen"), ("10", "25")), False),  # lower case under a capital
+    ((("Quell and", "Brindle"), ("10", "25")), False),  # a joining word at a line's end
+    ((("Vorl (one,", "two, or", "three)"), ("10", "25", "40")), False),  # a bracket open over three lines
+    ((("Terrain", "(Land)"), ("Loss", "Limit")), False),  # a bracket under a head
+    ((("Total", "Loss"), ("Highest", "Limit")), True),  # a head of two lines, with no figure
+))
+def test_lines_that_fill_every_cell_can_be_one_entry_wrapped(columns, top):
+    assert cellcheck._wraps(columns, top)
+
+
+@pytest.mark.parametrize("columns, top", (
+    ((("Vorl", "Quell"), ("10", "25")), False),
+    ((("Total", "Loss"), ("Highest", "Limit")), False),  # the same two lines under a head may be rows
+    ((("Name", "Vorl"), ("Cost", "10")), True),  # a head and the first row
+    ((("Vorl", "or"), ("10", "25")), False),  # an entry's second way
+    ((("N/A", "3"), ("claw", "horn")), False),
+))
+def test_rows_do_not_read_as_a_wrap(columns, top):
+    assert not cellcheck._wraps(columns, top)
+
+
 def test_two_numbers_in_the_first_cell_are_two_rows_though_the_rest_went_elsewhere():
     runs = [run(100, 106, "11-12"), run(100, 118, "13-14"), run(220, 106, "Vorl")]
     found = check([("11-12 13-14", "Vorl", "")], [(100, 124)], runs, 124)

@@ -65,7 +65,7 @@ from .calibration import Calibration
 from .extract import ExtractionError, to_top_origin
 from .models import Finding, GateReport, RowSplit
 
-VERSION = 4
+VERSION = 5
 GATE = "cells"
 KINDS = ("merged_rows", "cut_phrases", "joined_columns", "left_out")
 REASONS = ("values", "aligned", "spaced", "ruled", "labels", "numbers")
@@ -99,6 +99,8 @@ PAGE_TOLERANCE = 1.0  # points
 _VALUE = re.compile(r"[-+±×x$]?\d[\d,./+×x%-]*(?:d\d+(?:[-+]\d+)?)?[a-z%'\"+*]{0,4}", re.IGNORECASE)
 # Dots that lead the eye to a page number; a font can leave them unreadable.
 _LEADERS = re.compile(r"(?:[.\u2026\u00b7_\ufffd]\s?){5,}")
+# A word no entry ends in.
+_GOES_ON = re.compile(r"(?<![/\w])(?!^)(?:and|or|of|per|the|a|an|to|for|by)$", re.IGNORECASE)
 _BREAKS_OFF = ("-", ",", "/", "+", "x", "×")
 
 Box = tuple[float, float, float, float]
@@ -326,7 +328,8 @@ def _part(filled: Sequence[_Cell], marks: Sequence[_Word], size: float) -> tuple
     wrap of one cell: that cell alone has text on it and on the line before,
     no plain value, and it stands nearer the line above than the one below.
     A cell is cut between its own words, never inside one, and only when its
-    words are, letter by letter and mark by mark, those printed in its place."""
+    words are, letter by letter and mark by mark, those printed in its place.
+    Last, the lines must not read as one entry's (`_wraps`)."""
     if any(" | " in c.text or "\n" in c.text for c in filled):
         return (), "a cell holds the sign that parts cells"
     if any(c.rows != 1 for c in filled):
@@ -355,13 +358,42 @@ def _part(filled: Sequence[_Cell], marks: Sequence[_Word], size: float) -> tuple
         return (), "no second line fills the cells"
     bounds = list(zip(starts, (*starts[1:], len(lines))))
     cuts: list[Cut] = []
+    columns: list[list[str]] = []
     for cell, by in zip(filled, on):
         printed = [[w.text for k in range(a, b) for w in sorted(by.get(k, ()), key=lambda w: w.box[0])] for a, b in bounds]
         counts = _count(cell.text.split(), printed, _letters) or _count(cell.text.split(), printed, _key)
         if counts is None:
             return (), "a cell's words are not those printed, in their order"
         cuts += [(row, col, counts) for row, col in cell.at]
+        words, ends = cell.text.split(), [sum(counts[: k + 1]) for k in range(len(counts))]
+        columns.append([" ".join(words[a:b]) for a, b in zip([0, *ends], ends)])
+    if _wraps(columns, top=filled[0].row == 0):
+        return (), "its lines read as one entry that wraps"
     return tuple(sorted(cuts)), ""
+
+
+def _wraps(columns: Sequence[Sequence[str]], top: bool) -> bool:
+    """Whether lines that fill every cell are still the lines of one row: cells
+    can wrap side by side, as the heads of narrow columns and paragraphs set
+    beside each other do. `columns` holds each cell's text by printed row.
+    A bracket opened on one line and closed on a later one, a line that ends in
+    a joining word, one that opens in lower case under one that does not, or
+    one that opens with a bracket under one that does not, says the text goes
+    on. In the table's top row, a line with figures in less than a third of its
+    cells is more of the head."""
+    for column in columns:
+        for o, c in ("()", "[]"):
+            more = [t.count(o) - t.count(c) for t in column]
+            if any(m > 0 and min(more[k + 1 :], default=0) < 0 for k, m in enumerate(more)):
+                return True
+        for a, b in zip(column, column[1:]):
+            if not a or not b:
+                continue
+            capital = next((ch for ch in a if ch.isalpha()), "").isupper()
+            # "or" alone names an entry's second way, on a line of its own.
+            if _GOES_ON.search(a) or (b[0].islower() and capital and b != "or") or (b[0] in "([" and a[0] not in "(["):
+                return True
+    return top and any(sum(any(ch.isdigit() for ch in t) for t in line) < len(line) / 3 for line in list(zip(*columns))[1:])
 
 
 def _letters(text: str) -> str:

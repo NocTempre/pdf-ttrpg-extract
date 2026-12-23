@@ -2494,3 +2494,11 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - Not done: the mechanics index quotes a table's stored text, merged rows and all, since its claims are checked against the stored blocks. Moving words between rows, and mending columns, are not built.
 - Rejected: writing the split rows into the stored blocks, which changes the extraction's id; splitting with no ruling, which would change a book's output unread.
 - Cost: no model call.
+
+## 2026-12-23 — D164: A merged row is left whole when its lines read as one entry that wraps
+
+- Problem: the owner ran `cells --splits` over the library: 177 rows in 29 books could be split. All were read. 22 were wrong: heads of two or three lines, paragraphs set side by side, and two-column lists whose entries wrap in both columns at once. Each of their lines fills every cell, which D163 took for proof.
+- Ruling: such a row is left whole when its text says it goes on: a bracket opened on one line and closed on a later one, a line that ends in a joining word, one in lower case under one with a capital, one that opens with a bracket under one that does not; and, in the table's top row, a line with figures in less than a third of its cells. The words are read for this only; nothing is stored of them.
+- Measured on the same 177: 154 are split, every one a printed row, and 23 left whole. One of the 23 (jj 475) was right to split.
+- Rejected: leaving out the books by name; asking a model.
+- Cost: no model call.
