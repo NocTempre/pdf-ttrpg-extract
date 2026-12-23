@@ -290,6 +290,11 @@ def cells_path(root: Path, book: str) -> Path:
     return book_dir(root, book) / "cells.json"
 
 
+def row_splits_path(root: Path, book: str) -> Path:
+    """The merged rows `cells --splits` can part, before and after, to read against the page (D163). Holds words of the book."""
+    return book_dir(root, book) / "row-splits.md"
+
+
 def navigation_path(root: Path, book: str) -> Path:
     """The book's contents, bookmarks and index, each matched to its blocks."""
     return book_dir(root, book) / "navigation.json"

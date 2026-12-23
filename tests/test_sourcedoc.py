@@ -649,5 +649,26 @@ def test_a_table_read_upright_is_counted_and_its_cells_said_to_be_unchecked(tmp_
     found = sourcedoc.check(turned, source, out)
     (table,) = [e for e in source.entries if e.kind == "table"]
     assert table.asset["turned"] == 270 and found.tables_back == 1, "the upright grid is what is written and read back"
+    assert not found.not_found
     assert "turned      1 table(s) and picture(s) printed turned on the page, read upright" in sourcedoc.render(source, found)
     assert "the cells of 1 table(s) are the extraction's, read off a turned page, and are not checked against the page" in sourcedoc.render(source, found)
+
+
+def test_a_split_row_is_written_as_its_printed_rows_and_its_ruling_is_carried(tmp_path):
+    from ttrpg_extract.models import RowSplit
+
+    b = BookBuilder()
+    b.text(PAGES[0])
+    t = b.table([["Roll", "Result"], ["1 2", "Zorp Snibbet"], ["3", "Quorl"]])
+    book = b.build()
+    plain = profile_for(book)
+    cal = Calibration(book, plain.model_copy(update={"split_rows": (RowSplit(block_id=t.id, cells=((1, 0, (1, 1)), (1, 1, (1, 1)))),)}))
+    source = sourcedoc.make(cal, {}, made_from={"outline": "synthetic", "profile": sourcedoc.profile_digest(cal)})
+    out = tmp_path / "source" / "synth.md"
+    sourcedoc.write(source, out, title="synth: source document")
+    found = sourcedoc.check(cal, source, out)
+    (table,) = [e for e in source.entries if e.kind == "table"]
+    assert table.node.rows == (("Roll", "Result"), ("1", "Zorp"), ("2", "Snibbet"), ("3", "Quorl"))
+    assert not found.not_found and found.tables_back == 1 and not found.rulings_not_carried
+    assert "split rows  1 row(s) of the extraction's tables read as the 2 printed rows they hold" in sourcedoc.render(source, found)
+    assert sourcedoc.profile_digest(cal) != sourcedoc.profile_digest(Calibration(book, plain))

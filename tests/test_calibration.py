@@ -2,7 +2,7 @@ import pytest
 from synth import PAGE_H, BookBuilder, profile_for
 
 from ttrpg_extract.calibration import Calibration, CoherenceError
-from ttrpg_extract.models import BBox, BlockOverride, Fingerprint, Span
+from ttrpg_extract.models import BBox, BlockOverride, Fingerprint, RowSplit, Span
 
 LONG = "Invented prose that runs for several lines so that the page shows its own column measure to the calibration. " * 2
 
@@ -337,3 +337,22 @@ def test_the_profile_says_how_a_table_or_picture_is_turned_where_the_stream_is_w
     assert Calibration(built, profile_for(built), found).turned == {t.id: 90}
     ruled = profile_for(built).model_copy(update={"turned_ids": {t.id: 0, art.id: 270}})
     assert Calibration(built, ruled, found).turned == {art.id: 270}, "0 says upright; a missed turn is given"
+
+
+def test_a_split_row_must_name_the_words_the_extraction_holds_there():
+    b = BookBuilder()
+    t = b.table([["Roll", "Result"], ["1 2", "Zorp Snibbet"], ["3", "Quorl"]])
+    built = b.build()
+
+    def ruled(*cells):
+        return profile_for(built).model_copy(update={"split_rows": tuple(RowSplit(block_id=t.id, cells=c) for c in cells)})
+
+    row = ((1, 0, (1, 1)), (1, 1, (1, 1)))
+    assert Calibration(built, ruled(row)).splits == {t.id: {(1, 0): (1, 1), (1, 1): (1, 1)}}
+    for wrong in (((1, 0, (1, 2)),), ((3, 0, (1, 1)),), ((1, 2, (1, 1)),)):
+        with pytest.raises(CoherenceError, match="splits 1 row"):
+            Calibration(built, ruled(wrong))
+    with pytest.raises(CoherenceError):
+        Calibration(built, ruled(row, row))
+    with pytest.raises(ValueError):
+        RowSplit(block_id=t.id, cells=((1, 0, (1, 1)), (1, 1, (2,))))

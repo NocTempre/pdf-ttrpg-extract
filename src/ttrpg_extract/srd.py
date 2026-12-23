@@ -320,6 +320,43 @@ def upright(rows: Sequence[Sequence[str]], turn: int) -> tuple[tuple[str, ...], 
     return tuple(tuple(r) for r in out if any(c.strip() for c in r))
 
 
+_ROW_END = "\0"
+"""Where a printed row ends inside a cell that holds several; no text holds it."""
+
+
+def _mark_rows(text: str, cuts: Mapping[tuple[int, int], Sequence[int]]) -> str:
+    """A table's text with `_ROW_END` between the printed rows of each cell the
+    profile splits. A text whose cells do not hold the words the ruling counts
+    (a character written out as two words) is returned as it is: the table
+    then stands as the extraction has it, and `sourcedoc.check` finds that."""
+    grid = [row.split(_CELL_JOIN) for row in text.split("\n")]
+    for (row, col), counts in cuts.items():
+        words = grid[row][col].split() if row < len(grid) and col < len(grid[row]) else []
+        if len(words) != sum(counts):
+            return text
+        ends = [sum(counts[: k + 1]) for k in range(len(counts))]
+        grid[row][col] = f" {_ROW_END} ".join(" ".join(words[a:b]) for a, b in zip([0, *ends], ends))
+    return "\n".join(_CELL_JOIN.join(row) for row in grid)
+
+
+def _rows_apart(rows: Sequence[Sequence[str]]) -> tuple[tuple[str, ...], ...]:
+    """Each row whose cells `_mark_rows` marked, as its printed rows. A cell
+    that holds nothing stays empty in each."""
+    out: list[tuple[str, ...]] = []
+    for row in rows:
+        parts = [[p.strip() for p in cell.split(_ROW_END)] for cell in row]
+        high = max((len(p) for p in parts), default=1)
+        out += [tuple(p[k] if k < len(p) else "" for p in parts) for k in range(high)]
+    return tuple(out)
+
+
+def table_rows(cal: Calibration, block: Block) -> tuple[tuple[str, ...], ...]:
+    """A table's own text as the rows the page prints: the rows the profile
+    splits apart (D163), and a table printed turned upright (D131)."""
+    rows = cells(_mark_rows(block.text, cal.splits.get(block.id, {})))
+    return _rows_apart(upright(rows, cal.turned[block.id]) if block.id in cal.turned else rows)
+
+
 def cells(text: str) -> tuple[tuple[str, ...], ...]:
     """A table block's text as rows of cells. A row that holds nothing is not a row."""
     return tuple(tuple(_one_line(c) for c in row.split(_CELL_JOIN)) for row in text.split("\n") if row.strip())
@@ -412,7 +449,7 @@ def compose(
             continue
         named = block.id in cal.name_tables
         if kind == "table":
-            whole, went = name_marks(text, names)
+            whole, went = name_marks(_mark_rows(text, cal.splits.get(block.id, {})), names)
             rows = cells(whole)
             if block.table_shape is not None and (len(rows), max(len(r) for r in rows)) != tuple(block.table_shape):
                 mismatched.append(block.id)
@@ -423,6 +460,7 @@ def compose(
             if block.id in cal.turned:
                 # After the cut: a column to cut is found in the grid as the extraction reads it (`srdcut`).
                 rows = upright(rows, cal.turned[block.id])
+            rows = _rows_apart(rows)
             nodes.append(Node(f"n{place}", block.id, block.page, "table", rows=rows, marks=marks - sum(went.values()), opens=named, **_went(went)))
             continue
         if kind in ("heading", "section_heading", "caption"):

@@ -6,7 +6,7 @@ import csv
 
 import pytest
 
-from ttrpg_extract import cellcheck, cli, paths, store, stream
+from ttrpg_extract import cellcheck, cli, paths, sourcedoc, srd, store, stream
 from ttrpg_extract.calibration import Calibration
 from ttrpg_extract.models import BBox, Block, BookBlocks, BookProfile, Fingerprint, Span
 
@@ -190,6 +190,12 @@ def test_a_table_printed_turned_is_checked_as_it_reads(turn):
     found = cellcheck.check_table(item, 1, page, {0: SIZE}, height=PAGE[1], turn=turn)
     assert (found.rows, found.cols) == (3, 3)
     assert [(m.row, m.lines) for m in found.merged] == [(1, 2)]
+    # The cuts name the cells of the extraction's own grid; read upright they are the printed rows.
+    text = [["" for _ in range(wide)] for _ in range(high)]
+    for c in cells:
+        text[c["start_row_offset_idx"]][c["start_col_offset_idx"]] = c["text"]
+    marked = srd._mark_rows("\n".join(" | ".join(r) for r in text), {(r, c): n for r, c, n in found.merged[0].cuts})
+    assert srd._rows_apart(srd.upright(srd.cells(marked), turn)) == tuple(ROWS)
     # The place of a left-out word is given on the page as it stands.
     assert [list(b) for b in found.left_out] == [[round(v, 1) for v in runs[-1][:4]]]
 
@@ -241,6 +247,67 @@ def test_a_list_with_leaders_is_a_contents_list_and_is_counted_as_not_checked(ma
     assert found.why_not == "a contents or index list" and "1 a contents or index list" in cellcheck.gate([found]).note
 
 
+def test_a_table_whose_words_are_blocks_of_text_too_is_checked():
+    # Docling can hold the words of a table a second time, as text items over it.
+    over = [(98, 101 + i * 12, 345, 111 + i * 12) for i in range(4)]
+    grid = [ROWS[0], ("Quell Brindle", "25 40", "2.5 3.5"), ROWS[3]]
+    found = check(grid, [(100, 112), (112, 136), (136, 148)], printed(ROWS), 148, others=over)
+    assert [m.row for m in found.merged] == [1]
+
+
+def test_text_in_other_letters_than_the_page_prints_is_not_checked():
+    # The font's codes are its own, and Docling read the picture of the page.
+    runs = [run(r[0], (r[1] + r[3]) / 2, "".join(chr(ord(c) + 9) for c in r[4])) for r in printed(ROWS)]
+    found = check(ROWS, BANDS, runs, 148)
+    assert "other letters" in found.why_not and not any(found.counts().values())
+    assert "other letters" in cellcheck.gate([found]).note
+
+
+def cuts(grid, bands, runs, foot, **more):
+    """Each merged row's cuts by column, or why it is left whole."""
+    return [{c: n for _, c, n in m.cuts} or m.whole for m in check(grid, bands, runs, foot, **more).merged]
+
+
+def test_a_merged_row_is_cut_where_its_printed_rows_end():
+    rows = [("Vorl of the Fen", "10", "—"), ("Quell", "25", "2.5"), ("Brindle Hart", "40", "3.5")]
+    grid = [("Vorl of the Fen Quell Brindle Hart", "10 25 40", "— 2.5 3.5")]
+    assert cuts(grid, [(100, 136)], printed(rows), 136) == [{0: (4, 1, 2), 1: (1, 1, 1), 2: (1, 1, 1)}]
+
+
+def test_a_second_part_of_an_entry_has_no_name_and_is_a_row():
+    rows = [("Vorl", "10", "1.5"), ("", "25", "2.5"), ("Quell", "40", "3.5")]
+    assert cuts([("Vorl Quell", "10 25 40", "1.5 2.5 3.5")], [(100, 136)], printed(rows), 136) == [{0: (1, 0, 1), 1: (1, 1, 1), 2: (1, 1, 1)}]
+
+
+def test_a_wrapped_line_stays_with_the_row_above_only_when_it_stands_nearer_to_it():
+    def runs(wrap):
+        lines = [(106, ("Vorl", "10", "red")), (wrap, ("", "", "and blue")), (134, ("Quell", "25", "green"))]
+        return [run(x, y, t) for y, row in lines for x, t in zip(COLS, row) if t]
+
+    grid = [("Vorl Quell", "10 25", "red and blue green")]
+    assert cuts(grid, [(100, 140)], runs(116), 140) == [{0: (1, 1), 1: (1, 1), 2: (3, 1)}]
+    # A wrap above its own row's middle line could belong to either.
+    assert cuts(grid, [(100, 140)], runs(124), 140) == ["a line fills only some of the cells"]
+
+
+def test_a_row_is_left_whole_when_the_cut_is_not_certain():
+    two = printed(ROWS[1:3], top=112)
+    band = [(112, 136)]
+    # A value of the second row is in no cell: which row lost it is not said by the cells.
+    lost = [r for r in two if r[4] != "3.5"]
+    assert cuts([("Quell Brindle", "25 40", "2.5")], band, lost, 136, shapes=[(95, 124, 420, 136)]) == ["a line fills only some of the cells"]
+    # Docling put the words in another order than they are printed in.
+    assert cuts([("Brindle Quell", "25 40", "2.5 3.5")], band, two, 136) == ["a cell's words are not those printed, in their order"]
+    assert cellcheck._count(["Quell", "*", "Brindle"], [["Quell"], ["Brindle"]], cellcheck._key) is None, "a mark where a row ends could belong to either"
+    assert cellcheck._count(["QuellBrindle"], [["Quell"], ["Brindle"]], cellcheck._key) is None, "no word is cut"
+
+
+def test_two_numbers_in_the_first_cell_are_two_rows_though_the_rest_went_elsewhere():
+    runs = [run(100, 106, "11-12"), run(100, 118, "13-14"), run(220, 106, "Vorl")]
+    found = check([("11-12 13-14", "Vorl", "")], [(100, 124)], runs, 124)
+    assert [m.reasons for m in found.merged] == [("numbers",)] and not found.merged[0].cuts
+
+
 # -- the book and the command -------------------------------------------------
 
 
@@ -275,7 +342,7 @@ def test_the_command_checks_the_whole_library_and_prints_no_word_of_it(tmp_path,
         listed = list(csv.DictReader(fh))
     assert [(r["book"], r["table"], r["merged_rows"]) for r in listed] == [("bad", "#/tables/0", "1")]
     held = store.read_json(paths.cells_path(tmp_path, "bad"))
-    assert held["tables"][0]["merged_rows"] == [{"row": 1, "lines": 2, "reasons": ["values", "aligned"]}]
+    assert held["tables"][0]["merged_rows"] == [{"row": 1, "lines": 2, "reasons": ["values", "aligned"], "cuts": [[1, 0, [1, 1]], [1, 1, [1, 1]], [1, 2, [1, 1]]]}]
     assert not paths.cells_path(tmp_path, "bare").exists()
 
 
@@ -302,3 +369,28 @@ def test_the_gate_names_a_finding_by_table_and_defect(tmp_path):
     found = cellcheck.check_book(cal, store.read_json(paths.docling_json_path(tmp_path, "bad")), store.read_json(held / "document.json"), lambda n: store.read_json(held / "page-0001.json"))
     report = cellcheck.gate(found)
     assert report.status == "fail" and [(f.key, f.count) for f in report.findings] == [("merged_rows|#/tables/0", 1)]
+
+
+def test_splits_are_written_to_read_first_and_ruled_only_when_asked(tmp_path, capsys):
+    before = stored(tmp_path, "bad", MERGED, MERGED_BANDS, ROWS)
+    run_ = ["--data-dir", str(tmp_path), "cells", "--splits"]
+    assert cli.main(["--data-dir", str(tmp_path), "cells", "--apply"]) == cli.EXIT_REFUSED
+    assert cli.main(run_) == cli.EXIT_GATE
+    assert store.load_profile(tmp_path, "bad") == before.profile
+    shown = paths.row_splits_path(tmp_path, "bad").read_text(encoding="utf-8")
+    assert "- as extracted: Quell Brindle | 25 40 | 2.5 3.5" in shown and "- row 2: Brindle | 40 | 3.5" in shown
+    said = capsys.readouterr().out
+    assert "1 merged row(s) of 1 table(s) can be split, 0 left whole: nothing changed" in said and "Brindle" not in said
+
+    assert cli.main([*run_, "--apply"]) == cli.EXIT_OK
+    assert "1 merged row(s) the profiles split" in capsys.readouterr().out
+    blocks = store.load_blocks(tmp_path, "bad")
+    after = Calibration(blocks, store.load_profile(tmp_path, "bad"))
+    assert blocks == before.book, "the stored text and its ids stay as they are"
+    assert srd.compose(before).nodes[0].rows == tuple(MERGED)
+    assert srd.compose(after).nodes[0].rows == tuple(ROWS)
+    source = sourcedoc.make(after, {})
+    assert sourcedoc.compare_blocks(after, source.entries) == (1, 1, 0, ())
+    # Run again, nothing is left to split and nothing is ruled twice.
+    assert cli.main([*run_, "--apply"]) == cli.EXIT_OK
+    assert len(store.load_profile(tmp_path, "bad").split_rows) == 1

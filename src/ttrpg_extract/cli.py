@@ -2152,10 +2152,16 @@ def cmd_navigation(args: argparse.Namespace, root: Path) -> int:
 
 def cmd_cells(args: argparse.Namespace, root: Path) -> int:
     """Compare every table's cells with the text its page holds (D159).
-    Corrects nothing. Exits with the gate code when a table has a defect."""
+    `--splits` writes, per book, the merged rows it can part, before and after,
+    and with `--apply` rules them in the profile (D163); nothing else is
+    corrected. Exits with the gate code when a table has a defect."""
     import csv
 
     from . import cellcheck
+
+    if args.apply and not args.splits:
+        _say("REFUSED: --apply goes with --splits; nothing was written")
+        return EXIT_REFUSED
 
     stored = paths.stored_books(root)
     if args.book and args.book not in stored:
@@ -2192,6 +2198,19 @@ def cmd_cells(args: argparse.Namespace, root: Path) -> int:
             return store.read_json(path) if path.is_file() else None  # type: ignore[return-value]
 
         found = cellcheck.check_book(cal, store.read_json(saved), document, page_of)  # type: ignore[arg-type]
+        if args.splits:
+            rulings = cellcheck.splits(found)
+            tables = len({s.block_id for s in rulings})
+            whole = sum(len(t.merged) for t in found) - len(rulings)
+            if rulings or whole:
+                paths.row_splits_path(root, book).write_text(cellcheck.render_splits(cal, found), encoding="utf-8", newline="\n")  # type: ignore[arg-type]
+                _say(f"{book:<12} {len(rulings)} merged row(s) of {tables} table(s) can be split, {whole} left whole"
+                     + (": ruled in the profile; " if rulings and args.apply else ": nothing changed; ") + f"read {paths.row_splits_path(root, book)}")
+            if rulings and args.apply:
+                # Read with its rulings before it is saved: one that does not fit the blocks is refused here.
+                cal = Calibration(cal.book, cal.profile.model_copy(update={"split_rows": cal.profile.split_rows + rulings}), cal.turned)  # type: ignore[union-attr]
+                store.save_profile(root, cal.profile)
+                found = cellcheck.check_book(cal, store.read_json(saved), document, page_of)  # type: ignore[arg-type]
         made[book] = cellcheck.record(cal, document, found)  # type: ignore[arg-type]
         store.write_json(paths.cells_path(root, book), made[book])
         if args.book:
@@ -3118,9 +3137,11 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--book", help="read this book again and take the others as stored; without it, read every book")
     sp.add_argument("--limit", type=int, default=20, help="short forms with more than one sense to print; all are stored")
 
-    sp = sub.add_parser("cells", help="compare every table's cells with the text its page holds, over the whole library: printed rows merged, phrases cut between columns, columns joined, words left out; changes nothing (3: a table has a defect)")
+    sp = sub.add_parser("cells", help="compare every table's cells with the text its page holds, over the whole library: printed rows merged, phrases cut between columns, columns joined, words left out; changes nothing but with --splits --apply (3: a table has a defect)")
     sp.set_defaults(func=cmd_cells)
     sp.add_argument("--book", help="check this book alone; without it, every stored book, with the list in cells.csv")
+    sp.add_argument("--splits", action="store_true", help="also write each book's merged rows, before and after they are split, to row-splits.md in its folder")
+    sp.add_argument("--apply", action="store_true", help="with --splits: rule the splits in each book's profile; the source document and the SRD then print the rows apart when they are next made")
     sp.add_argument("--limit", type=int, default=30, help="tables to print, those with the most defects first; all are stored")
 
     sp = sub.add_parser("navigation", help="match the book's contents, bookmarks and index to its headings and blocks, from the PDF's own links; no model")

@@ -171,6 +171,28 @@ class BlockOverride(Model):
         return self
 
 
+class RowSplit(Model):
+    """One row of a table's grid that holds several printed rows (D163).
+
+    It says where each cell of the row is cut, as how many of the cell's words
+    go to each printed row in turn, and holds none of them: the stored text
+    stays as the extraction has it. A row of a table printed turned on its page
+    is a column of the extraction's grid, so each cell is named by its own row
+    and column there."""
+
+    block_id: str
+    cells: tuple[tuple[int, int, tuple[int, ...]], ...] = Field(
+        min_length=1,
+        description="(row, column, words that go to each printed row) of each cell of the row that holds text, in the extraction's grid, from 0.",
+    )
+
+    @model_validator(mode="after")
+    def _the_same_rows_in_every_cell(self) -> "RowSplit":
+        if len({len(n) for _, _, n in self.cells}) != 1 or len(self.cells[0][2]) < 2 or any(k < 0 for _, _, n in self.cells for k in n):
+            raise ValueError("every cell of a split row goes to the same number of printed rows, two or more")
+        return self
+
+
 class BookProfile(Model):
     """Calibration learned per document and overridable per page.
 
@@ -242,6 +264,10 @@ class BookProfile(Model):
     unfused_ids: tuple[str, ...] = Field(
         default=(),
         description="Tables or pictures the `splits` gate lists as maybe the part after a page turn of the one before, that are their own.",
+    )
+    split_rows: tuple[RowSplit, ...] = Field(
+        default=(),
+        description="Rows of a table's grid that hold several printed rows, each with where its cells are cut (`cells --splits` proposes them): a fresh layout and the source document read them as the printed rows; the stored text stays as it is.",
     )
     turned_ids: dict[str, Literal[0, 90, 180, 270]] = Field(
         default_factory=dict,

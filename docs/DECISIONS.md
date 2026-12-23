@@ -2470,3 +2470,27 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - Limits: no other book was read, and no page picture was looked at. The library is not run again yet, so what is left of the 1,102 is not known. One table of mm still has three words called left out that are second printings.
 - Rejected: counting stacked rows as merged, which calls sound tables defective; leaving `WORD_SPACE` and naming the books it fails on.
 - Cost: no model call.
+
+## 2026-12-23 — D162: The table check says when a page's text cannot be read, and compares a table whose words are blocks too
+
+- Problem: after D161 the library showed 685 of 5,457 tables with a defect. Four books (com24, com31, com32, com33) had every table named and 845 of the 964 words left out. Three books were read (com24, com33, nordlond-complete; 518 tables checked, the same counts as the service gave).
+- com24 and com33 hold their text in codes that are not the letters they print, so nothing can be compared. A table whose cells hold less than half of its words is now not checked, and counted (16 of 16 there). The share was 0.40 at most in those two books and 0.8 or more in every other table read with a word to compare.
+- 38 tables had been passed with no word compared, 36 of them in nordlond-complete: Docling holds their words as blocks of text too, and the check left out every word of another block. A word is now another block's only when no cell of the table holds it. 20 of the 36 turn out to have a defect. Four tables with a merged row are named by it no longer: three have a row undecided, one passes. Of mm, jj and a205 no table changed.
+- nordlond-complete: 187 to 204 tables with a defect. Its cut phrases are true ones: most are one creature box, whose labels and values the extraction puts under one another's columns.
+- Limits: com31 and com32 were not read. For a book in codes of its own only the page's picture can tell whether a table is right; the OCR reading could stand in for the stream, and that is not built.
+- Rejected: leaving out the four books by name.
+- Cost: no model call.
+
+## 2026-12-23 — D163: Merged table rows are split where the profile says, when the book is read out
+
+- Problem: the check (D159) finds printed rows merged into one, in 317 tables of 46 books, and nothing could mend one without a new extraction, which would invalidate every stored tag.
+- Asked (owner, 2026-12-23): "Build it, merged rows first".
+- Ruling: the profile's `split_rows` names a row's cells and how many words of each go to each printed row. It holds no words, and the stored blocks do not change. `srd.compose`, and so the SRD, the source document and what is made from it, print the rows apart; a table printed turned is split as it reads upright.
+- `cells` works out the cuts and `cells --splits` writes them, before and after, to `row-splits.md` in the book's folder, to read first. `--apply` rules them. A row is split only when it is certain: each printed row starts on a line where every filled cell has text (the name may be blank beside a value), any other line is the wrap of one cell and nearer the line above, and each cell's words are the printed ones in their order. Anything else is left whole, and why is said.
+- A ruling that does not count out against the extraction's own words is refused when the book is loaded. A split row is no longer a defect of the check, and is counted.
+- Measured on mm, jj, a205 and nordlond-complete: 100 rows of 80 tables split into 214. Every one was read beside the lines the page prints, and each is a printed row; two of them (mm 495, jj 170) still have joined columns. Of the rows an outside copy of mm and jj had shown to be wrong in those tables, 4 of 232 stood letter for letter before and 80 after; most of the rest are turned charts, rows whose words stand in a neighbour's, and damage marks the copy writes otherwise. Only those tables changed in the output, each with the same words as before. 120 rows are left whole: two turned charts of mm and the creature box of nordlond-complete, whose columns are wrong too, and rows whose second half stands in the next row of the grid.
+- That last kind the check had passed: the first cell holds two die ranges and the other cells one entry each. It is the reason `numbers` now, and adds 23 rows in mm, jj and a205 (jj 45 to 48 tables with a defect, a205 12 to 14, mm 59 as before).
+- The source document's check compared a turned table's words in the order of the extraction and so called every one not found (25 in jj). It compares them as they read upright.
+- Not done: the mechanics index quotes a table's stored text, merged rows and all, since its claims are checked against the stored blocks. Moving words between rows, and mending columns, are not built.
+- Rejected: writing the split rows into the stored blocks, which changes the extraction's id; splitting with no ruling, which would change a book's output unread.
+- Cost: no model call.

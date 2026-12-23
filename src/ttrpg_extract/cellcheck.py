@@ -12,15 +12,18 @@ Four defects, each counted by table:
 
 - MERGED ROWS. A row of the grid holds two or more printed rows. A cell that
   wraps also stands on several lines, so several lines are not enough. At
-  least two cells must have text on the same two lines, and one of these must
-  hold (`REASONS`):
+  least two cells must have text on the same two lines (but for the last), and
+  one of these must hold (`REASONS`):
     values   two cells each print a plain value on both lines;
     aligned  every filled cell has text on both lines and one prints a plain
              value on both, or the filled cells stand on the same three lines
              or more and on no other;
     spaced   a cell's lines stand further apart than lines of one paragraph;
     ruled    a shaded band or a drawn line ends between the two lines;
-    labels   the first cell's line ends in a colon and another line follows.
+    labels   the first cell's line ends in a colon and another line follows;
+    numbers  the first cell prints a plain value, such as a die range, on each
+             of its lines, though the other cells stand on one: the rest of
+             the second row is in another row of the grid, or in none.
   A row whose every cell runs over several shared lines with none of these is
   counted as undecided, not passed. So is, apart, a row whose first cell is
   one line while its other cells stack values: one entry printed over several
@@ -38,7 +41,8 @@ missed though another row prints the same value.
 
 Words printed twice in one place, an outline and its fill, are one. A list
 whose rows run out in leaders is a contents or index list and no table of
-rules: it is not checked, and counted.
+rules: it is not checked, and counted. Nor is a table whose text the PDF holds
+in other letters than it prints, which no cell can match.
 
 What cannot be checked is said: a table with no cells, on more than one page
 or on a page the stream does not hold at the same size, and a book with no
@@ -53,18 +57,18 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from statistics import median
 
 from . import textnorm
 from .calibration import Calibration
 from .extract import ExtractionError, to_top_origin
-from .models import Finding, GateReport
+from .models import Finding, GateReport, RowSplit
 
-VERSION = 2
+VERSION = 4
 GATE = "cells"
 KINDS = ("merged_rows", "cut_phrases", "joined_columns", "left_out")
-REASONS = ("values", "aligned", "spaced", "ruled", "labels")
+REASONS = ("values", "aligned", "spaced", "ruled", "labels", "numbers")
 
 # All in units of the table's type size, so no book has numbers of its own.
 SAME_LINE = 0.45
@@ -86,6 +90,9 @@ RULE_SHARE = 0.5
 """A band or line parts two rows when its edge runs along at least this share of the table."""
 LEADER_ROWS = 1 / 3
 """A table with leaders in this share of its rows is a contents or index list."""
+READABLE = 0.5
+"""A font can give its letters other codes than their own, and the extraction then read the page's picture. When cells
+hold less than this share of a table's words, the words are not the page's: 0.40 at most in such books, 0.8 or more in others."""
 PAGE_TOLERANCE = 1.0  # points
 
 # A plain value: one figure, with what may stand on it. "2,000-" goes on in the next line and is none.
@@ -119,6 +126,12 @@ class _Cell:
     box: Box
     left: list[str]  # the keys of its words that no printed word has taken yet
     words: list[_Word] = field(default_factory=list)
+    text: str = ""  # as the extraction holds it
+    at: tuple[tuple[int, int], ...] = ()  # the (row, column)s of the extraction's grid it fills
+
+
+Cut = tuple[int, int, tuple[int, ...]]
+"""(row, column of the extraction's grid, the words of that cell that go to each printed row, in order)."""
 
 
 @dataclass(frozen=True)
@@ -126,6 +139,8 @@ class MergedRow:
     row: int  # of the grid, upright, from 0
     lines: int  # printed lines that at least two of its cells share
     reasons: tuple[str, ...]
+    cuts: tuple[Cut, ...] = ()  # how to part it into its printed rows, when that is certain (`_part`)
+    whole: str = ""  # or why it is left whole
 
 
 @dataclass(frozen=True)
@@ -140,6 +155,7 @@ class TableCheck:
     stacked: tuple[int, ...] = ()  # rows of one entry whose other cells stack values
     cut: tuple[int, ...] = ()  # the row of each cut phrase
     joined: tuple[tuple[int, int], ...] = ()  # (row, column)
+    parted: int = 0  # merged rows the profile splits: found, and no defect of what is printed from it
     left_out: tuple[Box, ...] = ()  # where each word stands on the page
 
     def counts(self) -> dict[str, int]:
@@ -290,12 +306,86 @@ def _row(cells: Sequence[_Cell], size: float, parted: Callable[[float, float], b
             reasons.add("ruled")
         if a in first and b in first and max(first[a], key=lambda w: w.box[2]).text.endswith(":"):
             reasons.add("labels")
+    if len(first) >= 2 and all(map(_is_value, first.values())):
+        reasons.add("numbers")
     if len(shared) >= 3 and all(set(by) == set(shared) for by in on):
         reasons.add("aligned")
     if reasons and len(first) == 1 and reasons <= {"values", "spaced"}:
         return len(shared), (), "stacked"
     undecided = not reasons and len(shared) >= 2 and all(len(by) >= 2 for by in on)
     return len(shared), tuple(r for r in REASONS if r in reasons), "undecided" if undecided else ""
+
+
+def _part(filled: Sequence[_Cell], marks: Sequence[_Word], size: float) -> tuple[tuple[Cut, ...], str]:
+    """(where to cut each cell of a merged row, "") when its printed rows are
+    certain, or ((), why not).
+
+    A printed row starts on a line where every filled cell of the row has
+    text; the first cell may be blank there when a plain value stands on the
+    line (a second part of the entry named above). Any other line must be the
+    wrap of one cell: that cell alone has text on it and on the line before,
+    no plain value, and it stands nearer the line above than the one below.
+    A cell is cut between its own words, never inside one, and only when its
+    words are, letter by letter and mark by mark, those printed in its place."""
+    if any(" | " in c.text or "\n" in c.text for c in filled):
+        return (), "a cell holds the sign that parts cells"
+    if any(c.rows != 1 for c in filled):
+        return (), "a cell runs over several rows of the grid"
+    if any(not c.words for c in filled) or len(filled) < 2:
+        return (), "a cell's text is not found on the page"
+    lines = _lines((w for c in filled for w in c.words), size)
+    on: list[dict[int, list[_Word]]] = []
+    for cell in filled:
+        by: dict[int, list[_Word]] = defaultdict(list)
+        for word in (*cell.words, *(m for m in marks if _inside((m.box[0] + m.box[2]) / 2, m.y, cell.box))):
+            by[min(range(len(lines)), key=lambda k: abs(lines[k] - word.y))].append(word)
+        on.append(by)
+    lead = next((i for i, c in enumerate(filled) if c.col == 0), None)
+    starts: list[int] = []
+    for k in range(len(lines)):
+        has = [i for i in range(len(filled)) if k in on[i]]
+        blank = [i for i in range(len(filled)) if k not in on[i]]
+        if not blank or (blank == [lead] and len(has) >= 2 and any(_is_value(on[i][k]) for i in has)):
+            starts.append(k)
+            continue
+        wraps = k and len(has) == 1 and k - 1 in on[has[0]] and not _is_value(on[has[0]][k])
+        if not wraps or (k + 1 < len(lines) and lines[k] - lines[k - 1] >= lines[k + 1] - lines[k]):
+            return (), "a line fills only some of the cells"
+    if len(starts) < 2 or starts[0] != 0:
+        return (), "no second line fills the cells"
+    bounds = list(zip(starts, (*starts[1:], len(lines))))
+    cuts: list[Cut] = []
+    for cell, by in zip(filled, on):
+        printed = [[w.text for k in range(a, b) for w in sorted(by.get(k, ()), key=lambda w: w.box[0])] for a, b in bounds]
+        counts = _count(cell.text.split(), printed, _letters) or _count(cell.text.split(), printed, _key)
+        if counts is None:
+            return (), "a cell's words are not those printed, in their order"
+        cuts += [(row, col, counts) for row, col in cell.at]
+    return tuple(sorted(cuts)), ""
+
+
+def _letters(text: str) -> str:
+    return "".join(textnorm.fold(text).split())
+
+
+def _count(held: Sequence[str], printed: Sequence[Sequence[str]], spell: Callable[[str], str]) -> tuple[int, ...] | None:
+    """How many of the cell's words each printed row takes, or None: when the
+    two do not spell the same, when a row would end inside a word, and when a
+    word that spells nothing (a mark, where only letters and figures are
+    compared) stands where one row ends, since it could belong to either."""
+    if "".join(map(spell, held)) != "".join(spell(t) for row in printed for t in row):
+        return None
+    counts, n, far, end = [], 0, 0, 0
+    for row in printed[:-1]:
+        end += sum(len(spell(t)) for t in row)
+        took = n
+        while n < len(held) and far < end:
+            far += len(spell(held[n]))
+            n += 1
+        if far != end or (n < len(held) and not spell(held[n])):
+            return None
+        counts.append(n - took)
+    return (*counts, len(held) - n)
 
 
 def _columns(words: Sequence[_Word], size: float) -> tuple[list[int], list[tuple[int, int]]]:
@@ -369,12 +459,11 @@ def check_table(item: Mapping, page_no: int, page: Mapping, sizes: Mapping[int, 
         table = boxed(item["prov"][0]["bbox"])
         cells = []
         for c in held:
-            row, col, rows, cols = _place(
-                int(c["start_row_offset_idx"]), int(c["start_col_offset_idx"]),
-                int(c["end_row_offset_idx"]) - int(c["start_row_offset_idx"]), int(c["end_col_offset_idx"]) - int(c["start_col_offset_idx"]),
-                high, wide, turn,
-            )
-            cells.append(_Cell(row, col, rows, cols, boxed(c["bbox"]), [k for t in str(c.get("text") or "").split() if (k := _key(t))]))
+            r0, c0, r1, c1 = (int(c[k]) for k in ("start_row_offset_idx", "start_col_offset_idx", "end_row_offset_idx", "end_col_offset_idx"))
+            row, col, rows, cols = _place(r0, c0, r1 - r0, c1 - c0, high, wide, turn)
+            text = str(c.get("text") or "")
+            at = tuple((i, j) for i in range(r0, r1) for j in range(c0, c1))
+            cells.append(_Cell(row, col, rows, cols, boxed(c["bbox"]), [k for t in text.split() if (k := _key(t))], text=text, at=at))
     except (KeyError, IndexError, TypeError, ExtractionError):
         return TableCheck(ref, page_no, high, wide, why_not="cells that cannot be read")
     if turn in (90, 270):
@@ -393,19 +482,27 @@ def check_table(item: Mapping, page_no: int, page: Mapping, sizes: Mapping[int, 
     size = median(sizes[run[5]] for _, run in inner for _ in range(len(run[4].strip()) or 1)) or 1.0
     around = (table[0] - BESIDE * size, table[1], table[2] + BESIDE * size, table[3])
     runs = [(b, str(run[4])) for _, b, run in near if _inside(*middle(b), around)]
-    words = [w for w in _words(runs, size) if not any(_inside(*middle(w.box), o) for o in elsewhere)]
+    words = _words(runs, size)
     _assign(words, cells)
+    # The extraction can hold a table's words a second time as blocks of text:
+    # a word is another block's only when no cell of the table holds it.
+    words = [w for w in words if w.cell is not None or not any(_inside(*middle(w.box), o) for o in elsewhere)]
+    keyed = [w for w in words if w.key]
+    if sum(w.cell is not None for w in keyed) < READABLE * len(keyed):
+        return TableCheck(ref, page_no, high, wide, why_not="text the PDF holds in other letters than it prints")
 
     by_row: dict[int, list[_Cell]] = defaultdict(list)
     for cell in cells:
         if cell.rows == 1 and cell.words:
             by_row[cell.row].append(cell)
     parted = _parter([_upright(tuple(s[:4]), turn) for s in page.get("shapes", ())], table)  # type: ignore[misc]
+    marks = [w for w in words if not w.key]
     merged, open_rows = [], defaultdict(list)
     for row, mine in sorted(by_row.items()):
         lines, reasons, open_ = _row(mine, size, parted)
         if reasons:
-            merged.append(MergedRow(row, lines, reasons))
+            filled = sorted((c for c in cells if c.row <= row < c.row + c.rows and c.text.strip()), key=lambda c: c.col)
+            merged.append(MergedRow(row, lines, reasons, *_part(filled, marks, size)))
         elif open_:
             open_rows[open_].append(row)
     cut, joined = _columns(words, size)
@@ -458,7 +555,10 @@ def check_book(cal: Calibration, doc: Mapping, document: Mapping, page_of: Calla
         area = (b.x1 - b.x0) * (b.bottom - b.top)
         # A larger block around the table does not own its words; one inside it, or beside it, does.
         others = [o for ident, o in spots[n] if ident != block.id and (o[2] - o[0]) * (o[3] - o[1]) < area or ident != block.id and not _around(o, (b.x0, b.top, b.x1, b.bottom))]
-        out.append(check_table(item, n, page, sizes, height=high, turn=cal.turned.get(block.id, 0), others=others))
+        found = check_table(item, n, page, sizes, height=high, turn=cal.turned.get(block.id, 0), others=others)
+        ruled = {s.cells for s in cal.profile.split_rows if s.block_id == block.id}
+        still = tuple(m for m in found.merged if m.cuts not in ruled)
+        out.append(replace(found, merged=still, parted=len(found.merged) - len(still)))
     return tuple(out)
 
 
@@ -481,7 +581,36 @@ def gate(found: Sequence[TableCheck]) -> GateReport:
         note += f"; {undecided} row(s) undecided: every cell runs over several lines and nothing says they are several rows"
     if stacked := sum(len(t.stacked) for t in checked):
         note += f"; {stacked} row(s) of one entry over several lines"
+    if parted := sum(t.parted for t in checked):
+        note += f"; {parted} merged row(s) the profile splits"
     return GateReport(gate=GATE, status="fail" if findings else "pass", total=len(found), checked=len(checked), findings=tuple(findings), note=note)
+
+
+def splits(found: Sequence[TableCheck]) -> tuple[RowSplit, ...]:
+    """The rulings that part the merged rows whose printed rows are certain
+    and that the profile does not split yet."""
+    return tuple(RowSplit(block_id=t.block_id, cells=m.cuts) for t in found for m in t.merged if m.cuts)
+
+
+def render_splits(cal: Calibration, found: Sequence[TableCheck]) -> str:
+    """Every merged row not split yet, as the extraction holds it and as the
+    printed rows it would be read as, or why it is left whole: to read against
+    the page. It holds the book's words, so it is written under the data
+    directory and not printed."""
+    out = [f"# {cal.book.book}: rows of the extraction's tables that hold several printed rows", ""]
+    for t in found:
+        cells = [row.split(" | ") for row in cal.by_id[t.block_id].text.split("\n")]
+        for m in t.merged:
+            out += [f"## {t.block_id}, page {t.page} (folio {cal.folio(t.page)}), row {m.row}: " + (f"left whole, {m.whole}" if m.whole else f"{len(m.cuts[0][2])} printed rows"), ""]
+            if m.whole:
+                continue
+            turn = cal.turned.get(t.block_id, 0)
+            order = sorted(m.cuts, key=lambda c: _place(c[0], c[1], 1, 1, len(cells), len(cells[0]), turn)[1])
+            out.append("- as extracted: " + " | ".join(cells[r][c] for r, c, _ in order))
+            for k in range(len(order[0][2])):
+                out.append(f"- row {k + 1}: " + " | ".join(" ".join(cells[r][c].split()[sum(n[:k]) : sum(n[: k + 1])]) for r, c, n in order))
+            out.append("")
+    return "\n".join(out) + "\n"
 
 
 def record(cal: Calibration, document: Mapping, found: Sequence[TableCheck]) -> dict:
@@ -492,8 +621,8 @@ def record(cal: Calibration, document: Mapping, found: Sequence[TableCheck]) -> 
             {
                 "id": t.block_id, "page": t.page, "folio": cal.folio(t.page), "rows": t.rows, "cols": t.cols, "turned": cal.turned.get(t.block_id, 0),
                 **({"not_checked": t.why_not} if t.why_not else {
-                    "merged_rows": [{"row": m.row, "lines": m.lines, "reasons": list(m.reasons)} for m in t.merged],
-                    "undecided": list(t.undecided), "stacked": list(t.stacked), "cut_phrases": list(t.cut), "joined_columns": [list(j) for j in t.joined], "left_out": [list(b) for b in t.left_out],
+                    "merged_rows": [{"row": m.row, "lines": m.lines, "reasons": list(m.reasons), **({"whole": m.whole} if m.whole else {"cuts": [[r, c, list(n)] for r, c, n in m.cuts]})} for m in t.merged],
+                    "split": t.parted, "undecided": list(t.undecided), "stacked": list(t.stacked), "cut_phrases": list(t.cut), "joined_columns": [list(j) for j in t.joined], "left_out": [list(b) for b in t.left_out],
                 }),
             }
             for t in found
@@ -525,12 +654,13 @@ def render(made: Mapping[str, Mapping], limit: int) -> str:
         bad = sum(any(t[kind] for kind in KINDS) for t in checked)
         lines.append(f"  {book:<12} {bad:>4} of {len(checked)} table(s) with a defect" + (f", {len(tables) - len(checked)} not checked" if len(checked) < len(tables) else "") + ": " + _counts(counts))
         sums.update(counts)
-        sums.update(tables=len(tables), checked=len(checked), bad=bad, undecided=sum(len(t["undecided"]) for t in checked), stacked=sum(len(t["stacked"]) for t in checked), turned=sum(bool(t["turned"]) for t in checked))
+        sums.update(tables=len(tables), checked=len(checked), bad=bad, undecided=sum(len(t["undecided"]) for t in checked), stacked=sum(len(t["stacked"]) for t in checked), split=sum(t["split"] for t in checked), turned=sum(bool(t["turned"]) for t in checked))
         worst += [(sum(len(t[k]) for k in KINDS), book, t) for t in checked if any(t[k] for k in KINDS)]
     head = [
         f"cells       {sums['bad']} of {sums['checked']} table(s) checked in {len(made)} book(s) have a defect; {sums['tables'] - sums['checked']} table(s) not checked"
         + "".join(f"; {n} {why}" for why, n in sorted(Counter(t["not_checked"] for one in made.values() for t in one["tables"] if "not_checked" in t).items())),
-        f"            {_counts(sums)}; {sums['undecided']} row(s) undecided; {sums['stacked']} row(s) of one entry over several lines; {sums['turned']} table(s) checked as printed turned",
+        f"            {_counts(sums)}; {sums['undecided']} row(s) undecided; {sums['stacked']} row(s) of one entry over several lines; {sums['turned']} table(s) checked as printed turned"
+        + (f"; {sums['split']} merged row(s) the profiles split" if sums["split"] else ""),
     ]
     worst.sort(key=lambda w: (-w[0], w[1], w[2]["page"], w[2]["id"]))
     tail = [f"  {book:<12} p{t['page']:<4} folio {t['folio']:<4} {t['rows']:>3} x {t['cols']:<3} {t['id']:<14} " + _counts({k: len(t[k]) for k in KINDS}) for _, book, t in worst[:limit]]

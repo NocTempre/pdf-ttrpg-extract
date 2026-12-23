@@ -184,7 +184,8 @@ def block_rulings(cal: Calibration, unread: Mapping[str, str] | None = None) -> 
     `join_ids` on the block a ruled join carries on in, with the block it
     goes on from; `fuse_ids` likewise on the part of a table or picture after
     a page turn, `fuse_header_rows` with how many rows of such a part print
-    the header again, and `unfused_ids`; and `unread_pages` on a block of a ruled
+    the header again, `unfused_ids`, and `split_rows` with the first cell of the
+    row and how many printed rows it is read as; and `unread_pages` on a block of a ruled
     page that is left unread as that page's kind, with the page and the kind."""
     unread = unread or {}
     out: dict[str, list[dict[str, object]]] = {}
@@ -206,6 +207,8 @@ def block_rulings(cal: Calibration, unread: Mapping[str, str] | None = None) -> 
         out.setdefault(block_id, []).append({"ruling": "fuse_header_rows", "rows": n})
     for block_id in cal.profile.unfused_ids:
         out.setdefault(block_id, []).append({"ruling": "unfused_ids"})
+    for split in cal.profile.split_rows:
+        out.setdefault(split.block_id, []).append({"ruling": "split_rows", "row": split.cells[0][0], "column": split.cells[0][1], "into": len(split.cells[0][2])})
     pages = cal.profile.unread_pages
     for block in cal.book.blocks:
         if block.page in pages and unread.get(block.id) == pages[block.page]:
@@ -324,6 +327,7 @@ def rulings_of(
         "fuse_wide_ids": [{"first": a, "second": b, "fused": (a, b) in set(fused), "at": where.get(b, "nowhere")} for a, b in p.fuse_wide_ids],
         "fuse_header_rows": [{"block": b, "rows": n, "at": where.get(b, "nowhere")} for b, n in p.fuse_header_rows],
         "unfused_ids": [{"block": b, "at": where.get(b, "nowhere")} for b in p.unfused_ids],
+        "split_rows": [{"block": s.block_id, "cells": [[r, c, list(n)] for r, c, n in s.cells], "at": where.get(s.block_id, "nowhere")} for s in p.split_rows],
         "unread_pages": {str(k): v for k, v in sorted(p.unread_pages.items())},
         "glyph_names": dict(p.glyph_names),
         "glyph_signs": dict(p.glyph_signs),
@@ -445,7 +449,9 @@ def _fused(chain: Sequence[Entry], wide: bool = False, heads: Mapping[str, int] 
 def profile_digest(cal: Calibration) -> str:
     """A digest of the book's profile: a ruling in it changes the file
     without changing the extraction id, so the file says which profile."""
-    return hashlib.sha256(cal.profile.model_dump_json().encode("utf-8")).hexdigest()[:16]
+    # A field most profiles leave empty: a file made before there was one is still made from the same profile.
+    unset = {"split_rows"} if not cal.profile.split_rows else None
+    return hashlib.sha256(cal.profile.model_dump_json(exclude=unset).encode("utf-8")).hexdigest()[:16]
 
 
 def _box(span) -> Box:
@@ -823,7 +829,10 @@ def compare_blocks(cal: Calibration, entries: Sequence[Entry]) -> tuple[int, int
             folded, loosened = textnorm.fold(words), _loose(words, signs)
             at = at_loose = 0
             for block_id in ids:
-                want = textnorm.fold(cal.by_id[block_id].text)
+                own = cal.by_id[block_id].text
+                if block_id in cal.splits or (block_id in cal.turned and cal.by_id[block_id].label == "table"):
+                    own = "\n".join(" | ".join(row) for row in srd.table_rows(cal, cal.by_id[block_id]))
+                want = textnorm.fold(own)
                 if not want:
                     continue
                 compared += 1
@@ -833,7 +842,7 @@ def compare_blocks(cal: Calibration, entries: Sequence[Entry]) -> tuple[int, int
                     at = hit + len(want)
                     continue
                 if entry.repairs:
-                    want_loose = _loose(cal.spelled(cal.by_id[block_id].text), signs)
+                    want_loose = _loose(cal.spelled(own), signs)
                     hit = loosened.find(want_loose, at_loose)
                     if hit >= 0:
                         loose += 1
@@ -1136,6 +1145,9 @@ def render(source: Source, found: Check) -> str:
         + "; " + (", ".join(f"{n} with no image ({why})" for why, n in sorted(found.no_image.items())) or "every picture has its image")
         + f"; {len(found.stray_files)} file(s) no entry links{_first(found.stray_files)}"
     )
+    if ruled := source.rulings.get("split_rows"):
+        into = sum(len(s["cells"][0][2]) for s in ruled)  # type: ignore[union-attr,index]
+        lines.append(f"split rows  {len(ruled)} row(s) of the extraction's tables read as the {into} printed rows they hold, as the profile rules")  # type: ignore[arg-type]
     turned = [e.ids[0] for e in source.entries if e.asset is not None and e.asset.get("turned")]
     if turned:
         tables = sum(1 for e in source.entries if e.kind == "table" and e.asset is not None and e.asset.get("turned"))
