@@ -232,7 +232,7 @@ def test_a_re_extraction_strands_what_was_stored_for_the_old_one(data, capsys):
     assert run(root, "build", "--book", "synth") == cli.EXIT_REFUSED
     assert "learn the profile again" in capsys.readouterr().out
     assert run(root, "profile", "--book", "synth", "--relearn") == cli.EXIT_OK
-    assert "not carried over" in capsys.readouterr().out
+    assert "left behind" in (said := capsys.readouterr().out) and "1 overrides" in said and "0 of its" in said
     assert store.load_profile(root, "synth").overrides == ()
     assert run(root, "build", "--book", "synth") == cli.EXIT_REFUSED
     assert "another extraction" in capsys.readouterr().out
@@ -317,7 +317,7 @@ def test_tag_passes_effort_to_the_tagger_and_records_it(data, capsys, monkeypatc
     assert len(sha) == 64 and sha == store.jsonl_digest(
         store.read_jsonl(paths.tags_dir(root, "synth", prompt.PROMPT_VERSION) / "requests.jsonl", PageRequest)
     )
-    assert batch == {"batch_id": "batch-synthetic", "model": "some-model", "effort": effort, "requests": 1}
+    assert batch == {"batch_id": "batch-synthetic", "model": "some-model", "effort": effort, "requests": 1, "extraction": store.load_blocks(root, "synth").extraction_id}
 
 
 def test_tag_refuses_an_effort_the_api_does_not_name(data, capsys):

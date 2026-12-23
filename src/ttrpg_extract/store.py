@@ -98,8 +98,9 @@ def save_extraction(
 
     Refuses to overwrite a book directory holding a different fingerprint.
     An existing extraction of the same book is only replaced when asked,
-    because re-extracting changes block ids and so invalidates every stored
-    tag; `replace=True` is the operator saying they know that.
+    because stored work names the blocks of its extraction and is refused on
+    another; `replace=True` is the operator saying they know that. A copy of
+    what is written over is kept (`carry.keep_copy`).
     """
     if blocks.book != paths.check_alias(book):
         raise StoreError(f"blocks are for {blocks.book!r}, not {book!r}")
@@ -113,6 +114,9 @@ def save_extraction(
             )
         if not replace:
             raise StoreError(f"{book!r} is already extracted; re-extracting invalidates stored tags (pass replace)")
+        from . import carry
+
+        carry.keep_copy(root, book)  # what was ruled on it goes on to the unchanged blocks (D165)
     write_json(paths.docling_json_path(root, book), doc)
     write_model(existing_path, blocks)
     # How the extraction was run (device, host), beside it and outside

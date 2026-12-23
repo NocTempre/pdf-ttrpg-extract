@@ -375,7 +375,7 @@ def _names_cut(root: Path, book: str, spec: str) -> int:
 
 
 def cmd_profile(args: argparse.Namespace, root: Path) -> int:
-    from . import profile
+    from . import carry, profile
 
     if args.fields_as_body:
         if args.relearn or args.folio_offset is not None:
@@ -401,10 +401,17 @@ def cmd_profile(args: argparse.Namespace, root: Path) -> int:
         _say(f"profile for {args.book}: folio offset {old.folio_offset} -> {args.folio_offset}; nothing was learned again")
         return EXIT_OK
     learned = profile.learn_profile(blocks)
-    if existing_path.exists():
-        if not args.relearn:
-            _say(f"{args.book} already has a profile; pass --relearn to learn it again (authored fields are kept)")
-            return EXIT_REFUSED
+    if existing_path.exists() and not args.relearn:
+        _say(f"{args.book} already has a profile; pass --relearn to learn it again (authored fields are kept)")
+        return EXIT_REFUSED
+    home = carry.earlier(root, args.book, blocks)
+    carried = carry.over(root, home, blocks, learned) if home is not None else None
+    if carried is not None:
+        learned, said = carried
+        _say(said.render())
+        if said.left:
+            _say(f"          each thing left behind is listed in {paths.carried_path(root, args.book)}; rule on it again where the new extraction still needs it")
+    elif existing_path.exists():
         # What was authored survives a relearn. An offset of 0 is the default and says nothing.
         old = store.load_profile(root, args.book)
         keep = {name: getattr(old, name) for name in profile.AUTHORED}
@@ -428,6 +435,18 @@ def cmd_profile(args: argparse.Namespace, root: Path) -> int:
     return EXIT_OK
 
 
+def cmd_compare(args: argparse.Namespace, root: Path) -> int:
+    """Two extractions of one book, kept under two names, block against block. Writes nothing."""
+    from . import carry
+
+    first, second = store.load_blocks(root, args.book), store.load_blocks(root, args.other)
+    if first.fingerprint != second.fingerprint:
+        _say(f"REFUSED: {args.book} and {args.other} are not extractions of one PDF: their page counts or titles differ")
+        return EXIT_REFUSED
+    _say(carry.compared(first, second))
+    return EXIT_OK
+
+
 def cmd_requests(args: argparse.Namespace, root: Path) -> int:
     from . import prompt, tagger
 
@@ -446,10 +465,67 @@ def cmd_requests(args: argparse.Namespace, root: Path) -> int:
     if _held_back(cal, requests):
         return EXIT_REFUSED
     path = _requests_path(root, args.book, prompt.PROMPT_VERSION)
+    _put_by_stale(root, cal, "tag", path.parent)
     store.write_jsonl(path, requests)
     _say(f"{len(requests)} request(s) for {args.book} at prompt {prompt.PROMPT_VERSION}")
     _say(json.dumps(tagger.estimate(requests), indent=1, sort_keys=True))
     return EXIT_OK
+
+
+def _put_by_stale(root: Path, cal: Calibration, feature: str, home: Path) -> None:
+    """Move a run answered on another extraction to the stored runs, before
+    this extraction's is written in its place: its answers were paid for, and
+    those to the same questions are used again (D165)."""
+    from . import runs, tagstore
+
+    files = [home / name for name in ("batch.json", "requests.jsonl", "raw.jsonl")]
+    if not all(f.exists() for f in files):
+        return
+    named = store.read_json(files[0]).get("extraction")  # type: ignore[union-attr]
+    if named == cal.book.extraction_id or not named and not tagstore.blocks_differ(cal, store.read_jsonl(files[1], PageRequest)):
+        return
+    runs.put_by(root, cal.book.book, feature, home, paths.book_dir(root, cal.book.book))
+    _say("stored    the run that was here answered another extraction; it is with the stored runs now")
+
+
+def _carried(args: argparse.Namespace, root: Path, cal: Calibration, feature: str, folder: str, spec, requests):
+    """The answers of earlier runs that these requests can take, and the requests left to ask (`carry.answers`)."""
+    from . import carry
+
+    held = carry.answers(root, cal, feature, folder, spec, requests, model=args.model, connection=args.connection or "", effort=args.effort) if args.model else ()
+    if held:
+        _say(f"carried   {len(held)} of {len(requests)} request(s) read as ones already answered on another extraction: their answers are used and they are not sent")
+    return held, carry.left(requests, held)
+
+
+def _submit(worker, home: Path, held, asked) -> tuple[str, dict]:
+    """(the batch's id, what its record says of answers carried), with the
+    rest sent. A run with nothing to send is collected at once, like one that
+    is asked in turns."""
+    from . import carry
+
+    (home / carry.CARRIED).unlink(missing_ok=True)
+    if held:
+        store.write_jsonl(home / carry.CARRIED, held)
+    if asked or not held:
+        return worker.submit(asked), {"carried": len(held)} if held else {}
+    (home / "answers.jsonl").unlink(missing_ok=True)
+    return f"turns-carried-{store.jsonl_digest(held)[:12]}", {"carried": len(held)}
+
+
+def _collect(worker, home: Path, batch_id: str, requests, args: argparse.Namespace):
+    """(every answer of a run in request order, the tokens it used), or None while the batch is out."""
+    from . import carry
+
+    held = carry.held(home)
+    asked = carry.left(requests, held)
+    if held and not asked:
+        return held, {"input_tokens": 0, "output_tokens": 0}
+    if not _how_far(worker, batch_id, asked, args).ended:
+        return None
+    # Passing the requests gives request order and an error row for any page the batch never answered.
+    raws = worker.collect(batch_id, asked)
+    return carry.merged(requests, held, raws), getattr(worker, "last_usage", None)
 
 
 def _how_far(worker, batch_id: str, requests, args: argparse.Namespace):
@@ -481,15 +557,12 @@ def cmd_tag(args: argparse.Namespace, root: Path) -> int:
             _say(f"REFUSED: {why}; nothing was stored. Submit these requests with tag --force.")
             return EXIT_REFUSED
         batch_id = store.read_json(batch_file)["batch_id"]
-        status = _how_far(worker, batch_id, requests, args)
-        if not status.ended:
+        got = _collect(worker, batch_file.parent, batch_id, requests, args)
+        if got is None:
             return EXIT_REFUSED
-        # Passing the requests gives request order and an error row for any
-        # page the batch never answered.
-        raws = worker.collect(batch_id, requests)
+        raws, used = got
         store.write_jsonl(_raw_path(root, args.book, version), raws)
         batch = store.read_json(batch_file)
-        used = getattr(worker, "last_usage", None)
         if batch.get("requests_sha"):
             batch = {**batch, "collected_sha": batch["requests_sha"]}
         if used:
@@ -499,16 +572,18 @@ def cmd_tag(args: argparse.Namespace, root: Path) -> int:
         _say(f"stored {len(raws)} response(s), {sum(1 for r in raws if r.error)} with errors")
         return EXIT_OK
 
-    _say(json.dumps(tagger.estimate(requests), indent=1, sort_keys=True))
+    cal = _calibration(root, args.book)
+    held, asked = _carried(args, root, cal, "tag", "tags", tagger.TAG_SPEC, requests)
+    _say(json.dumps(tagger.estimate(asked), indent=1, sort_keys=True))
     if not args.yes_spend:
-        _say(f"this would send {len(requests)} page(s) of book text to {args.model}; pass --yes-spend to submit")
+        _say(f"this would send {len(asked)} page(s) of book text to {args.model}; pass --yes-spend to submit")
         return EXIT_REFUSED
     if batch_file.exists() and not args.force:
         _say("a batch is already submitted for this prompt version; collect it, or pass --force to submit again")
         return EXIT_REFUSED
-    if _held_back(_calibration(root, args.book), requests):
+    if _held_back(cal, requests):
         return EXIT_REFUSED
-    batch_id = worker.submit(requests)
+    batch_id, note = _submit(worker, batch_file.parent, held, asked)
     store.write_json(
         batch_file,
         {
@@ -518,6 +593,8 @@ def cmd_tag(args: argparse.Namespace, root: Path) -> int:
             "effort": args.effort,
             "requests": len(requests),
             "requests_sha": store.jsonl_digest(requests),
+            "extraction": cal.book.extraction_id,
+            **note,
         },
     )
     _say(f"submitted batch {batch_id}; run tag --collect when it has ended")
@@ -1184,13 +1261,11 @@ def _locate(args: argparse.Namespace, root: Path, kind, home_dir, command: str, 
         if batch.get("requests_sha") != store.jsonl_digest(requests):
             _say("REFUSED: the requests file changed after the batch was submitted; nothing was stored")
             return EXIT_REFUSED
-        status = _how_far(worker, batch["batch_id"], requests, args)
-        if not status.ended:
+        got = _collect(worker, home, batch["batch_id"], requests, args)
+        if got is None:
             return EXIT_REFUSED
-        raws = worker.collect(batch["batch_id"], requests)
+        raws, used = got
         store.write_jsonl(raw_file, raws)
-        store.write_json(batch_file, {**batch, "collected_sha": batch["requests_sha"]})
-        used = getattr(worker, "last_usage", None)
         store.write_json(batch_file, {**batch, "collected_sha": batch["requests_sha"], **({"usage": used} if used else {})})
         if used:
             _say("tokens    " + ", ".join(f"{n} {name}" for name, n in sorted(used.items())))
@@ -1244,7 +1319,8 @@ def _locate(args: argparse.Namespace, root: Path, kind, home_dir, command: str, 
     _say(f"{len(requests)} {noun} request(s) for {args.book} at prompt {spec.version}")
     if hasattr(kind, "render_local"):
         _say(kind.render_local(cal, requests))
-    _say(json.dumps(tagger.estimate(requests, spec), indent=1, sort_keys=True))
+    held, asked = _carried(args, root, cal, command, command, spec, requests)
+    _say(json.dumps(tagger.estimate(asked, spec), indent=1, sort_keys=True))
     if not requests or _held_back(cal, requests):
         return EXIT_REFUSED
     tagger.check_images(requests, spec)  # a page image that cannot be sent refuses the run before anything is written
@@ -1252,13 +1328,14 @@ def _locate(args: argparse.Namespace, root: Path, kind, home_dir, command: str, 
         _say(f"REFUSED: {sum(r.image is not None for r in requests)} request(s) carry the page's picture and this connection is not given pictures; nothing was written or sent")
         return EXIT_REFUSED
     if not args.yes_spend:
-        _say(f"this would send {len(requests)} {unit} of book text to {args.model}; pass --yes-spend to submit")
+        _say(f"this would send {len(asked)} {unit} of book text to {args.model}; pass --yes-spend to submit")
         return EXIT_REFUSED
+    _put_by_stale(root, cal, command, home)
     if batch_file.exists() and not args.force:
         _say(f"a {noun} batch is already submitted for this model and prompt version; collect it, or pass --force")
         return EXIT_REFUSED
     store.write_jsonl(requests_file, requests)
-    batch_id = worker.submit(requests)
+    batch_id, note = _submit(worker, home, held, asked)
     store.write_json(
         batch_file,
         {
@@ -1272,6 +1349,7 @@ def _locate(args: argparse.Namespace, root: Path, kind, home_dir, command: str, 
             "extraction": cal.book.extraction_id,
             "outline": outline_run,
             "left_unread": left_unread,
+            **note,
             **getattr(kind, "batch_extra", {}),
         },
     )
@@ -1300,12 +1378,11 @@ def cmd_outline(args: argparse.Namespace, root: Path) -> int:
             _say("REFUSED: the outline batch was made from another extraction of this book; nothing was stored")
             return EXIT_REFUSED
         worker = connections.worker(args.connection, args.model, home=home, spec=spec, max_tokens=batch.get("max_tokens", args.max_tokens), effort=args.effort)
-        status = _how_far(worker, batch["batch_id"], requests, args)
-        if not status.ended:
+        got = _collect(worker, home, batch["batch_id"], requests, args)
+        if got is None:
             return EXIT_REFUSED
-        raws = worker.collect(batch["batch_id"], requests)
+        raws, used = got
         store.write_jsonl(raw_file, raws)
-        used = getattr(worker, "last_usage", None)
         store.write_json(batch_file, {**batch, "collected_sha": batch["requests_sha"], **({"usage": used} if used else {})})
         raw = next((r for r in raws if r.request_id == requests[0].request_id), None)
         if raw is None:
@@ -1327,18 +1404,20 @@ def cmd_outline(args: argparse.Namespace, root: Path) -> int:
         return EXIT_REFUSED
     if _held_back(cal, [request]):
         return EXIT_REFUSED
+    held, asked = _carried(args, root, cal, "outline", "outline", spec, (request,))
     if not args.model or not args.yes_spend:
         _say(
             f"this would send {len(request.blocks)} heading(s) and {len(request.context_before)} block(s) of contents pages "
             "to a model; name it with --model and pass --yes-spend to submit"
         )
         return EXIT_REFUSED
+    _put_by_stale(root, cal, "outline", home)
     if batch_file.exists() and not args.force:
         _say("an outline batch is already submitted for this model and prompt version; collect it, or pass --force")
         return EXIT_REFUSED
     worker = connections.worker(args.connection, args.model, home=home, spec=spec, max_tokens=args.max_tokens, effort=args.effort)
     store.write_jsonl(requests_file, [request])
-    batch_id = worker.submit([request])
+    batch_id, note = _submit(worker, home, held, asked)
     store.write_json(
         batch_file,
         {
@@ -1352,6 +1431,7 @@ def cmd_outline(args: argparse.Namespace, root: Path) -> int:
             "extraction": cal.book.extraction_id,
             "contents_pages": list(contents),
             "skipped_pages": list(skipped),
+            **note,
         },
     )
     _say(f"submitted batch {batch_id}; run outline --collect with the same model and run name when it has ended")
@@ -2841,6 +2921,9 @@ def _parser() -> argparse.ArgumentParser:
         metavar="TABLE=WORDS",
         help="e.g. tables/178=2,tables/12=3: rule each named table to open with a name that is the first N words of its first cell, for a name drawn into one cell with a level or a field; learns nothing",
     )
+
+    sp = add("compare", cmd_compare, "compare two extractions of one book kept under two names, such as an old and a new Docling's: how many blocks are unchanged, and which pages differ; changes nothing")
+    sp.add_argument("--with", dest="other", required=True, help="the name of the other extraction")
 
     sp = add("requests", cmd_requests, "build the per-page requests and show the cost exposure")
     sp.add_argument("--pages", help="pdf pages, e.g. 3,7-9")

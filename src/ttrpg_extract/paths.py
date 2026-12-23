@@ -136,6 +136,17 @@ def profile_path(root: Path, book: str) -> Path:
     return book_dir(root, book) / "profile.json"
 
 
+def earlier_dir(root: Path, book: str, extraction: str) -> Path:
+    """Where an extraction that `extract --replace` wrote over is kept, with
+    the profile, ledger, readings and redactions made on it (D165)."""
+    return book_dir(root, book) / "earlier" / re.sub(r"[^0-9a-f]", "_", extraction)
+
+
+def carried_path(root: Path, book: str) -> Path:
+    """What was carried from the extraction before this one, and which rulings were left behind: ids and counts (D165)."""
+    return book_dir(root, book) / "carried.json"
+
+
 def ledger_path(root: Path, book: str) -> Path:
     return book_dir(root, book) / "ledger.json"
 

@@ -3,11 +3,11 @@
 # PyTorch and onnxruntime-gpu are a pair: PyPI's Linux builds of these two are both for CUDA 13, which needs an
 # NVIDIA driver of 580 or later and a card of the Turing generation (GTX 16) or later.
 anthropic==2.8.0
-docling==2.150.1
-docling-core==2.107.0
-docling-ibm-models==4.0.4
-docling-parse==7.26.0
-docling-slim==2.150.1
+docling==2.159.1
+docling-core==2.110.0
+docling-ibm-models==4.0.6
+docling-parse==7.29.1
+docling-slim==2.159.1
 huggingface_hub==1.33.0
 numpy==2.5.4
 onnxruntime==1.32.0

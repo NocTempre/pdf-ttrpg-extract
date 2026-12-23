@@ -962,7 +962,7 @@ class Service:
                     unknown.append([book, feature, f"it waits for {lacks}"])
                     continue
                 try:
-                    size, cap = self._size(book, feature, _mtime(blocks, profile))
+                    size, cap = self._size(book, feature, _mtime(blocks, profile), model)
                 except (OSError, ValueError, KeyError, ImportError) as error:
                     unknown.append([book, feature, f"cannot be sized yet: {type(error).__name__}"])
                     continue
@@ -1098,8 +1098,8 @@ class Service:
             one["coming"] = bool(one["id"]) and self.control.use.get(book, {}).get(one["feature"]) == one["id"]
         return {"book": book, "runs": found, "picks": self.control.picks.get(book, {}), "models": {f: self.model(book, f) for f in FEATURES}}
 
-    def _put_away(self, book: str, feature: str) -> None:
-        """Store a book's runs of one task, the money of one that is not through counted as far as it went."""
+    def _put_away(self, book: str, feature: str, whole: bool = False) -> None:
+        """Store a book's runs of one task, or (`whole`) of a book started over, the money of one that is not through counted as far as it went."""
         for run in self.live(book, feature):
             batch = run / "batch.json"
             if batch.exists() and not (run / "raw.jsonl").exists() and _turns(batch):
@@ -1108,7 +1108,7 @@ class Service:
                     self.purse.settle(ident, used, again=True)
                 elif ident:
                     self.purse.release(ident)
-            runs.shelve(self.root, book, feature, run, paths.book_dir(self.root, book))
+            runs.shelve(self.root, book, feature, run, paths.book_dir(self.root, book), whole=whole)
 
     def _answered(self, book: str, feature: str, sent: Path) -> None:
         """Count what a batch cost whose answers are stored. One that was
@@ -1167,7 +1167,7 @@ class Service:
                     self.say(f"{book}: {step} is left as it is: a batch went out for it in the meantime")
                     continue
                 for feature in asks:
-                    self._put_away(book, feature)
+                    self._put_away(book, feature, whole=step == "all")
                 aside = self.root / HOME / "cleared" / book / step
                 shutil.rmtree(aside, ignore_errors=True)
                 for name in names:
@@ -1608,30 +1608,48 @@ class Service:
     def _note(self, book: Book, about: str, text: str) -> None:
         book.notes[:] = [n for n in book.notes if not n.startswith(about)] + ([f"{about}: {text}"] if text else [])
 
-    def _size(self, alias: str, feature: str, reads: int) -> tuple[dict[str, int], int]:
+    def _size(self, alias: str, feature: str, reads: int, model: str = "") -> tuple[dict[str, int], int]:
         """(what the batch would send, its output cap). The outline may leave
-        blocks out of it, so this is the most."""
+        blocks out of it, so this is the most. Requests that take a stored
+        answer of an earlier extraction (D165) are not sent and not counted;
+        they are looked up each time, as a run set aside changes them."""
         import importlib
 
-        from . import prompt
+        from . import carry, modelparts, prompt
         from .models import PageRequest
 
+        at, name = connections.split(model) if model else ("", "")
+        earlier = bool(name) and carry.any_answered(self.root, alias, feature, dict(KEPT)[feature])
         key = (alias, feature, reads)
-        if key not in self.sizes:
+        if earlier or key not in self.sizes:
+            cal = Calibration(store.load_blocks(self.root, alias), store.load_profile(self.root, alias))
+
+            def sized(asked, spec, leave_out=None) -> dict[str, int]:
+                """The requests as the command will send them, so that one it asks is never taken for one it need not."""
+                if not earlier:
+                    return tagger.estimate(asked, spec)
+                if leave_out is not None:
+                    from .cli import _outline_unread
+
+                    asked = leave_out(asked, _outline_unread(self.root, alias, cal, None)[0] or {})
+                held = carry.answers(self.root, cal, feature, dict(KEPT)[feature], spec, asked, model=name, connection="" if at == connections.ANTHROPIC else at)
+                return tagger.estimate(carry.left(asked, held), spec)
+
             if feature == "tag":
-                size = tagger.estimate(store.read_jsonl(paths.tags_dir(self.root, alias, prompt.PROMPT_VERSION) / "requests.jsonl", PageRequest)), TAG_TOKENS
+                size = sized(store.read_jsonl(paths.tags_dir(self.root, alias, prompt.PROMPT_VERSION) / "requests.jsonl", PageRequest), tagger.TAG_SPEC), TAG_TOKENS
             else:
-                cal = Calibration(store.load_blocks(self.root, alias), store.load_profile(self.root, alias))
                 if feature == "reread":  # what the stored terse lines would be read again by
                     from . import compact, reread
 
                     made, _ = compact.stored(self.root, cal)
                     asked = reread.build_requests(cal, made) if made is not None else ()
-                    size = tagger.estimate(asked, reread.spec()), reread.DEFAULT_MAX_TOKENS
+                    size = sized(asked, reread.spec(), reread.leave_out), reread.DEFAULT_MAX_TOKENS
                 else:
                     kind = importlib.import_module({"fixes": ".modelfixes", "depicts": ".modeldepicts", "parts": ".modelparts", "ties": ".modelties", "sort": ".sorting", "compact": ".compact"}[feature], __package__)
                     asked = kind.build_requests(cal, root=self.root) if feature in LACKS else kind.build_requests(cal)  # its OCR and pictures are read from the book's folder
-                    size = tagger.estimate(asked, kind.spec()), kind.DEFAULT_MAX_TOKENS
+                    size = sized(asked, kind.spec(), None if feature in LACKS else getattr(kind, "leave_out", modelparts.leave_out)), kind.DEFAULT_MAX_TOKENS
+            if earlier:
+                return size
             self.sizes[key] = size
         return self.sizes[key]
 
@@ -1677,7 +1695,7 @@ class Service:
             if feature == "tag" and _mtime(asked) < reads and not self.do(book, "requests", ["requests", "--book", alias, "--all"], reads):
                 book.waits = False
                 continue
-            size, cap = self._size(alias, feature, reads)
+            size, cap = self._size(alias, feature, reads, model)
             usd = self.purse.at_most(model, size, cap)
             why = self.purse.why_not(alias, model, usd)
             self._note(book, f"no {feature}", why)

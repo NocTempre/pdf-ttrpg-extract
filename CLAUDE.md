@@ -24,7 +24,7 @@
 - Reports printed to the console or CI MUST be structural: ids, counts, coordinates, and snippets of at most 40 characters.
 - The tagger tool schema MUST NOT contain a verdict field (pass/fail, valid, confidence-as-gate).
 - A model-supplied block id that the request did not contain MUST be dropped and counted, never repaired.
-- A change to extraction (Docling version, ordering, block ids) invalidates every stored tag; every stored profile, ledger, and request names or holds the extraction it was made from, and the build refuses to mix.
+- Every stored profile, ledger, and request names or holds the extraction it was made from, and the build refuses to mix. After a change to extraction (Docling version, ordering, block ids) stored work is used again only by `carry.py`'s two tests: an answer whose request reads the same, a ruling whose blocks are unchanged (D165). Never by block id alone.
 - When a detector fails on a page, the fix is a per-page override in the book profile, not a retuned global constant.
 - A whole-book model run MUST NOT start without the owner's explicit go-ahead on spend.
 

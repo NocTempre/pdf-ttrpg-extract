@@ -53,18 +53,33 @@ def _when(run: Path) -> float:
     return float(noted) if noted else next((p.stat().st_mtime for p in (run / "raw.jsonl", run / "answers.jsonl", held) if p.exists()), time.time())
 
 
-def shelve(root: Path, book: str, feature: str, run: Path, home: Path, empty: bool = False) -> str:
+def shelve(root: Path, book: str, feature: str, run: Path, home: Path, empty: bool = False, whole: bool = False) -> str:
     """Move a run out of `home`, the book's folder it lies in. Its name on
     the shelf, or '' for one with no answer in it, unless `empty`: a batch
-    that may have been billed though its answers cannot be had."""
+    that may have been billed though its answers cannot be had. `whole`: it
+    goes with its whole book, which is started over, and not to be asked again (D165)."""
     if not empty and not any((run / name).exists() for name in ("raw.jsonl", "answers.jsonl")):
         return ""
     when, to = _when(run), shelf(root, book, feature)
     to.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(when))
     ident = next(i for n in range(1, 10_000) if not (to / (i := f"{stamp}-{n}")).exists())
-    store.write_json(run / NOTE, {"at": run.relative_to(home).as_posix(), "when": when})
+    store.write_json(run / NOTE, {"at": run.relative_to(home).as_posix(), "when": when, "shelved": time.time(), "whole": whole})
     os.replace(run, to / ident)
+    return ident
+
+
+def put_by(root: Path, book: str, feature: str, run: Path, home: Path) -> str:
+    """Move a run's own files to the shelf and leave its folder, which may
+    hold other runs, before a run of another extraction is written there."""
+    part = run / "put-by"
+    part.mkdir(exist_ok=True)
+    for name in ("batch.json", "requests.jsonl", "raw.jsonl", "answers.jsonl", "carried.jsonl"):
+        if (run / name).exists():
+            os.replace(run / name, part / name)
+    ident = shelve(root, book, feature, part, home, whole=True)
+    note = shelf(root, book, feature) / ident / NOTE
+    store.write_json(note, {**store.read_json(note), "at": run.relative_to(home).as_posix()})  # type: ignore[dict-item]
     return ident
 
 

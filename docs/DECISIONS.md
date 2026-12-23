@@ -2502,3 +2502,18 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - Measured on the same 177: 154 are split, every one a printed row, and 23 left whole. One of the 23 (jj 475) was right to split.
 - Rejected: leaving out the books by name; asking a model.
 - Cost: no model call.
+
+## 2026-12-23 — D165: Stored work is carried to a new extraction wherever its question or its blocks are unchanged
+
+- Problem: D19 refuses work made on one extraction once the book is extracted again, so a newer Docling would cost a book all its paid answers and rulings, unchanged pages included. The refusal is stricter than its reason: two runs of the same version on the same machine already give different extraction ids (measured below).
+- Ruling: the refusal by id stays, and how an id is made does not change, so everything stored keeps working. `carry.py` adds the two ways across. A stored answer is used again when the request, read with its block ids replaced by their order of appearance, is the same question: same words, order, pages, page images, prompt version, model, connection and effort. Its ids are then written as the new extraction's, and an id the old request did not show becomes one that no request shows, so it is dropped and counted as before. A ruling is moved when each block it names has exactly one counterpart: same label, text, heading level, table shape and pages, a counterpart for its parent, and a box within 2 pt or nine tenths shared. A ruling that joins or parts a block from the one before also needs that one unchanged. All else is left behind and listed by id. Every gate runs again on what was carried.
+- This keeps D19's failure out: a changed reading order changes the question, so its answer is not used.
+- `extract --replace` and "start over" keep the old rulings under `earlier/`. A step asked again by a person really asks again: it takes no answer from an earlier extraction.
+- `compare` counts what differs between two extractions of one PDF, so a new Docling can be tried on a book under a second name first.
+- Docling goes from 2.150.1 to 2.159.1, with docling-core, docling-ibm-models, docling-parse and docling-slim. The other pins satisfy it and stay; another pypdfium2 would draw page images otherwise and lose the answers about them. An update extracts nothing again: only a book with no stored extraction, or one a person starts over, is extracted.
+- Measured on an invented PDF of 16 pages, on a processor, each version twice. Within a version every block, word and the reading order were the same; the edges of 2 tables (old) and 3 (new) moved by at most 0.00012 pt, which is enough for a new id. Between versions 475 blocks are unchanged of 484 and 482, in the same order, and 5 pages differ. The new one parts one bullet list the old one joined, joins one the old one parted, and joins repeated headings on two pages, once across the columns. No table's text changed.
+- Answers that would carry from old to new there: 9 of 16 tag requests, 13 of 16 parts, 1 of 5 sort, 15 of 27 compact. Sort and compact put several pages in one request, so one changed page costs the whole request.
+- Not checked: a real book, a graphics card, or which version reads a real book better. The layout model is fetched by Docling at its newest revision, not a fixed one, so its weights can change under one Docling version.
+- Not carried: conversion plans, marking and symbol inks.
+- Rejected: carrying by block id, which is D19's failure; leaving the version or small moves out of the id, which orphans everything stored; using parts of an answer, since the model answered the whole request.
+- Cost: no model call.

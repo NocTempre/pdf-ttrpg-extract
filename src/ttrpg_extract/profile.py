@@ -58,8 +58,8 @@ _T = THRESHOLDS
 AUTHORED = ("glyph_names", "glyph_signs", "glyph_letters", "codes", "leader_run", "ink_names", "unread_pages")
 """Fields of a profile no learner fills, that name characters, inks, or pages of the PDF: they outlive an extraction."""
 
-AUTHORED_BY_BLOCK = ("overrides", "apart_ids", "join_ids", "fuse_ids", "fuse_wide_ids", "fuse_header_rows", "unfused_ids", "split_rows")
-"""Fields no learner fills that name blocks: they hold for the extraction they were written from."""
+AUTHORED_BY_BLOCK = ("overrides", "apart_ids", "join_ids", "fuse_ids", "fuse_wide_ids", "fuse_header_rows", "unfused_ids", "split_rows", "turned_ids")
+"""Fields no learner fills that name blocks: they hold for the extraction they were written from, and go to another with the blocks that are unchanged there (`carry`)."""
 
 _DIGITS = re.compile(r"[0-9]+")
 _NUMBER = re.compile(r"[0-9]{1,4}")
