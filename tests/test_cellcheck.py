@@ -206,6 +206,41 @@ def test_the_cells_of_a_turned_table_stand_where_srd_reads_them():
                 assert read[row][col] == grid[r][c]
 
 
+def test_words_printed_twice_in_one_place_are_one_though_the_second_run_is_cut_elsewhere():
+    # An outline and its fill: the fill ends without the space, or stands in two runs.
+    again = [run(100.3, 106.2, "Vorl"), run(320.3, 118.2, "2."), run(330.3, 118.2, "5")]
+    runs = [run(100, 106, "Vorl ")] + printed(ROWS)[1:] + again
+    assert not any(check(ROWS, BANDS, runs, 148).counts().values())
+
+
+def test_two_labels_in_one_first_cell_are_two_rows():
+    grid = [("Size: Gait:", "Large (vorl) slow", ""), ("Wit:", "none", "")]
+    runs = [run(100, 106, "Size:"), run(220, 106, "Large (vorl)"), run(100, 118, "Gait:"), run(220, 118, "slow"), run(100, 130, "Wit:"), run(220, 130, "none")]
+    found = check(grid, [(100, 124), (124, 136)], runs, 136)
+    assert [(m.row, m.reasons) for m in found.merged] == [(0, ("labels",))]
+
+
+def test_one_entry_whose_values_stack_is_listed_apart_and_is_no_defect():
+    rows = [("Vorl", ("10", "25"), ("2.5", "3.5")), ("Quell", "25", "4.5")]
+    grid = [("Vorl", "10 25", "2.5 3.5"), ("Quell", "25", "4.5")]
+    found = check(grid, [(100, 124), (124, 136)], printed(rows), 136)
+    assert found.stacked == (0,) and not found.merged and not found.undecided
+    assert "1 row(s) of one entry" in cellcheck.gate([found]).note and cellcheck.gate([found]).status == "pass"
+
+
+def test_heads_of_two_narrow_columns_are_no_cut_phrase():
+    grid = [("Weight", "Title", "Cost"), *ROWS[1:]]
+    runs = printed(ROWS[1:], top=112) + [run(184.3, 106, "Weight"), run(220, 106, "Title"), run(320, 106, "Cost")]
+    assert not check(grid, BANDS, runs, 148).cut  # 0.57 of the type size apart
+
+
+@pytest.mark.parametrize("mark", (".", "\ufffd"))
+def test_a_list_with_leaders_is_a_contents_list_and_is_counted_as_not_checked(mark):
+    grid = [(f"{a}{mark * 12}{b}", "", c) for a, b, c in ROWS]
+    found = check(grid, BANDS, printed(ROWS), 148)
+    assert found.why_not == "a contents or index list" and "1 a contents or index list" in cellcheck.gate([found]).note
+
+
 # -- the book and the command -------------------------------------------------
 
 

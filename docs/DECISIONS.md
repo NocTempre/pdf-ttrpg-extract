@@ -2455,3 +2455,18 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - Rejected: porting the tracer to Python (two copies to keep the same); the `.uvtt` as the master copy (it loses secret doors, feet and corrections); a setting chosen by code (above).
 - Tested: 10 tests in `test_mapwalls.py`, on maps drawn there and a stand-in tracer.
 - Cost: no model call.
+
+## 2026-12-23 — D161: The table check is corrected against three books read beside their saved text
+
+- Problem: D159's check had met invented tables only. Its first run over the library (119 books, 5,591 tables checked) called 1,102 tables defective, 345 of them for words left out and nothing else.
+- Measured on the saved extraction and stream of three books (mm, jj, a205; 1,222 tables checked). The check run apart from the service gave the same counts for every table. The tables it named were then read, cell against printed line, and it was corrected. Tables with a defect: mm 163 to 59, jj 65 to 45, a205 91 to 12. Tables with a word left out: 208 to 2.
+- Words printed twice, an outline and its fill, are one also when the second run is cut elsewhere. This was nearly every word called left out.
+- A list with leaders is a contents or index list: not checked, and counted as such (14 tables here). Its joined columns are real, but it states no rule.
+- `WORD_SPACE` is 0.54 and not 0.6. In these books a cut phrase stood at most 0.53 of the type size apart, and the heads of two narrow columns, or a value and the "x" after it, 0.55 or more.
+- `labels`, a new reason for a merged row: a line of the first cell ends in a colon and another follows. It decides 17 stat blocks of mm that were undecided, all of them two printed rows.
+- `stacked`, a new list beside `undecided` and no defect: the first cell is one line and the others stack values. 127 rows in 22 tables: most are a creature with a line for each of its parts, some a cell that prints a chance over an amount. The first lose which value goes with which part, the second lose nothing, and the page's geometry does not tell them apart.
+- Against the 27 tables of mm and jj known to be wrong: 22 have a defect, 3 are stacked and 1 undecided. The last is a head that wraps, with no row merged. (One known by its fused table is counted by the part that holds the row.)
+- 13 of the 116 tables that still have a defect have only a title or a head cut between two columns.
+- Limits: no other book was read, and no page picture was looked at. The library is not run again yet, so what is left of the 1,102 is not known. One table of mm still has three words called left out that are second printings.
+- Rejected: counting stacked rows as merged, which calls sound tables defective; leaving `WORD_SPACE` and naming the books it fails on.
+- Cost: no model call.

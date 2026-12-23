@@ -19,9 +19,12 @@ Four defects, each counted by table:
              value on both, or the filled cells stand on the same three lines
              or more and on no other;
     spaced   a cell's lines stand further apart than lines of one paragraph;
-    ruled    a shaded band or a drawn line ends between the two lines.
+    ruled    a shaded band or a drawn line ends between the two lines;
+    labels   the first cell's line ends in a colon and another line follows.
   A row whose every cell runs over several shared lines with none of these is
-  counted as undecided, not passed.
+  counted as undecided, not passed. So is, apart, a row whose first cell is
+  one line while its other cells stack values: one entry printed over several
+  lines (a creature and its parts), or two rows of which one lost its name.
 - CUT PHRASES. Two words a space apart on one printed line are in cells of two
   columns.
 - JOINED COLUMNS. In two rows or more, one cell of the same column holds words
@@ -32,6 +35,10 @@ Four defects, each counted by table:
 A word is matched to a cell by its letters and figures, the nearest cell
 first, and each word of a cell is used once: a value missing from one row is
 missed though another row prints the same value.
+
+Words printed twice in one place, an outline and its fill, are one. A list
+whose rows run out in leaders is a contents or index list and no table of
+rules: it is not checked, and counted.
 
 What cannot be checked is said: a table with no cells, on more than one page
 or on a page the stream does not hold at the same size, and a book with no
@@ -54,18 +61,19 @@ from .calibration import Calibration
 from .extract import ExtractionError, to_top_origin
 from .models import Finding, GateReport
 
-VERSION = 1
+VERSION = 2
 GATE = "cells"
 KINDS = ("merged_rows", "cut_phrases", "joined_columns", "left_out")
-REASONS = ("values", "aligned", "spaced", "ruled")
+REASONS = ("values", "aligned", "spaced", "ruled", "labels")
 
 # All in units of the table's type size, so no book has numbers of its own.
 SAME_LINE = 0.45
 """Two words are on one printed line when their middles are at most this far apart."""
 PARAGRAPH = 1.75
 """Lines of one paragraph stand about 1.2 sizes apart; further than this, they are two rows' lines."""
-WORD_SPACE = 0.6
-"""The widest gap that is a space inside a phrase: a space is given a letter's width where a run holds several words."""
+WORD_SPACE = 0.54
+"""The widest gap that is a space inside a phrase: a space is given a letter's width where a run holds several words.
+In three books read against their pages, cut phrases stood at most 0.53 apart and the heads of two narrow columns 0.55 or more."""
 FRAGMENT = 0.12
 """Runs closer than this, with no space between, are pieces of one word (a ligature is a run of its own)."""
 COLUMN_GAP = 2.0
@@ -76,10 +84,14 @@ BESIDE = 3.0
 """How far beside the table's box a word in no block is looked for."""
 RULE_SHARE = 0.5
 """A band or line parts two rows when its edge runs along at least this share of the table."""
+LEADER_ROWS = 1 / 3
+"""A table with leaders in this share of its rows is a contents or index list."""
 PAGE_TOLERANCE = 1.0  # points
 
 # A plain value: one figure, with what may stand on it. "2,000-" goes on in the next line and is none.
 _VALUE = re.compile(r"[-+±×x$]?\d[\d,./+×x%-]*(?:d\d+(?:[-+]\d+)?)?[a-z%'\"+*]{0,4}", re.IGNORECASE)
+# Dots that lead the eye to a page number; a font can leave them unreadable.
+_LEADERS = re.compile(r"(?:[.\u2026\u00b7_\ufffd]\s?){5,}")
 _BREAKS_OFF = ("-", ",", "/", "+", "x", "×")
 
 Box = tuple[float, float, float, float]
@@ -125,6 +137,7 @@ class TableCheck:
     why_not: str = ""  # why it was not checked; empty when it was
     merged: tuple[MergedRow, ...] = ()
     undecided: tuple[int, ...] = ()
+    stacked: tuple[int, ...] = ()  # rows of one entry whose other cells stack values
     cut: tuple[int, ...] = ()  # the row of each cut phrase
     joined: tuple[tuple[int, int], ...] = ()  # (row, column)
     left_out: tuple[Box, ...] = ()  # where each word stands on the page
@@ -179,13 +192,12 @@ def _words(runs: Sequence[tuple[Box, str]], size: float) -> list[_Word]:
     last: tuple[Box, bool] | None = None  # the run before: its box, and whether it ended in a space
     seen: list[tuple[Box, str]] = []
     for box, text in runs:
-        # The same words printed twice in one place (a shadow, a doubled weight) are printed once.
-        if any(t == text and abs(b[0] - box[0]) < 1 and abs(b[1] - box[1]) < 1 for b, t in seen[-40:]):
+        shown = text.strip()
+        # The same words printed twice in one place (an outline and its fill, a
+        # shadow) are printed once, also when the second run is cut elsewhere.
+        if not shown or any(shown in t and abs(b[1] - box[1]) < 1 and b[0] - 1 < box[0] and box[2] < b[2] + 1 for b, t in seen[-40:]):
             continue
         seen.append((box, text))
-        shown = text.strip()
-        if not shown:
-            continue
         each = (box[2] - box[0]) / len(shown)
         wide = len(shown) > 2 and each > WIDE_RUN * size
         made = [
@@ -248,17 +260,19 @@ def _is_value(words: Sequence[_Word]) -> bool:
     return len(words) <= 2 and _VALUE.fullmatch(text) is not None and not text.endswith(_BREAKS_OFF)
 
 
-def _row(cells: Sequence[_Cell], size: float, parted: Callable[[float, float], bool]) -> tuple[int, tuple[str, ...], bool]:
-    """(the lines at least two cells share, why they are several printed rows, whether nothing decides it)."""
+def _row(cells: Sequence[_Cell], size: float, parted: Callable[[float, float], bool]) -> tuple[int, tuple[str, ...], str]:
+    """(the lines at least two cells share, why they are several printed rows,
+    and when they are not said to be: "undecided", "stacked" or nothing)."""
     lines = _lines((w for c in cells for w in c.words), size)
     if len(lines) < 2 or len(cells) < 2:
-        return len(lines), (), False
+        return len(lines), (), ""
     on: list[dict[int, list[_Word]]] = []  # each cell's words by line
     for cell in cells:
         by: dict[int, list[_Word]] = defaultdict(list)
         for word in cell.words:
             by[min(range(len(lines)), key=lambda k: abs(lines[k] - word.y))].append(word)
         on.append(by)
+    first = on[min(range(len(cells)), key=lambda i: cells[i].col)] if any(c.col == 0 for c in cells) else {}
     shared = [k for k in range(len(lines)) if sum(k in by for by in on) >= 2]
     reasons: set[str] = set()
     for a, b in zip(shared, shared[1:]):
@@ -274,10 +288,14 @@ def _row(cells: Sequence[_Cell], size: float, parted: Callable[[float, float], b
             reasons.add("spaced")
         if any(parted(lines[k], lines[k + 1]) for k in range(a, b)):
             reasons.add("ruled")
+        if a in first and b in first and max(first[a], key=lambda w: w.box[2]).text.endswith(":"):
+            reasons.add("labels")
     if len(shared) >= 3 and all(set(by) == set(shared) for by in on):
         reasons.add("aligned")
+    if reasons and len(first) == 1 and reasons <= {"values", "spaced"}:
+        return len(shared), (), "stacked"
     undecided = not reasons and len(shared) >= 2 and all(len(by) >= 2 for by in on)
-    return len(shared), tuple(r for r in REASONS if r in reasons), undecided
+    return len(shared), tuple(r for r in REASONS if r in reasons), "undecided" if undecided else ""
 
 
 def _columns(words: Sequence[_Word], size: float) -> tuple[list[int], list[tuple[int, int]]]:
@@ -339,6 +357,10 @@ def check_table(item: Mapping, page_no: int, page: Mapping, sizes: Mapping[int, 
     if not high or not wide or not held:
         return TableCheck(ref, page_no, high, wide, why_not="no cells with a place")
 
+    led = {int(c.get("start_row_offset_idx", 0)) for c in held if _LEADERS.search(str(c.get("text") or ""))}
+    if len(led) >= max(3, LEADER_ROWS * high):
+        return TableCheck(ref, page_no, high, wide, why_not="a contents or index list")
+
     def boxed(bbox: Mapping) -> Box:
         b = to_top_origin(bbox, height)
         return _upright((b.x0, b.top, b.x1, b.bottom), turn)
@@ -379,13 +401,13 @@ def check_table(item: Mapping, page_no: int, page: Mapping, sizes: Mapping[int, 
         if cell.rows == 1 and cell.words:
             by_row[cell.row].append(cell)
     parted = _parter([_upright(tuple(s[:4]), turn) for s in page.get("shapes", ())], table)  # type: ignore[misc]
-    merged, undecided = [], []
+    merged, open_rows = [], defaultdict(list)
     for row, mine in sorted(by_row.items()):
         lines, reasons, open_ = _row(mine, size, parted)
         if reasons:
             merged.append(MergedRow(row, lines, reasons))
         elif open_:
-            undecided.append(row)
+            open_rows[open_].append(row)
     cut, joined = _columns(words, size)
     taken = [w.y for w in words if w.cell is not None]
     lost = [
@@ -395,7 +417,7 @@ def check_table(item: Mapping, page_no: int, page: Mapping, sizes: Mapping[int, 
     ]
     back = (360 - turn) % 360
     return TableCheck(
-        ref, page_no, high, wide, merged=tuple(merged), undecided=tuple(undecided), cut=tuple(sorted(cut)), joined=tuple(joined),
+        ref, page_no, high, wide, merged=tuple(merged), undecided=tuple(open_rows["undecided"]), stacked=tuple(open_rows["stacked"]), cut=tuple(sorted(cut)), joined=tuple(joined),
         left_out=tuple(tuple(round(v, 1) for v in _upright(w.box, back)) for w in lost),  # type: ignore[misc]
     )
 
@@ -457,6 +479,8 @@ def gate(found: Sequence[TableCheck]) -> GateReport:
         note += f"; not checkable: {n} {why}"
     if undecided := sum(len(t.undecided) for t in checked):
         note += f"; {undecided} row(s) undecided: every cell runs over several lines and nothing says they are several rows"
+    if stacked := sum(len(t.stacked) for t in checked):
+        note += f"; {stacked} row(s) of one entry over several lines"
     return GateReport(gate=GATE, status="fail" if findings else "pass", total=len(found), checked=len(checked), findings=tuple(findings), note=note)
 
 
@@ -469,7 +493,7 @@ def record(cal: Calibration, document: Mapping, found: Sequence[TableCheck]) -> 
                 "id": t.block_id, "page": t.page, "folio": cal.folio(t.page), "rows": t.rows, "cols": t.cols, "turned": cal.turned.get(t.block_id, 0),
                 **({"not_checked": t.why_not} if t.why_not else {
                     "merged_rows": [{"row": m.row, "lines": m.lines, "reasons": list(m.reasons)} for m in t.merged],
-                    "undecided": list(t.undecided), "cut_phrases": list(t.cut), "joined_columns": [list(j) for j in t.joined], "left_out": [list(b) for b in t.left_out],
+                    "undecided": list(t.undecided), "stacked": list(t.stacked), "cut_phrases": list(t.cut), "joined_columns": [list(j) for j in t.joined], "left_out": [list(b) for b in t.left_out],
                 }),
             }
             for t in found
@@ -477,17 +501,17 @@ def record(cal: Calibration, document: Mapping, found: Sequence[TableCheck]) -> 
     }
 
 
-COLUMNS = ("book", "folio", "page", "table", "rows", "cols", "turned", *KINDS, "undecided", "not_checked")
+COLUMNS = ("book", "folio", "page", "table", "rows", "cols", "turned", *KINDS, "undecided", "stacked", "not_checked")
 
 
 def rows(book: str, made: Mapping) -> list[tuple]:
-    """A book's record as rows of the library's list: the tables with a defect, an undecided row, or no check."""
+    """A book's record as rows of the library's list: the tables with a defect, a row left open, or no check."""
     out = []
     for t in made["tables"]:
         counts = [len(t.get(kind, ())) for kind in KINDS]
-        open_, why = len(t.get("undecided", ())), t.get("not_checked", "")
-        if any(counts) or open_ or why:
-            out.append((book, t["folio"], t["page"], t["id"], t["rows"], t["cols"], t["turned"], *counts, open_, why))
+        open_, why = [len(t.get(k, ())) for k in ("undecided", "stacked")], t.get("not_checked", "")
+        if any(counts) or any(open_) or why:
+            out.append((book, t["folio"], t["page"], t["id"], t["rows"], t["cols"], t["turned"], *counts, *open_, why))
     return out
 
 
@@ -501,11 +525,12 @@ def render(made: Mapping[str, Mapping], limit: int) -> str:
         bad = sum(any(t[kind] for kind in KINDS) for t in checked)
         lines.append(f"  {book:<12} {bad:>4} of {len(checked)} table(s) with a defect" + (f", {len(tables) - len(checked)} not checked" if len(checked) < len(tables) else "") + ": " + _counts(counts))
         sums.update(counts)
-        sums.update(tables=len(tables), checked=len(checked), bad=bad, undecided=sum(len(t["undecided"]) for t in checked), turned=sum(bool(t["turned"]) for t in checked))
+        sums.update(tables=len(tables), checked=len(checked), bad=bad, undecided=sum(len(t["undecided"]) for t in checked), stacked=sum(len(t["stacked"]) for t in checked), turned=sum(bool(t["turned"]) for t in checked))
         worst += [(sum(len(t[k]) for k in KINDS), book, t) for t in checked if any(t[k] for k in KINDS)]
     head = [
-        f"cells       {sums['bad']} of {sums['checked']} table(s) checked in {len(made)} book(s) have a defect; {sums['tables'] - sums['checked']} table(s) not checked",
-        f"            {_counts(sums)}; {sums['undecided']} row(s) undecided; {sums['turned']} table(s) checked as printed turned",
+        f"cells       {sums['bad']} of {sums['checked']} table(s) checked in {len(made)} book(s) have a defect; {sums['tables'] - sums['checked']} table(s) not checked"
+        + "".join(f"; {n} {why}" for why, n in sorted(Counter(t["not_checked"] for one in made.values() for t in one["tables"] if "not_checked" in t).items())),
+        f"            {_counts(sums)}; {sums['undecided']} row(s) undecided; {sums['stacked']} row(s) of one entry over several lines; {sums['turned']} table(s) checked as printed turned",
     ]
     worst.sort(key=lambda w: (-w[0], w[1], w[2]["page"], w[2]["id"]))
     tail = [f"  {book:<12} p{t['page']:<4} folio {t['folio']:<4} {t['rows']:>3} x {t['cols']:<3} {t['id']:<14} " + _counts({k: len(t[k]) for k in KINDS}) for _, book, t in worst[:limit]]
