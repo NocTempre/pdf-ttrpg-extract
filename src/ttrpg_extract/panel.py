@@ -54,24 +54,46 @@ COLUMNS: tuple[dict, ...] = (
     {"key": "abbreviations", "label": "Abbreviations", "llm": False, "needs": ("extracted",), "uses": (), "redo": "", "says": "Each short form, and the page that says what it stands for"},
     {"key": "navigation", "label": "Contents and index", "llm": False, "needs": ("extracted",), "uses": ("stream", "outline"), "redo": "", "says": "The book's contents, bookmarks and index matched to its headings and blocks, with no model (D132)"},
     {"key": "outline", "label": "Outline", "llm": True, "needs": ("extracted",), "uses": (), "redo": "outline", "says": "Where each of the book's parts begins"},
-    {"key": "fixes", "label": "LLM corrections", "llm": True, "needs": ("extracted", "images", "ocr"), "uses": ("stream", "abbreviations", "navigation"), "redo": "fixes", "says": "Where the extraction, the OCR and the page image disagree, what the page prints; stored beside the extraction, not applied (R1)"},
-    {"key": "depicts", "label": "LLM pictures", "llm": True, "needs": ("extracted", "images", "ocr"), "uses": (), "redo": "depicts", "says": "What each picture shows, a creature, a map, a character, a diagram or an ornament, and short subject words; sent as its crop, only where OCR found no purchaser's line in it"},
+    {"key": "fixes", "label": "Corrections", "llm": True, "needs": ("extracted", "images", "ocr"), "uses": ("stream", "abbreviations", "navigation"), "redo": "fixes", "says": "Where the extraction, the OCR and the page image disagree, what the page prints; stored beside the extraction, not applied (R1)"},
+    {"key": "depicts", "label": "Pictures", "llm": True, "needs": ("extracted", "images", "ocr"), "uses": (), "redo": "depicts", "says": "What each picture shows, a creature, a map, a character, a diagram or an ornament, and short subject words; sent as its crop, only where OCR found no purchaser's line in it"},
     {"key": "tag", "label": "Mechanics", "llm": True, "needs": ("extracted",), "uses": (), "redo": "tag", "says": "Where each game mechanic is defined and used"},
     {"key": "parts", "label": "Rule parts", "llm": True, "needs": ("outline",), "uses": (), "redo": "parts", "says": "The parts of each rule"},
     {"key": "ties", "label": "Amounts", "llm": True, "needs": ("outline",), "uses": (), "redo": "ties", "says": "What each amount is of, and when it holds"},
-    {"key": "sort", "label": "Passages", "llm": True, "needs": ("outline",), "uses": (), "redo": "sort", "says": "What each passage is, and who may read it; the Build tab needs it"},
+    {"key": "sort", "label": "Passages", "llm": True, "needs": ("outline",), "uses": (), "redo": "sort", "says": "What each passage is, and who may read it; the Builds tab needs it"},
     {"key": "compact", "label": "Terse lines", "llm": True, "needs": ("outline",), "uses": (), "redo": "compact", "says": "Each section's sentences said again in fewer words, each line citing them; the ultra-lite needs it (D148)"},
     {"key": "reread", "label": "Read again", "llm": True, "needs": ("compact",), "uses": (), "redo": "reread", "says": "A second reading of the terse lines; a section prints in them only when it finds nothing lost (D148)"},
-    {"key": "done", "label": "Done", "llm": False, "needs": ("extracted", "images", "ocr", "outline", "fixes", "depicts", "tag", "parts", "ties", "sort", "compact", "reread"), "uses": (), "redo": "", "says": "The source document is written and no step that is on waits"},
 )
 """The page's columns, in order. `needs`: a step that does not start without
 these (as `Service.advance` and `_asks` hold it). `uses`: read when there,
 and the step runs without. A model step (`llm`) is off until a model is
-picked for it."""
+picked for it, and stands in the LLM queue; the others stand in the
+extraction queue (D168)."""
+
+EXTRACT, MODEL = "extract", "model"
+"""The two queues a book stands in, each done by itself (D168). The builds are the third."""
 
 PLAIN = (".md", ".csv", ".jsonl", ".txt", ".log")
 
 _steps: list = [0.0, None, {}]  # when the books' files were last looked at, for which service, and what was there
+
+
+def queue_of(stage: str) -> str:
+    """The queue a stage of the service belongs to. `requests` writes what the mechanics step sends."""
+    return MODEL if stage.removesuffix("-collect") in (*service.FEATURES, "requests") else EXTRACT
+
+
+def _stands(table: dict, document: bool) -> dict[str, str]:
+    """Where a book stands in each queue: open, done, or none where no model
+    is asked for anything. Neither queue looks at the other. Pages drawn again
+    because an answer came do not open the extraction again: they are there."""
+    here = {c["key"]: table[c["key"]][0] for c in COLUMNS if not c["llm"]}
+    asked = {table[c["key"]][0] for c in COLUMNS if c["llm"]}
+    if document and here["images"] == "running":
+        here["images"] = "done"
+    return {
+        EXTRACT: "done" if document and set(here.values()) <= {"done", "off"} else "open",
+        MODEL: "open" if asked - {"done", "off"} else "done" if "done" in asked else "none",
+    }
 
 
 def steps(worker: Service, alias: str, now: dict) -> tuple[dict, list[list[str]]]:
@@ -119,8 +141,8 @@ def steps(worker: Service, alias: str, now: dict) -> tuple[dict, list[list[str]]
         "abbreviations": step(paths.abbreviations_path(root, alias).exists(), ("abbreviations",)),
         "navigation": step(paths.navigation_path(root, alias).exists(), ("navigation",)),
     })
-    ready = (source / f"{alias}.md").exists() and all(table[x][0] in ("done", "off") for x in next(c for c in COLUMNS if c["key"] == "done")["needs"])
-    table["done"] = ["done", ""] if ready else ["waiting", ""]
+    table["queues"] = _stands(table, drawn.exists() and (source / f"{alias}.md").exists())
+    table["stuck"] = {q: [f"{NAMES.get(stage, stage)}: {f['why']}" for stage, f in failed.items() if queue_of(stage) == q and (f["refused"] or f["tries"] >= service.TRIES)] for q in (EXTRACT, MODEL)}
     links = [[name, at + path] for name, path, there in (
         ("Markdown", f"source/{quote(alias)}.md", source / f"{alias}.md"),
         ("Page images", "source/audit/index.html", drawn),
@@ -338,6 +360,7 @@ def state(worker: Service) -> dict:
         shown = "running" if now and now["book"] == b.alias else "left out" if skipped else worker.shown(b)
         books.append({
             "book": b.alias, "title": worker.title(b), "code": worker.code(b), "suggest": worker.suggested_code(b), "pdf": b.pdf.name, "state": shown, "needs_you": b.needs_you or worker.needs.get(b.alias, ""), "notes": "; ".join(b.notes),
+            "said": {EXTRACT: [n for n in b.notes if n.startswith("another version of ")], MODEL: [n for n in b.notes if not n.startswith("another version of ")]},
             "skipped": skipped, "place": place.get(b.alias), "sha256": digests.get(b.alias, ""),
         })
     try:
@@ -374,7 +397,7 @@ def state(worker: Service) -> dict:
         "layouts": {"design": dict(DESIGNS), "art": dict(ART_WORDS), "most_columns": MOST_COLUMNS},
         "api": batches(worker), "hold": control.hold, "twins": [{"pdf": n, "book": a, "first": f, "how": h, "kept": n in control.kept_copies} for n, a, f, h in worker.twins],
         "paused": control.paused, "halt": worker.halt(), "away": [w for w in worker.away.values() if w],
-        "now": {"book": now["book"], "stage": now["stage"], "seconds": round(time.time() - now["since"]), "pages": pages, "build": now.get("build"), "books": now.get("books"), "built": built} if now else None,
+        "now": {"book": now["book"], "stage": now["stage"], "queue": "build" if now.get("build") else queue_of(now["stage"]), "seconds": round(time.time() - now["since"]), "pages": pages, "build": now.get("build"), "books": now.get("books"), "built": built} if now else None,
         "books": books, "held_usd": round(worker.purse.held(), 4), "limit_usd": worker.settings.limit_usd,
         "free_gb": round(disk.free / 1e9, 1), "disk_gb": round(disk.total / 1e9, 1),
         "lines": [[time.strftime("%H:%M:%S", time.localtime(t)), line] for t, line in list(worker.lines)[-60:]],

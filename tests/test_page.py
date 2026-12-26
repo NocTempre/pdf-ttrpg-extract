@@ -58,6 +58,12 @@ def opened(browser, place):  # noqa: F811
         yield s, c, page
 
 
+def tab(page, name):
+    """One of the four tabs at the top."""
+    page.locator(f'header [data-t="{name}"]').click()
+    sync_api.expect(page.locator(f"#t-{name}")).to_be_visible()
+
+
 @contextlib.contextmanager
 def shown(browser, s):
     """The service's page, open. Fails when the page's own script failed."""
@@ -66,7 +72,7 @@ def shown(browser, s):
     page, wrong = context.new_page(), []
     page.on("pageerror", lambda error: wrong.append(str(error)))
     page.goto(f"http://127.0.0.1:{server.server_address[1]}/")
-    page.wait_for_selector("#rows tr")
+    page.wait_for_selector("#rows-extract-queue tr", state="attached")
     yield page
     context.close()
     server.shutdown()
@@ -92,7 +98,7 @@ def test_a_step_is_done_again_only_after_a_yes(opened):
     assert not s.control.redo
     page.once("dialog", lambda d: d.accept())
     button.click()
-    sync_api.expect(page.locator("#rows")).to_contain_text("to be done again")
+    sync_api.expect(page.locator("#rows-extract-queue")).to_contain_text("to be done again")
     assert s.control.redo == {"aaa": ["ocr"]}
 
 
@@ -100,13 +106,16 @@ def test_several_books_are_done_again_and_a_paid_step_asks_which_model(opened):
     s, _, page = opened
     asked = []
     page.on("dialog", lambda d: (asked.append(d.message), d.accept()))
-    page.check("#every")
-    page.select_option("#redo", "sort")
+    tab(page, "llm")
+    page.check("#all-model-queue")
+    page.click("#ptasks")
     sync_api.expect(page.locator("#tname")).to_have_text("2 books")
     assert not asked and not s.control.redo
     page.click("#tasks form button")
+    tab(page, "extract")
+    page.check("#all-extract-done")
     page.select_option("#redo", "all")
-    sync_api.expect(page.locator("#rows")).to_contain_text("to be done again")
+    sync_api.expect(page.locator("#rows-extract-queue")).to_contain_text("to be done again")
     assert "2 books" in asked[0] and s.control.redo == {"aaa": ["all"], "bbb": ["all"]}
 
 
@@ -115,7 +124,7 @@ def test_a_step_that_stopped_says_why_and_can_be_done_again(opened):
     c.fail["ocr"] = (service.EXIT_REFUSED, "REFUSED: no card")
     s.again("ocr", ["bbb"])
     s.once()
-    sync_api.expect(page.locator("#rows")).to_contain_text("REFUSED: no card", timeout=10_000)
+    sync_api.expect(page.locator("#rows-extract-queue")).to_contain_text("REFUSED: no card", timeout=10_000)
     sync_api.expect(page.get_by_role("button", name="Read the pages again: Bbb")).to_be_visible()
 
 
@@ -175,6 +184,7 @@ def test_a_connection_is_added_tried_picked_and_removed(browser, place):  # noqa
         with shown(browser, s) as page:
             asked = []
             page.on("dialog", lambda d: (asked.append(d.message), d.accept()))
+            tab(page, "llm")
             page.locator("summary", has_text="Models and spending").click()
             page.select_option("#preset", label="Ollama")
             page.fill("#cname", "My Ollama")
@@ -220,8 +230,9 @@ def test_one_book_is_asked_of_a_model_of_its_own_and_renamed(opened):
     answers = iter(["The Vorl Book", "QX4"])
     page.on("dialog", lambda d: (said.append(d.message), d.accept(next(answers)) if d.type == "prompt" else d.accept()))
     page.click('[aria-label="Rename Aaa"]')
-    sync_api.expect(page.locator("#rows")).to_contain_text("QX4 The Vorl Book")
+    sync_api.expect(page.locator("#rows-extract-done")).to_contain_text("QX4 The Vorl Book")
     assert s.control.names == {"aaa": "The Vorl Book"} and s.control.codes == {"aaa": "QX4"}
+    tab(page, "llm")
     page.click('[aria-label="Models, stored runs and cancelling: QX4 The Vorl Book"]')
     sync_api.expect(page.locator("#tname")).to_have_text("QX4 The Vorl Book")
     page.select_option('[data-task="sort"]', MODEL)
@@ -286,7 +297,7 @@ def test_the_contents_and_index_view_shows_what_was_matched(browser, place):  # 
 def test_the_books_picked_for_a_build_are_listed_by_name_and_put_in_order_by_arrows_or_dragging(opened):
     s, _, page = opened
     page.on("dialog", lambda d: d.accept())
-    page.get_by_role("tab", name="Build").click()
+    tab(page, "build")
     page.get_by_role("checkbox", name="Bbb").check()
     page.get_by_role("checkbox", name="Aaa").check()
     order = page.locator("#border li span")
@@ -322,7 +333,7 @@ def test_a_second_copy_is_deleted_or_kept_from_the_page(opened):
 
 def test_a_build_is_made_by_settings_a_preset_fills_and_build_again_sends_them_back(opened):
     s, _, page = opened
-    page.get_by_role("tab", name="Build").click()
+    tab(page, "build")
     box = lambda name: page.locator(f'#bset input[data-key][value="{name}"]')  # noqa: E731
     sync_api.expect(page.locator('#kinds input[value="player"]')).to_be_checked()
     sync_api.expect(box("lore")).to_be_checked()
@@ -358,9 +369,9 @@ def test_a_build_is_made_by_settings_a_preset_fills_and_build_again_sends_them_b
     assert made["id"] == "lore-rules-custom" and made["settings"]["kinds"] == ["lore", "rule"] and made["settings"]["unread"] is True
     assert made["settings"]["subjects"] == ["fighter", "grey vorls"]
     sync_api.expect(page.locator("#builds")).to_contain_text("Own settings: rule, lore, for every reader, with what no answer covers; only under headings naming fighter, grey vorls")
-    s.builds = [dict(made)]
+    s.builds = [{**made, "state": "done"}]
     page.reload()  # the form is the player version's again: Build again sends the row's settings, not the form's
-    page.get_by_role("tab", name="Build").click()
+    tab(page, "build")
     page.get_by_role("button", name="Build again").click()
     sync_api.expect(page.locator("#bsaid")).to_contain_text("Asked for")
     assert [b["id"] for b in s.builds] == ["lore-rules-custom"] and s.builds[0]["settings"] == made["settings"]
@@ -368,7 +379,7 @@ def test_a_build_is_made_by_settings_a_preset_fills_and_build_again_sends_them_b
 
 def test_settings_are_saved_under_a_name_picked_again_and_forgotten(opened):
     s, _, page = opened
-    page.get_by_role("tab", name="Build").click()
+    tab(page, "build")
     page.locator('#kinds input[value="srd"]').check()
     page.fill("#bsubj", "fighter")
     page.locator("#bsubj").dispatch_event("change")
@@ -416,7 +427,7 @@ def test_a_build_is_laid_out_by_settings_of_its_own_and_a_preview_shows_its_firs
     from ttrpg_extract import store
 
     s, _, page = opened
-    page.get_by_role("tab", name="Build").click()
+    tab(page, "build")
     sync_api.expect(page.locator('#bdesigns input[value="plain"]')).to_be_checked()
     sync_api.expect(page.locator("#bl-furniture")).to_be_disabled()
     sync_api.expect(page.locator("#bpre")).to_be_disabled()
@@ -456,9 +467,9 @@ def test_a_build_is_laid_out_by_settings_of_its_own_and_a_preview_shows_its_firs
     made = s.builds[-1]
     assert made["id"] == "laid-player" and made["layout"] == asked
     sync_api.expect(page.locator("#builds")).to_contain_text("in the book's design, with its pictures, without its page furniture, in 2 columns")
-    s.builds = [dict(made)]
+    s.builds = [{**made, "state": "done"}]
     page.reload()  # the form is plain again: Build again sends the row's layout, not the form's
-    page.get_by_role("tab", name="Build").click()
+    tab(page, "build")
     sync_api.expect(page.locator('#bdesigns input[value="plain"]')).to_be_checked()
     page.get_by_role("button", name="Build again").click()
     sync_api.expect(page.locator("#bsaid")).to_contain_text("Asked for")
@@ -467,7 +478,7 @@ def test_a_build_is_laid_out_by_settings_of_its_own_and_a_preview_shows_its_firs
 
 def test_the_layout_is_offered_only_for_a_version_drawn_as_pages(opened):
     s, _, page = opened
-    page.get_by_role("tab", name="Build").click()
+    tab(page, "build")
     page.get_by_role("checkbox", name="Aaa").check()
     sync_api.expect(page.locator("#blay")).to_be_visible()
     sync_api.expect(page.locator("#bpre")).to_be_enabled()
@@ -485,7 +496,7 @@ def test_the_layout_is_offered_only_for_a_version_drawn_as_pages(opened):
 
 def test_the_terse_lines_setting_makes_the_ultra_lite_and_leaving_it_makes_own_settings(opened):
     s, _, page = opened
-    page.get_by_role("tab", name="Build").click()
+    tab(page, "build")
     page.locator('#kinds input[value="ultra"]').check()
     sync_api.expect(page.locator("#bf-compact")).to_be_checked()
     page.uncheck("#bf-compact")
@@ -496,23 +507,28 @@ def test_the_terse_lines_setting_makes_the_ultra_lite_and_leaving_it_makes_own_s
 
 def test_each_step_is_a_column_the_model_steps_are_tinted_and_the_mouse_shows_what_a_column_needs(opened):
     _, _, page = opened
-    heads = page.locator("#hq th[data-col]")
-    sync_api.expect(heads).to_have_count(len(panel.COLUMNS))
-    sync_api.expect(page.locator("#hq th.llm")).to_have_text([c["label"] for c in panel.COLUMNS if c["llm"]])
-    assert page.locator('#rows td[data-col="sort"]').first.evaluate("e => e.classList.contains('llm')")
-    page.hover('#hq th[data-col="parts"]')
-    sync_api.expect(page.locator('#hq th[data-col="outline"]')).to_have_class(re.compile(r"\bneed\b"))
-    sync_api.expect(page.locator('#rows td[data-col="outline"]').first).to_have_class(re.compile(r"\bneed\b"))
-    sync_api.expect(page.locator('#hq th[data-col="tag"]')).not_to_have_class(re.compile(r"\bneed\b"))
-    page.hover('#rows td[data-col="fixes"] >> nth=0')
-    sync_api.expect(page.locator('#hq th[data-col="ocr"]')).to_have_class(re.compile(r"\bneed\b"))
-    sync_api.expect(page.locator('#hq th[data-col="navigation"]')).to_have_class(re.compile(r"\buse\b"))
-    sync_api.expect(page.locator('#hq th[data-col="fixes"]')).to_have_class(re.compile(r"\bhere\b"))
+    own = lambda llm: [c["label"] for c in panel.COLUMNS if c["llm"] == llm]  # noqa: E731
+    head = lambda q, col: page.locator(f'#t-{q}-queue th[data-col="{col}"]')  # noqa: E731
+    sync_api.expect(page.locator("#t-extract-queue th[data-col]")).to_have_text(own(False))
+    sync_api.expect(page.locator("#t-model-queue th[data-col]")).to_have_text(["Extraction", *own(True)])
+    sync_api.expect(page.locator("#t-model-queue th.llm")).to_have_text(own(True))
+    tab(page, "llm")
+    head("model", "parts").hover()
+    sync_api.expect(head("model", "outline")).to_have_class(re.compile(r"\bneed\b"))
+    sync_api.expect(page.locator('#rows-model-queue td[data-col="outline"]').first).to_have_class(re.compile(r"\bneed\b"))
+    sync_api.expect(head("model", "tag")).not_to_have_class(re.compile(r"\bneed\b"))
+    page.hover('#rows-model-queue td[data-col="fixes"] >> nth=0')
+    sync_api.expect(head("model", "extract")).to_have_class(re.compile(r"\bneed\b"))  # what it needs of the other queue is one column here
+    sync_api.expect(head("model", "fixes")).to_have_class(re.compile(r"\bhere\b"))
+    tab(page, "extract")
+    page.hover('#rows-extract-done td[data-col="images"] >> nth=0')
+    sync_api.expect(head("extract", "extracted")).to_have_class(re.compile(r"\bneed\b"))
+    sync_api.expect(head("extract", "stream")).to_have_class(re.compile(r"\buse\b"))
     page.hover("h1")
     sync_api.expect(page.locator(".need")).to_have_count(0)
 
 
-def test_a_book_that_is_done_or_crossed_out_is_in_the_archive_and_not_in_the_queue(browser, place):  # noqa: F811
+def test_a_book_is_done_in_each_queue_by_itself_and_picked_there_only(browser, place):  # noqa: F811
     put(place, "Aaa.pdf", b"%PDF one")
     put(place, "Bbb.pdf", b"%PDF two")
     put(place, "Ccc.pdf", b"%PDF three")
@@ -523,28 +539,27 @@ def test_a_book_that_is_done_or_crossed_out_is_in_the_archive_and_not_in_the_que
     s.task(["bbb"], "parts", MODEL)
     panel._steps[1] = None
     with shown(browser, s) as page:
-        sync_api.expect(page.locator("#arch")).to_contain_text("Aaa")
-        sync_api.expect(page.locator("#arch")).to_contain_text("Ccc")
-        sync_api.expect(page.locator("#rows")).to_contain_text("Bbb")
-        sync_api.expect(page.locator("#rows")).not_to_contain_text("Aaa")
-        page.click("#pa")
-        sync_api.expect(page.locator("#picked")).to_have_text("1 picked")
-        page.click("#pq")
-        sync_api.expect(page.locator("#picked")).to_have_text("1 picked")
-        sync_api.expect(page.get_by_label("Pick Bbb")).to_be_checked()
-        page.check("#everya")
-        sync_api.expect(page.locator("#picked")).to_have_text("3 picked")
+        for where, names in (("extract-queue", []), ("extract-done", ["Aaa", "Bbb"]), ("extract-out", ["Ccc"]), ("model-queue", ["Bbb"]), ("model-done", []), ("model-none", ["Aaa", "Ccc"])):
+            sync_api.expect(page.locator(f"#rows-{where} td.name b")).to_have_text(names)
+            sync_api.expect(page.locator(f"#n-{where}")).to_have_text(str(len(names)))
+        sync_api.expect(page.locator("#n-extract")).to_have_text("0 to do, 2 done")
+        sync_api.expect(page.locator("#n-model")).to_have_text("1 to do, 0 done")
+        page.check("#all-extract-done")
+        sync_api.expect(page.locator("#picked-extract")).to_have_text("2 picked")
+        tab(page, "llm")
+        sync_api.expect(page.locator("#bulk-model")).to_be_hidden()
 
 
 def test_the_picked_books_are_asked_every_task_at_one_model_after_a_yes_that_names_the_most_it_costs(opened):
     s, _, page = opened
     said = []
     page.on("dialog", lambda d: (said.append(d.message), d.accept()))
-    page.check("#every")
+    tab(page, "llm")
+    page.check("#all-model-queue")
     page.select_option("#level", MODEL)
     page.select_option("#ltasks", "*")
     page.click("#lgo")
-    sync_api.expect(page.locator("#rows")).to_contain_text("to be done again")
+    sync_api.expect(page.locator("#rows-model-queue")).to_contain_text("to be done again")
     assert s.control.picks == {b: {f: MODEL for f in service.FEATURES} for b in ("aaa", "bbb")}
     assert "for the outline, corrections, pictures, mechanics, rule parts, amounts, passages, terse lines, read again of 2 books" in said[0] and "At most $" in said[0] and "as batches" in said[0]
     page.select_option("#level", "-")
@@ -563,6 +578,7 @@ def test_a_pasted_key_offers_the_connection_it_looks_like_and_the_kind_says_what
     s, _ = make(place, panel_password="a word")
     s.once()
     with shown(browser, s) as page:
+        tab(page, "llm")
         page.locator("summary", has_text="Models and spending").click()
         page.select_option("#preset", label="Another OpenAI-compatible API")
         sync_api.expect(page.locator("#ckind")).to_contain_text("one request at a time")
@@ -591,7 +607,7 @@ def test_a_build_is_deleted_and_the_finished_ones_cleared_after_a_yes_and_a_link
     shown = []
     panel.OPENER[0] = lambda p: shown.append(p) or True
     try:
-        page.get_by_role("tab", name="Build").click()
+        tab(page, "build")
         said = []
         page.on("dialog", lambda d: (said.append(d.message), d.dismiss() if len(said) == 1 else d.accept()))
         page.click('[aria-label="Delete build one-srd"]')
@@ -609,3 +625,146 @@ def test_a_build_is_deleted_and_the_finished_ones_cleared_after_a_yes_and_a_link
         assert [b["id"] for b in s.builds] == ["wait-srd"] and not (made / "two-srd.md").exists()
     finally:
         panel.OPENER[0] = None
+
+
+def test_a_heading_sorts_its_own_table_and_is_remembered(browser, place):  # noqa: F811
+    for name in ("Ccc", "Aaa", "Bbb"):
+        put(place, f"{name}.pdf", f"%PDF {name}".encode())
+    s, _ = make(place, panel_password="a word", parts_model=MODEL, prices={MODEL: (0.05, 0.25)})
+    s.once()
+    s.control.ask("order", ["bbb", "ccc", "aaa"], {"aaa", "bbb", "ccc"})
+    s.task(["ccc"], "tag", MODEL)
+    with shown(browser, s) as page:
+        tab(page, "llm")
+        books, head = page.locator("#rows-model-queue td.name b"), lambda by: page.locator(f'#t-model-queue th[data-by="{by}"]')
+        sync_api.expect(books).to_have_text(["Bbb", "Ccc", "Aaa"])  # the order they are worked in
+        sync_api.expect(head("#")).to_have_attribute("aria-sort", "ascending")
+        sync_api.expect(page.locator('[aria-label="Up: Ccc"]')).to_have_count(1)
+        head("book").get_by_role("button").click()
+        sync_api.expect(books).to_have_text(["Aaa", "Bbb", "Ccc"])
+        sync_api.expect(page.locator("#rows-model-queue td.place")).to_have_text(["3", "1", "2"])
+        sync_api.expect(page.locator('[aria-label="Up: Ccc"]')).to_have_count(0)  # rows are moved only where they stand in the order worked in
+        head("book").get_by_role("button").click()
+        sync_api.expect(books).to_have_text(["Ccc", "Bbb", "Aaa"])
+        sync_api.expect(head("book")).to_have_attribute("aria-sort", "descending")
+        sync_api.expect(page.locator("#rows-extract-done td.name b")).to_have_text(["Aaa", "Bbb", "Ccc"])
+        page.reload()
+        sync_api.expect(books).to_have_text(["Ccc", "Bbb", "Aaa"])
+        head("tag").get_by_role("button").click()
+        sync_api.expect(books.first).to_have_text("Ccc")  # it waits; the others are off
+        head("#").get_by_role("button").click()
+        page.click('[aria-label="Up: Ccc"]')
+        sync_api.expect(books).to_have_text(["Ccc", "Bbb", "Aaa"])
+        assert s.control.first == ["ccc", "bbb", "aaa"]
+
+
+def test_the_build_queue_has_its_own_done_and_sorts(opened):
+    s, _, page = opened
+    one = lambda name, state: {"id": f"{name}-srd", "kind": "srd", "books": ["aaa"], "state": state, "why": "", "files": []}  # noqa: E731
+    s.builds = [one("b", "done"), one("a", "done"), one("c", "done"), one("d", "waiting"), one("e", "stopped")]
+    tab(page, "build")
+    sync_api.expect(page.locator("#n-build")).to_have_text("1 to do, 3 done, 1 stopped")
+    done = page.locator("#l-build-done td b")
+    sync_api.expect(done).to_have_text(["c-srd", "a-srd", "b-srd"])  # the newest first
+    sort = page.locator("#l-build-done").get_by_role("button", name="Build", exact=True)
+    for wanted in (["a-srd", "b-srd", "c-srd"], ["c-srd", "b-srd", "a-srd"], ["c-srd", "a-srd", "b-srd"]):
+        sort.click()
+        sync_api.expect(done).to_have_text(wanted)
+    sync_api.expect(page.locator("#l-build-queue td b")).to_have_text(["d-srd"])
+    sync_api.expect(page.locator("#l-build-stopped td b")).to_have_text(["e-srd"])
+
+
+def test_a_book_and_its_chapters_are_opened_from_the_lists_beside_the_page(opened):
+    s, _, page = opened
+    (paths.source_audit_dir(s.root, "bbb") / "page-0001.jpg").write_bytes(picture())
+    said = [{"source": "bookmark", "title": t, "page": p, "level": level} for t, p, level in (("Opening", 1, 0), ("Tumbling", 3, 0), ("Vorls", 5, 1))]
+    paths.navigation_path(s.root, "aaa").write_text(json.dumps({"version": 1, "contents": said, "index": []}), encoding="utf-8")
+    tab(page, "inspect")
+    here = page.locator("#ibooks [aria-current]")
+    sync_api.expect(here).to_have_text("Aaa")
+    chapters = page.locator("#itoc a")
+    sync_api.expect(chapters).to_have_text(["Opening1", "Tumbling3", "Vorls5"])
+    chapters.nth(1).click()
+    sync_api.expect(page.locator("#ipage")).to_have_value("3")
+    sync_api.expect(page.locator("#itoc [aria-current]")).to_have_text("Tumbling3")
+    page.locator("#ibooks a", has_text="Bbb").click()
+    sync_api.expect(here).to_have_text("Bbb")
+    sync_api.expect(page.locator("#itoc")).to_contain_text("have not been read yet")
+    page.locator("#ibooks a", has_text="Aaa").click()
+    sync_api.expect(page.locator("#ipage")).to_have_value("3")  # back where it was left
+    page.get_by_role("tab", name="Abbreviations").click()
+    page.locator("#ibooks a", has_text="Bbb").click()
+    sync_api.expect(page.locator('#iviews [aria-selected="true"]')).to_have_text("Abbreviations")
+    page.fill("#ibfind", "aa")
+    sync_api.expect(page.locator("#ibooks a")).to_have_text(["Aaa"])
+    page.click("#ihide")
+    sync_api.expect(page.locator("#iside")).to_be_hidden()
+    page.reload()
+    sync_api.expect(page.locator("#ihide")).to_have_attribute("aria-expanded", "false")
+
+
+def test_the_arrow_keys_turn_the_page_but_not_while_typing(browser, place):  # noqa: F811
+    s = book(place)
+    for n in (1, 2, 3):
+        (paths.source_audit_dir(s.root, "aaa") / f"page-{n:04}.jpg").write_bytes(picture())
+        (paths.source_audit_dir(s.root, "aaa") / f"page-{n:04}.html").write_text("<!doctype html>", encoding="utf-8")
+    with shown(browser, s) as page:
+        page.evaluate("location.hash = 'inspect/aaa/1'")
+        last = page.evaluate("fetch('/page/aaa/1').then(r => r.json()).then(d => d.pages)")
+        assert last == 3
+        sync_api.expect(page.locator("#iprev")).to_be_disabled()
+        sync_api.expect(page.locator("#iof")).to_have_text(f"of {last}")
+        page.keyboard.press("ArrowRight")
+        sync_api.expect(page.locator("#ipage")).to_have_value("2")
+        page.focus("#ibfind")
+        page.keyboard.press("ArrowLeft")
+        page.wait_for_timeout(200)
+        sync_api.expect(page.locator("#ipage")).to_have_value("2")
+        page.fill("#ipage", str(last + 50))
+        page.locator("#ipage").dispatch_event("change")
+        sync_api.expect(page.locator("#inext")).to_be_disabled()
+        assert page.evaluate("location.hash") == f"#inspect/aaa/{last}"
+
+
+def test_a_colour_or_letter_size_is_written_only_in_the_list_of_values():
+    """docs/STYLE-GUIDE.md: every value has one home."""
+    style = panel.PAGE.split("<style>")[1].split("</style>")[0]
+    values, rest = re.match(r"(?s)(.*?:root\{.*?\n\})(.*)", style).groups()
+    assert not re.findall(r"#[0-9a-fA-F]{3,8}\b|\b(?:rgb|hsl)a?\(|font-size:\s*[\d.]", rest)
+    named = set(re.findall(r"(--[\w-]+):", values))
+    used = set(re.findall(r"var\((--[\w-]+)", panel.PAGE))
+    assert used == named, f"named and not used, or used and not named: {sorted(used ^ named)}"
+
+
+MEASURE = """() => {
+  const canvas = new OffscreenCanvas(1, 1).getContext('2d', {willReadFrequently: true});
+  const bright = layers => { canvas.clearRect(0, 0, 1, 1); for (const c of layers) { canvas.fillStyle = c; canvas.fillRect(0, 0, 1, 1); }
+    const [r, g, b] = [...canvas.getImageData(0, 0, 1, 1).data].map(v => v / 255 <= .04045 ? v / 255 / 12.92 : ((v / 255 + .055) / 1.055) ** 2.4); return .2126 * r + .7152 * g + .0722 * b; };
+  const shown = at => at.checkVisibility({opacityProperty: true, visibilityProperty: true}) && !at.closest(':disabled, iframe, .pane');
+  const all = [...document.body.querySelectorAll('*')].filter(shown), name = at => `${at.tagName} ${at.id || at.getAttribute('aria-label') || at.textContent.trim().slice(0, 30)}`;
+  const faint = all.filter(at => { if (![...at.childNodes].some(n => n.nodeType == 3 && n.textContent.trim())) return false;
+    const behind = []; for (let up = at; up; up = up.parentElement) behind.unshift(getComputedStyle(up).backgroundColor);
+    const [x, y] = [bright([...behind, getComputedStyle(at).color]), bright(behind)].sort((p, q) => q - p); return (x + .05) / (y + .05) < 4.5; });
+  const small = all.filter(at => at.matches('button, select, summary, input:not([type=checkbox], [type=radio], [type=range])')).filter(at => { const b = at.getBoundingClientRect(); return Math.min(b.width, b.height) < 23.5; });
+  const wide = all.filter(at => at.matches('.wide') && at.scrollWidth > at.clientWidth + 1);
+  return {sideways: document.documentElement.scrollWidth > innerWidth, faint: faint.map(name), small: small.map(name), wide: wide.map(name), main: [...document.querySelectorAll('button.main')].filter(at => at.checkVisibility()).length};
+}"""
+
+
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_every_tab_fits_the_smallest_screen_and_can_be_read_and_pressed(opened, scheme):
+    s, c, page = opened
+    c.fail["ocr"] = (service.EXIT_REFUSED, "REFUSED: the reader found nothing it could read on most of the pages")
+    s.again("ocr", ["bbb"])
+    s.once()
+    s.control.names["bbb"] = "The Exceedingly Long and Thoroughly Annotated Compendium of Tumbling Vorls"
+    s.builds = [{"id": f"{x}-srd", "kind": "srd", "books": ["aaa", "bbb"], "state": x, "why": "a reason", "files": ["x.pdf"]} for x in ("waiting", "stopped", "done")]
+    panel._steps[1] = None
+    page.set_viewport_size({"width": 1366, "height": 768})
+    page.emulate_media(color_scheme=scheme)
+    page.reload()
+    sync_api.expect(page.locator("#rows-extract-queue")).to_contain_text("found nothing it could read")
+    for name in ("extract", "llm", "build", "inspect"):
+        tab(page, name)
+        page.wait_for_timeout(200)
+        assert page.evaluate(MEASURE) == {"sideways": False, "faint": [], "small": [], "wide": [], "main": 1 if name in ("extract", "build") else 0}, name

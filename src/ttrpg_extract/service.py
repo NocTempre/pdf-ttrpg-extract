@@ -70,7 +70,7 @@ FEATURES = {
     "tag": "Game mechanics: where each is defined and used",
     "parts": "The parts of each rule",
     "ties": "Amounts: what each is of, and when it holds",
-    "sort": "What each passage is, and who may read it: anyone, the judge, or nobody before play, a spoiler (the Build tab needs this)",
+    "sort": "What each passage is, and who may read it: anyone, the judge, or nobody before play, a spoiler (the Builds tab needs this)",
     "compact": "Terse lines: each section's sentences said again in fewer words, each line citing them (the ultra-lite needs this, D148)",
     "reread": "A second reading of the terse lines, naming what they lose; a section is printed in them only when read again with nothing lost",
 }
@@ -609,7 +609,7 @@ Runner = Callable[[str, str, Sequence[str]], int]
 
 
 PREVIEW_NAME = "build-tab"
-"""The folder under a book's srd/preview the Build tab's preview is drawn in."""
+"""The folder under a book's srd/preview the Builds tab's preview is drawn in."""
 PREVIEW_SECONDS = 300
 """A preview is stopped when it takes longer."""
 
@@ -1207,7 +1207,7 @@ class Service:
         return {"settings": dict(held) if isinstance(held, Mapping) else {}, "layout": PLAIN.settings()}
 
     def save_settings(self, name: str, settings: object, layout: object = None) -> None:
-        """Keep a build's settings under a name the Build tab offers again: a
+        """Keep a build's settings under a name the Builds tab offers again: a
         reader of the owner's own, such as a class's SRD or what a domain's
         holder reads, made of kinds, readers and subjects (D145), with how it
         is laid out (D147; plain with the stored redactions, Markdown only)."""

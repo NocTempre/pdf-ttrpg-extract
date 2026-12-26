@@ -36,6 +36,7 @@
 | [Decisions](docs/DECISIONS.md) | Dated, append-only log: problem, ruling, what was rejected, cost |
 | [Gotchas](docs/GOTCHAS.md) | Ledger of symptoms, causes, and where the fix or gate lives; rows are never deleted |
 | [README](README.md) | Install and command usage |
+| [Style guide](docs/STYLE-GUIDE.md) | How the service's web page looks and works; read it before a change to the page |
 | [Local compute](docs/LOCAL-COMPUTE.md) | Extraction and model endpoints on machines the owner runs |
 
 ## Conventions

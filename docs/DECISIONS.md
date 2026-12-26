@@ -2543,3 +2543,17 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - Limits: no book of Swords of the Serpentine was tried. The check has no rule for one printed row cut in two, nor for a value under the wrong head.
 - Rejected: taking the detector's grid wherever it has no defect (above); the vision model's words, which are its own.
 - Cost: no paid model call.
+
+## 2026-12-26 — D168: The web page has three queues, each done by itself; its columns sort; Inspect is gone about by lists
+
+- The owner: "the extraction queue, the llm queue, and the build queue need separated with independent "dones" for clarity, the columns need sort by functions, the inspector page needs a better way to navigate than dropdown"; and, with a UI playbook of theirs, "Not all of these are applicable, but the UI needs some cleanup".
+- Problem: one table held 17 columns of both kinds of step, wider than the screen, and one "Done" that waited for all of them. A book fully extracted looked unfinished for as long as a model owed it an answer.
+- Ruling: `panel._stands` says where a book stands in each queue. Extraction is done when every step of this machine is done or off and the document is written; pages drawn again because an answer came do not open it again. LLM is done when every step that is on is answered, and "none" when nothing was ever asked. The "Done" column is gone. What stopped, and what the service noted, is said in the queue it belongs to.
+- This changes the page and not the service: books are still worked on in one order, one step at a time, and that order is shown in both queues. Crossing a book out still leaves it out of everything.
+- Every column that holds a value sorts, one order for each table, kept in the browser. Rows are moved by hand only while they stand in the order they are worked in.
+- Inspect has the books in a searched list, the open book's contents (its bookmarks, or else its contents page, from D132) to jump by, a slider, and the arrow keys.
+- From the playbook: named values, one meaning to a colour, one filled button, the smallest screen, and checks of these in a real browser. They are in [the style guide](STYLE-GUIDE.md). Left out: icons for every meaning, window frames, colour distances, since this is one page of tables.
+- The buttons "Pick the queue", "the archive" and "all that need you" are gone: the box in a list's heading picks what it shows, and "Only those that need you" narrows it.
+- Rejected: a separate order for the LLM queue, which the service would need two orders to follow; hiding "done" behind a filter.
+- Not checked: the page on the owner's server with the real library. It was looked at with eight invented books.
+- Cost: no model call.

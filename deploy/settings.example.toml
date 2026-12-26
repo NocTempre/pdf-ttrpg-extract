@@ -41,7 +41,7 @@ port = 8080
 # The same for the parts of each rule, and for each amount with what it is of. Both need the outline.
 # parts = "claude-sonnet-5-5"
 # ties = "claude-sonnet-5-5"
-# What each passage is, and whether only the judge may read it. The Build tab of the web page needs it.
+# What each passage is, and whether only the judge may read it. The Builds tab of the web page needs it.
 # sort = "claude-sonnet-5-5"
 
 [budget]

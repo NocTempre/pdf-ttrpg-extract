@@ -172,14 +172,38 @@ def test_each_book_has_its_steps_and_links_to_its_files(place):  # noqa: F811
     rows = {b["book"]: b for b in panel.state(s)["books"]}
     a, b = rows["aaa"]["steps"], rows["bbb"]["steps"]
     assert [a[k][0] for k in ("extracted", "images", "ocr")] == ["done", "done", "done"]
-    assert {f: a[f][0] for f in ("outline", "fixes", "depicts", "tag", "parts", "ties", "sort", "compact", "reread")} == {"outline": "off", "fixes": "off", "depicts": "off", "tag": "waiting", "parts": "off", "ties": "off", "sort": "off", "compact": "off", "reread": "off"} and a["done"][0] == "waiting"
+    assert {f: a[f][0] for f in ("outline", "fixes", "depicts", "tag", "parts", "ties", "sort", "compact", "reread")} == {"outline": "off", "fixes": "off", "depicts": "off", "tag": "waiting", "parts": "off", "ties": "off", "sort": "off", "compact": "off", "reread": "off"}
     assert set(a["models"]) == {"outline", "fixes", "depicts", "tag", "parts", "ties", "sort", "compact", "reread"}
     assert all(k in a for k in (c["key"] for c in panel.COLUMNS)), "every column has its step"
     assert b["extracted"][0] == "waiting" and rows["bbb"]["links"] == []
     assert ["Markdown", "/files/aaa/source/aaa.md"] in rows["aaa"]["links"] and ["Page images", "/files/aaa/source/audit/index.html"] in rows["aaa"]["links"]
+    assert a["queues"] == {"extract": "done", "model": "open"}, "a book is extracted whatever a model still owes it (D168)"
     s.choose({"tag_model": ""})
     panel._steps[0] = 0.0
-    assert {b["book"]: b for b in panel.state(s)["books"]}["aaa"]["steps"]["done"][0] == "done"
+    assert {b["book"]: b for b in panel.state(s)["books"]}["aaa"]["steps"]["queues"] == {"extract": "done", "model": "none"}
+
+
+def test_each_queue_is_done_by_itself():
+    every = {c["key"]: ["done", ""] if not c["llm"] else ["off", ""] for c in panel.COLUMNS}
+    stands = lambda document=True, **changed: tuple(panel._stands({**every, **{k: [v, ""] for k, v in changed.items()}}, document).values())  # noqa: E731
+    assert stands() == ("done", "none")
+    assert stands(ocr="off", readings="off", tag="done") == ("done", "done")
+    assert stands(ocr="waiting", tag="done") == ("open", "done"), "answers do not finish an extraction"
+    assert [stands(tag=x) for x in ("waiting", "running", "sent", "stopped")] == [("done", "open")] * 4
+    assert stands(tag="done", sort="waiting") == ("done", "open")
+    assert stands(images="running", tag="done") == ("done", "done"), "pages drawn again for an answer leave the extraction done"
+    assert stands(False, images="running") == ("open", "none") and stands(images="stopped") == ("open", "none")
+    assert {panel.queue_of(x) for x in ("extract", "profile", "stream", "ocr", "source", "readings")} == {"extract"}
+    assert {panel.queue_of(x) for x in (*service.FEATURES, "tag-collect", "requests")} == {"model"}
+
+
+def test_what_stopped_is_said_in_the_queue_it_stopped_in(place):  # noqa: F811
+    s, c = two(place)
+    c.fail["ocr"] = (2, "REFUSED: no reader")
+    s.once()
+    book = panel.state(s)["books"][0]
+    assert book["steps"]["stuck"] == {"extract": ["ocr: REFUSED: no reader"], "model": []}
+    assert book["said"]["extract"] == [] and book["steps"]["queues"]["extract"] == "open"
 
 
 def test_a_step_that_failed_says_why(place):  # noqa: F811
