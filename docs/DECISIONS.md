@@ -2557,3 +2557,15 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - Rejected: a separate order for the LLM queue, which the service would need two orders to follow; hiding "done" behind a filter.
 - Not checked: the page on the owner's server with the real library. It was looked at with eight invented books.
 - Cost: no model call.
+
+## 2026-12-26 — D169: A page the card fails on is read again, and then on the processor
+
+- Problem: OCR of one book stopped on the owner's server with an ONNX Runtime failure in the model that reads the lines. One such page stopped the book's whole OCR, and the web page cut the message off before the reason.
+- Ruling: the page is read again with the models opened afresh, which gives back the card memory they had taken. If it fails again the processor reads that page, and `ocr` prints how many pages that was. The third page in a row the card fails on is a refusal that names the page and the reason, so a card that does not work is still not passed over quietly. This narrows D118's "on the card or not at all" to the start of a run and to a card that keeps failing.
+- The page read on the processor is not marked in the reading: the model files are the same on either (D118).
+- The web page shows the whole stored reason, and a long one keeps its beginning and its end.
+- Why the card failed: its memory ran out. The server's log says so, for a buffer of 107,320,576 bytes. That is what the model's last step takes for six lines about 1,900 pixels wide (6 x 239 places x 18,710 letters x 4 bytes, and 16), so no line was out of the ordinary. When looked at later, this tool was the only program on the 4 GB card.
+- What had filled the card was not measured. The likely answer is the run itself: ONNX Runtime keeps what it takes until the models are closed, and lines of many lengths make it take more (on a processor, 67 MB after one batch and 743 MB after 160). That is why the models are opened again first.
+- Tested with a stand-in for the card, not on one.
+- Rejected: reading fewer lines at once on the card, which changes the padding of lines and so the readings.
+- Cost: no model call.

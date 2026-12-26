@@ -1487,7 +1487,8 @@ class Service:
         log = self._log(book, stage)
         lines = [x.strip() for x in log.read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()] if log.exists() else []
         refused = [x for x in lines if x.startswith("REFUSED")]
-        return (refused or lines or [f"exit {code}"])[-1][:300]
+        why = (refused or lines or [f"exit {code}"])[-1]
+        return why if len(why) <= 300 else f"{why[:119]}\u2026{why[-180:]}"  # a program's error says what failed first and why last
 
     def _failures(self, book: str) -> Path:
         return self.root / HOME / "failed" / f"{book}.json"

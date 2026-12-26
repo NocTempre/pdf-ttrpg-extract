@@ -111,7 +111,7 @@ def steps(worker: Service, alias: str, now: dict) -> tuple[dict, list[list[str]]
         if stage in stages:
             return ["running", detail]
         if any(s in failed for s in stages):
-            return ["stopped", next(failed[s]["why"] for s in stages if s in failed)[:160]]
+            return ["stopped", next(failed[s]["why"] for s in stages if s in failed)]
         return ["done", ""] if done else ["waiting", detail] if on else ["off", ""]
 
     pages = ocr.finished(read, ())

@@ -213,6 +213,17 @@ def test_a_step_that_failed_says_why(place):  # noqa: F811
     assert panel.state(s)["books"][0]["steps"]["ocr"] == ["stopped", "REFUSED: no reader"]
 
 
+def test_a_long_reason_keeps_its_end(place):  # noqa: F811
+    s, _ = two(place)
+    log = s._log("aaa", "ocr")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("Traceback\nFail: the Zorp node " + "of " * 200 + "had no room", encoding="utf-8")
+    why = s._why("aaa", "ocr", 1)
+    assert len(why) == 300 and why.startswith("Fail: the Zorp") and why.endswith("had no room")
+    store.write_json(s._failures("aaa"), {"ocr": {"reads": 0, "refused": False, "tries": 1, "why": why}})
+    assert panel.steps(s, "aaa", {})[0]["ocr"] == ["stopped", why]
+
+
 def test_only_the_files_meant_to_be_read_are_opened_and_only_with_a_password(place):  # noqa: F811
     import base64
 

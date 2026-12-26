@@ -2176,8 +2176,9 @@ def cmd_ocr(args: argparse.Namespace, root: Path) -> int:
             _say(f"  {done} of {wanted} page(s), {(time.monotonic() - began) / 60:.1f} min")
 
     try:
+        engine = ocr.Rapid(args.threads, cuda=args.device == "cuda", size=args.model)
         run = ocr.read_book(
-            pdf, sizes, ocr.Rapid(args.threads, cuda=args.device == "cuda", size=args.model), out_dir,
+            pdf, sizes, engine, out_dir,
             pages=_parse_pages(args.pages), dpi=args.dpi, replace=args.replace, say=say,
         )
     except ocr.OcrError as error:
@@ -2189,6 +2190,8 @@ def cmd_ocr(args: argparse.Namespace, root: Path) -> int:
         + (f" ({seconds / len(run.read):.1f} s a page)" if run.read else "")
         + f", {run.lines} line(s); {len(run.kept)} read before and kept; on {args.device}"
     )
+    if engine.on_processor:
+        _say(f"  {engine.on_processor} of these page(s) the card could not read, so the processor did")
     for page, reason in run.unusable.items():
         _say(f"  p{page} NOT read: {reason}")
     small, medium = ocr.load(paths.ocr_dir(root, args.book)), ocr.load(paths.ocr_medium_dir(root, args.book)) if args.model == ocr.MEDIUM else None

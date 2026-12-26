@@ -113,13 +113,28 @@ def _on_card(rapidocr, params: Mapping[str, object]) -> tuple:
     return engine, {part().session.session.get_providers()[0] for part in parts}
 
 
+GIVE_UP = 3
+"""Pages in a row the card may fail on before the run is refused: then it is the card and not the page."""
+
+
+def _reason(error: BaseException) -> str:
+    """Why ONNX Runtime stopped, out of an error that is a whole traceback. The end is kept, where it says so."""
+    text = " ".join(str(error).split("Status Message:")[-1].split())
+    return text if len(text) <= 200 else "\u2026" + text[-199:]
+
+
 class Rapid:
     """RapidOCR with the models its package carries. The device is no part of
     the engine's name: the models are the same files on either.
 
     Asked for the card, it runs on the card or not at all. RapidOCR and ONNX
     Runtime both go on with the processor when a library is missing, and say
-    so only in a log."""
+    so only in a log.
+
+    A page the card fails on is read again with the models opened afresh,
+    which gives back the memory they had taken, and then on the processor. It
+    is counted in `on_processor`, and `GIVE_UP` of them in a row are refused
+    (D169)."""
 
     def __init__(self, threads: int | None = None, cuda: bool = False, size: str = SMALL) -> None:
         import logging
@@ -146,28 +161,76 @@ class Rapid:
             params["EngineConfig.onnxruntime.cuda_ep_cfg.cudnn_conv_algo_search"] = "HEURISTIC"
             params["EngineConfig.onnxruntime.cuda_ep_cfg.arena_extend_strategy"] = "kSameAsRequested"
         logging.getLogger("RapidOCR").setLevel(logging.ERROR)
-        if not cuda:
-            self._engine = rapidocr.RapidOCR(params=params)
-        else:
-            # ONNX Runtime looks for CUDA as a plug-in before it takes the one it was built with, and warns that there is none.
-            onnxruntime.set_default_logger_severity(3)
-            try:
-                self._engine, used = _on_card(rapidocr, params)
-            finally:
-                onnxruntime.set_default_logger_severity(2)
-            if used != {CUDA}:
-                _on_card(rapidocr, params)  # once more with its warnings, since what is missing is said in one
-                raise OcrError(f"the card was asked for and ONNX Runtime would run on {', '.join(sorted(used - {CUDA}))}; deploy/check_card.py says what is missing")
+        self.on_processor = 0  # pages the card was asked for and did not read
+        self._in_a_row = 0
+        self._cuda, self._params, self._processor = cuda, params, None
+        self._engine = self._open()
         self.name = f"rapidocr {version('rapidocr')}"
         folder = Path(rapidocr.__file__).parent / "models"
         self.models = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()[:16] for p in sorted(folder.glob("*.onnx"))}
         if fetched:
             self.models = {n: d for n, d in self.models.items() if "_cls_" in n} | {f"medium_{part}": digest[:16] for part, (_, _, digest) in MEDIUM_FILES.items()}
 
+    def _open(self):
+        import rapidocr
+
+        if not self._cuda:
+            return rapidocr.RapidOCR(params=self._params)
+        import onnxruntime
+
+        # ONNX Runtime looks for CUDA as a plug-in before it takes the one it was built with, and warns that there is none.
+        onnxruntime.set_default_logger_severity(3)
+        try:
+            engine, used = _on_card(rapidocr, self._params)
+        finally:
+            onnxruntime.set_default_logger_severity(2)
+        if used != {CUDA}:
+            _on_card(rapidocr, self._params)  # once more with its warnings, since what is missing is said in one
+            raise OcrError(f"the card was asked for and ONNX Runtime would run on {', '.join(sorted(used - {CUDA}))}; deploy/check_card.py says what is missing")
+        return engine
+
+    def _read(self, pixels):
+        """What the engine finds, by the way the class describes when it fails."""
+        import gc
+
+        import rapidocr
+        from rapidocr.inference_engine.onnxruntime.main import ONNXRuntimeError
+
+        why = ""
+        for _ in range(2 if self._cuda else 1):
+            try:
+                if self._engine is None:
+                    self._engine = self._open()
+                found = self._engine(pixels)
+                self._in_a_row = 0
+                return found
+            except ONNXRuntimeError as error:
+                why = _reason(error)
+            except Exception as error:
+                if self._engine is not None:
+                    raise
+                why = _reason(error)  # the models could not be opened again
+            if self._cuda:
+                self._engine = None
+                gc.collect()  # out of the handler, whose error holds the old models and their memory
+        if not self._cuda:
+            raise OcrError(f"OCR failed: {why}")
+        self._in_a_row += 1
+        if self._in_a_row >= GIVE_UP:
+            raise OcrError(f"the card failed on {self._in_a_row} pages in a row: {why}")
+        if self._processor is None:
+            self._processor = rapidocr.RapidOCR(params={k: v for k, v in self._params.items() if "cuda" not in k})
+        try:
+            found = self._processor(pixels)
+        except ONNXRuntimeError as error:
+            raise OcrError(f"OCR failed on the card ({why}) and on the processor: {_reason(error)}") from None
+        self.on_processor += 1
+        return found
+
     def __call__(self, image: "Image") -> list[Line]:
         import numpy
 
-        found = self._engine(numpy.asarray(image)[:, :, ::-1])  # the engine takes blue first
+        found = self._read(numpy.asarray(image)[:, :, ::-1])  # the engine takes blue first
         if found.boxes is None or found.txts is None:
             return []
         out = []
@@ -260,10 +323,11 @@ def read_book(
             if why:
                 run.unusable[page] = why
                 continue
-            rows = [
-                [*(round(v / scale, 2) for v in line.box), line.text, round(line.score, 4)]
-                for line in engine(pdf.image(page, scale))
-            ]
+            try:
+                found = engine(pdf.image(page, scale))
+            except OcrError as error:
+                raise OcrError(f"page {page}: {error}") from error
+            rows = [[*(round(v / scale, 2) for v in line.box), line.text, round(line.score, 4)] for line in found]
             _write(path, {"page": page, "size": list(sizes[page]), "lines": rows})
             run.read.append(page)
             run.lines += len(rows)

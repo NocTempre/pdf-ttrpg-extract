@@ -118,3 +118,72 @@ def test_two_models_are_counted_side_by_side_by_the_words_the_library_knows():
     known = ocr.vocabulary(["Vorl and Quell", "the Brindle"])
     reading = ocr.Reading({}, {}, {1: (ocr.Line((0, 0, 1, 1), "Vorl qvell 12", 0.9), ocr.Line((0, 0, 1, 1), "the ab", 0.7)), 2: (ocr.Line((0, 0, 1, 1), "Quell", 1.0),)})
     assert ocr.tally(reading, [1, 3], known) == ocr.Tally(pages=1, lines=2, words=5, known=2, long=3, score=pytest.approx(0.8))
+
+
+class _Card:
+    """Stands for RapidOCR on the card: each engine opened answers with the next of `turns`, an error or a reading."""
+
+    def __init__(self, monkeypatch, turns):
+        rapidocr = pytest.importorskip("rapidocr")
+        ort = pytest.importorskip("onnxruntime")
+        from rapidocr.inference_engine.onnxruntime.main import ONNXRuntimeError
+
+        self.opened, self.processor, turns = 0, 0, iter(turns)
+        nothing = type("Found", (), {"boxes": None, "txts": None})()
+
+        def read(_):
+            if (turn := next(turns)) != "reads":
+                raise ONNXRuntimeError(f"Traceback\n Fail: running Zorp node. Name:'Zorp' Status Message: {turn}")
+            return nothing
+
+        def on_card(*_):
+            self.opened += 1
+            return read, {ocr.CUDA}
+
+        def on_processor(params):
+            assert not any("cuda" in k for k in params)
+            self.processor += 1
+            return lambda _: nothing
+
+        monkeypatch.setattr(ort, "preload_dlls", lambda: None)
+        monkeypatch.setattr(ocr, "_on_card", on_card)
+        monkeypatch.setattr(rapidocr, "RapidOCR", on_processor)
+        self.engine = ocr.Rapid(cuda=True)
+
+    def page(self):
+        from PIL import Image
+
+        return self.engine(Image.new("RGB", (8, 8)))
+
+
+def test_a_page_the_card_fails_on_is_read_with_the_models_opened_again(monkeypatch):
+    card = _Card(monkeypatch, ["no room", "reads", "reads"])
+    card.page(), card.page()
+    assert (card.opened, card.processor, card.engine.on_processor) == (2, 0, 0)
+
+
+def test_a_page_the_card_cannot_read_goes_to_the_processor_and_the_next_to_the_card(monkeypatch):
+    card = _Card(monkeypatch, ["no room", "no room", "reads", "no room", "no room", "no room", "no room", "reads"])
+    for _ in range(5):
+        card.page()
+    assert card.engine.on_processor == 3 and card.processor == 1, "pages that were read between start the count again"
+
+
+def test_a_card_that_fails_page_after_page_is_refused_with_its_reason(monkeypatch):
+    card = _Card(monkeypatch, ["no room"] * 6)
+    card.page(), card.page()
+    with pytest.raises(ocr.OcrError, match="3 pages in a row: no room"):
+        card.page()
+
+
+def test_the_end_of_a_long_reason_is_kept():
+    assert ocr._reason(ValueError("Name:'Zorp' Status Message: " + "where " * 90 + "no room for 9 bytes")).endswith("no room for 9 bytes")
+
+
+def test_a_refusal_names_the_page(tmp_path, pdf):
+    class Broken(FakeEngine):
+        def __call__(self, image):
+            raise ocr.OcrError("no room")
+
+    with pytest.raises(ocr.OcrError, match="page 2: no room"):
+        ocr.read_book(pdf, SIZES, Broken(), tmp_path / "ocr", pages=[2])
