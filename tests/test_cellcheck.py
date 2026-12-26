@@ -5,10 +5,11 @@ from __future__ import annotations
 import csv
 
 import pytest
+from synth import BookBuilder, profile_for
 
 from ttrpg_extract import cellcheck, cli, paths, sourcedoc, srd, store, stream
 from ttrpg_extract.calibration import Calibration
-from ttrpg_extract.models import BBox, Block, BookBlocks, BookProfile, Fingerprint, Span
+from ttrpg_extract.models import BBox, Block, BookBlocks, BookProfile, Fingerprint, RowSplit, Span
 
 SIZE, LEAD, LETTER = 10.0, 12.0, 5.0
 COLS = (100.0, 220.0, 320.0)
@@ -194,7 +195,7 @@ def test_a_table_printed_turned_is_checked_as_it_reads(turn):
     text = [["" for _ in range(wide)] for _ in range(high)]
     for c in cells:
         text[c["start_row_offset_idx"]][c["start_col_offset_idx"]] = c["text"]
-    marked = srd._mark_rows("\n".join(" | ".join(r) for r in text), {(r, c): n for r, c, n in found.merged[0].cuts})
+    marked = srd._mark_rows("\n".join(" | ".join(r) for r in text), [RowSplit(block_id="t", cells=found.merged[0].cuts)])
     assert srd._rows_apart(srd.upright(srd.cells(marked), turn)) == tuple(ROWS)
     # The place of a left-out word is given on the page as it stands.
     assert [list(b) for b in found.left_out] == [[round(v, 1) for v in runs[-1][:4]]]
@@ -330,6 +331,31 @@ def test_two_numbers_in_the_first_cell_are_two_rows_though_the_rest_went_elsewhe
     assert [m.reasons for m in found.merged] == [("numbers",)] and not found.merged[0].cuts
 
 
+ROLLS = [("11-12", "Vorl", "red"), ("13-14", "Quell", "blue"), ("15-16", "Brindle", "green"), ("17-18", "Tarrow", "grey")]
+DEALT = [ROLLS[0], ("", "Quell", ""), ("13-14 15-16", "Brindle", "blue green"), ROLLS[3]]
+"""Four printed rows, and four of the grid: a cell of the second went into a row of its own, and the rest into the third's."""
+DEALT_BANDS = [(100, 112), (112, 124), (112, 136), (136, 148)]
+TOGETHER = ((1, 1, (1, 0)), (2, 0, (1, 1)), (2, 1, (0, 1)), (2, 2, (1, 1)))
+
+
+def test_a_printed_row_dealt_out_between_two_rows_is_put_together():
+    found = check(DEALT, DEALT_BANDS, printed(ROLLS), 148)
+    assert [(m.row, m.cuts) for m in found.merged] == [(2, TOGETHER)]
+    assert [s.cells for s in cellcheck.splits([found])] == [TOGETHER]
+
+
+def test_rows_with_a_word_of_one_another_that_is_in_no_cell_are_left():
+    grid = [*DEALT[:2], ("13-14 15-16", "Brindle", "blue"), DEALT[3]]  # the last word is lost
+    found = check(grid, DEALT_BANDS, printed(ROLLS), 148)
+    assert found.left_out and found.merged and not any(m.cuts for m in found.merged)
+
+
+def test_a_new_ruling_takes_the_place_of_an_earlier_one_on_its_cells():
+    old = RowSplit(block_id="a", cells=((2, 0, (1, 1)),))
+    other, apart = RowSplit(block_id="b", cells=((2, 0, (1, 1)),)), RowSplit(block_id="a", cells=((5, 0, (1, 1)),))
+    new = RowSplit(block_id="a", cells=((1, 0, (1, 0)), (2, 0, (1, 1))))
+    assert cellcheck.ruled((old, other, apart), (new,)) == (other, apart, new)
+
 # -- the book and the command -------------------------------------------------
 
 
@@ -416,3 +442,33 @@ def test_splits_are_written_to_read_first_and_ruled_only_when_asked(tmp_path, ca
     # Run again, nothing is left to split and nothing is ruled twice.
     assert cli.main([*run_, "--apply"]) == cli.EXIT_OK
     assert len(store.load_profile(tmp_path, "bad").split_rows) == 1
+
+
+def test_rows_cut_together_are_listed_ruled_and_read_as_the_printed_rows(tmp_path, capsys):
+    before = stored(tmp_path, "bad", DEALT, DEALT_BANDS, ROLLS)
+    # The lower row was ruled by itself before.
+    alone = RowSplit(block_id="#/tables/0", cells=TOGETHER[1:])
+    store.save_profile(tmp_path, before.profile.model_copy(update={"split_rows": (alone,)}))
+    run_ = ["--data-dir", str(tmp_path), "cells", "--splits"]
+    assert cli.main(run_) == cli.EXIT_GATE
+    shown = paths.row_splits_path(tmp_path, "bad").read_text(encoding="utf-8")
+    assert shown.count("rows 1 to 2: 2 printed rows") == 1
+    assert "- as extracted:  | Quell | \n" in shown and "- row 1: 13-14 | Quell | blue" in shown and "- row 2: 15-16 | Brindle | green" in shown
+    assert cli.main([*run_, "--apply"]) == cli.EXIT_OK
+    after = Calibration(before.book, store.load_profile(tmp_path, "bad"))
+    assert [s.cells for s in after.profile.split_rows] == [TOGETHER], "in place of the earlier ruling"
+    assert srd.compose(after).nodes[0].rows == tuple(ROLLS)
+    assert sourcedoc.compare_blocks(after, sourcedoc.make(after, {}).entries) == (1, 1, 0, ())
+
+
+@pytest.mark.parametrize("turn", (90, 270))
+def test_rows_of_a_turned_table_cut_together_are_its_printed_rows(turn):
+    upright = [("Name", "Cost"), ("Quell", "25 40"), ("Brindle Hask", "55")]
+    b = BookBuilder()
+    back = [list(r) for r in srd.upright(upright, 360 - turn)]
+    t = b.table(back)
+    where = {cellcheck._place(r, c, 1, 1, 2, 3, turn)[:2]: (r, c) for r in range(2) for c in range(3)}
+    cells = tuple((*where[at], n) for at, n in {(1, 0): (1, 0, 0), (1, 1): (1, 1, 0), (2, 0): (0, 1, 1), (2, 1): (0, 0, 1)}.items())
+    built = b.build()
+    cal = Calibration(built, profile_for(built).model_copy(update={"split_rows": (RowSplit(block_id=t.id, cells=cells),)}), {t.id: turn})
+    assert srd.table_rows(cal, cal.by_id[t.id]) == (("Name", "Cost"), ("Quell", "25"), ("Brindle", "40"), ("Hask", "55"))

@@ -17,7 +17,7 @@ from statistics import median
 from typing import Literal, Mapping
 
 from . import textnorm
-from .models import Block, BookBlocks, BookProfile, Span
+from .models import Block, BookBlocks, BookProfile, RowSplit, Span
 
 BlockKind = Literal[
     "furniture",  # running headers, footers, margin tabs
@@ -196,25 +196,27 @@ class Calibration:
                 + (f", first {bad[0]!r}" if bad else "")
                 + ("; a part is named twice" if twice else "")
             )
-        # Table id -> (row, column) of its grid -> how many of that cell's words go to each printed row it holds (`srd.table_rows`, D163).
-        self.splits: dict[str, dict[tuple[int, int], tuple[int, ...]]] = {}
+        # Table id -> the rulings that part its rows, no cell in two of them (`srd.table_rows`, D163, D166).
+        self.splits: dict[str, tuple[RowSplit, ...]] = {}
+        held_by: dict[str, set[tuple[int, int]]] = {}
         bad = []
         for split in profile.split_rows:
-            block, held = self.by_id.get(split.block_id), self.splits.setdefault(split.block_id, {})
+            block, held = self.by_id.get(split.block_id), held_by.setdefault(split.block_id, set())
             grid = [row.split(" | ") for row in block.text.split("\n")] if block is not None and block.label == "table" else []
             for row, col, counts in split.cells:
                 ok = 0 <= row < len(grid) and 0 <= col < len(grid[row]) and len(grid[row]) == max(map(len, grid)) and (row, col) not in held
                 if not ok or sum(counts) != len(grid[row][col].split()):
                     bad.append(split.block_id)
                     break
-                held[row, col] = counts
+                held.add((row, col))
+            self.splits[split.block_id] = (*self.splits.get(split.block_id, ()), split)
         if bad:
             raise CoherenceError(
                 f"profile for {profile.book!r} splits {len(bad)} row(s) of tables at words this extraction does not hold there, first in {bad[0]!r}"
             )
         # The rows of a header printed again are counted in the extraction's grid; a row split among them is more.
         self.header_rows: dict[str, int] = {
-            i: n + sum(max(len(c) for (r, _), c in self.splits.get(i, {}).items() if r == row) - 1 for row in {r for r, _ in self.splits.get(i, {})} if row < n)
+            i: n + sum(len(s.cells[0][2]) - len({r for r, _, _ in s.cells}) for s in self.splits.get(i, ()) if all(r < n for r, _, _ in s.cells))
             for i, n in profile.fuse_header_rows
         }
         self._furniture_ids = frozenset(profile.furniture_ids)

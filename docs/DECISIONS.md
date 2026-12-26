@@ -2518,6 +2518,17 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - Rejected: carrying by block id, which is D19's failure; leaving the version or small moves out of the id, which orphans everything stored; using parts of an answer, since the model answered the whole request.
 - Cost: no model call.
 
+## 2026-12-23 — D166: Rows that hold parts of one another's words are cut together
+
+- Problem: D163 parts a row that holds several printed rows whole. In the encounter and roll tables Docling also deals one printed row's words out among the rows above and below, so no single row holds it, and those rows were left whole, or parted into rows with cells missing.
+- Ruling: from each merged row, take every row that has a word on one of its printed lines, and the rows that share a line with those, until none is added. Their cells are cut by D163's rule, read by column instead of by cell, and each printed row is, column by column, what every one of the rows gives to it. D164's test for a wrapped entry holds as before. They are left when a word on their lines is in no cell, when a cell spans, or when the rows are not next to one another. No book, table or measure of one is in the rule.
+- A `split_rows` ruling now may name cells of several rows; those made before stay valid. One that a new ruling cuts again gives way to it (one, in jj).
+- Measured, with the rule written on mm and jj and then not changed: 22 more merged rows in 16 tables are parted (mm 6, jj 16), all read, none wrong, and no word lost or added. Of the rows known to be wrong in the 15 that stand upright, those equal to the owner's own copy go from 17 to 50 of 93. Tables with a defect: mm 23 to 19, jj 29 to 20.
+- The rule finds nothing to do in a205, the one other ACKS book at hand, so its sound tables were damaged as Docling does it, a row dealt out at random between its neighbours: of 345, 154 were put back, 53 left whole, and 138 not noticed by the check at all, so nothing is offered. One of the 154 differs from the extraction, which has the same fault there itself, unnoticed. None was put together wrongly.
+- Not done: noticing those the check passes. Such rows need not hold two values in any cell.
+- Rejected: joining rows by a distance, which needs a measure for each book.
+- Cost: no model call.
+
 ## 2026-12-23 — D167: Tables are read again on this machine, and what is seen is stored as evidence
 
 - Problem: Docling reads each table once. Where `cells` finds a fault, nothing else on the machine says what the table should be, and a model asked to resolve it has the faulty grid and the page alone. The owner asked for a trial of three local tools as evidence for that step.

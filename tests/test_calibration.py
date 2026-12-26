@@ -348,7 +348,7 @@ def test_a_split_row_must_name_the_words_the_extraction_holds_there():
         return profile_for(built).model_copy(update={"split_rows": tuple(RowSplit(block_id=t.id, cells=c) for c in cells)})
 
     row = ((1, 0, (1, 1)), (1, 1, (1, 1)))
-    assert Calibration(built, ruled(row)).splits == {t.id: {(1, 0): (1, 1), (1, 1): (1, 1)}}
+    assert Calibration(built, ruled(row)).splits == {t.id: (RowSplit(block_id=t.id, cells=row),)}
     for wrong in (((1, 0, (1, 2)),), ((3, 0, (1, 1)),), ((1, 2, (1, 1)),)):
         with pytest.raises(CoherenceError, match="splits 1 row"):
             Calibration(built, ruled(wrong))

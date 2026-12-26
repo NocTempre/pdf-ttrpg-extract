@@ -33,7 +33,7 @@ from typing import Literal, Protocol
 
 from . import containers, gates, textnorm
 from .calibration import Calibration
-from .models import Block, Container
+from .models import Block, Container, RowSplit
 
 MARK = "[?]"
 """Printed where the extraction holds characters that are not text. ASCII, so
@@ -323,37 +323,56 @@ def upright(rows: Sequence[Sequence[str]], turn: int) -> tuple[tuple[str, ...], 
 _ROW_END = "\0"
 """Where a printed row ends inside a cell that holds several; no text holds it."""
 
+_RULING = "\1"
+"""Before the number of the ruling a cell is cut by, at the end of the cell; no text holds it."""
 
-def _mark_rows(text: str, cuts: Mapping[tuple[int, int], Sequence[int]]) -> str:
+
+def _mark_rows(text: str, splits: Sequence[RowSplit]) -> str:
     """A table's text with `_ROW_END` between the printed rows of each cell the
-    profile splits. A text whose cells do not hold the words the ruling counts
-    (a character written out as two words) is returned as it is: the table
-    then stands as the extraction has it, and `sourcedoc.check` finds that."""
+    profile splits, and the ruling's number after them. A text whose cells do
+    not hold the words a ruling counts (a character written out as two words)
+    is returned as it is: the table then stands as the extraction has it, and
+    `sourcedoc.check` finds that."""
     grid = [row.split(_CELL_JOIN) for row in text.split("\n")]
-    for (row, col), counts in cuts.items():
-        words = grid[row][col].split() if row < len(grid) and col < len(grid[row]) else []
-        if len(words) != sum(counts):
-            return text
-        ends = [sum(counts[: k + 1]) for k in range(len(counts))]
-        grid[row][col] = f" {_ROW_END} ".join(" ".join(words[a:b]) for a, b in zip([0, *ends], ends))
+    for number, split in enumerate(splits):
+        for row, col, counts in split.cells:
+            words = grid[row][col].split() if row < len(grid) and col < len(grid[row]) else []
+            if len(words) != sum(counts):
+                return text
+            ends = [sum(counts[: k + 1]) for k in range(len(counts))]
+            grid[row][col] = f" {_ROW_END} ".join(" ".join(words[a:b]) for a, b in zip([0, *ends], ends)) + f" {_RULING}{number}"
     return "\n".join(_CELL_JOIN.join(row) for row in grid)
 
 
 def _rows_apart(rows: Sequence[Sequence[str]]) -> tuple[tuple[str, ...], ...]:
-    """Each row whose cells `_mark_rows` marked, as its printed rows. A cell
-    that holds nothing stays empty in each."""
-    out: list[tuple[str, ...]] = []
+    """The rows whose cells `_mark_rows` marked, as the printed rows they hold,
+    in the place of the ruling's first row. A cell that holds nothing stays
+    empty in each."""
+    ruled: dict[str, list[list[list[str]]]] = {}
+    out: list[tuple[str, ...] | str] = []
     for row in rows:
-        parts = [[p.strip() for p in cell.split(_ROW_END)] for cell in row]
-        high = max((len(p) for p in parts), default=1)
-        out += [tuple(p[k] if k < len(p) else "" for p in parts) for k in range(high)]
-    return tuple(out)
+        number = next((cell.rsplit(_RULING, 1)[1] for cell in row if _RULING in cell), None)
+        if number is None:
+            out.append(tuple(row))
+            continue
+        if number not in ruled:
+            out.append(number)
+        ruled.setdefault(number, []).append([[p.strip() for p in cell.rsplit(_RULING, 1)[0].split(_ROW_END)] if _RULING in cell else [] for cell in row])
+    done: list[tuple[str, ...]] = []
+    for one in out:
+        if isinstance(one, tuple):
+            done.append(one)
+            continue
+        held = ruled[one]
+        high = max(len(cell) for row in held for cell in row)
+        done += [tuple(" ".join(row[c][k] for row in held if row[c] and row[c][k]) for c in range(len(held[0]))) for k in range(high)]
+    return tuple(done)
 
 
 def table_rows(cal: Calibration, block: Block) -> tuple[tuple[str, ...], ...]:
     """A table's own text as the rows the page prints: the rows the profile
-    splits apart (D163), and a table printed turned upright (D131)."""
-    rows = cells(_mark_rows(block.text, cal.splits.get(block.id, {})))
+    splits apart (D163, D166), and a table printed turned upright (D131)."""
+    rows = cells(_mark_rows(block.text, cal.splits.get(block.id, ())))
     return _rows_apart(upright(rows, cal.turned[block.id]) if block.id in cal.turned else rows)
 
 
@@ -449,7 +468,7 @@ def compose(
             continue
         named = block.id in cal.name_tables
         if kind == "table":
-            whole, went = name_marks(_mark_rows(text, cal.splits.get(block.id, {})), names)
+            whole, went = name_marks(_mark_rows(text, cal.splits.get(block.id, ())), names)
             rows = cells(whole)
             if block.table_shape is not None and (len(rows), max(len(r) for r in rows)) != tuple(block.table_shape):
                 mismatched.append(block.id)

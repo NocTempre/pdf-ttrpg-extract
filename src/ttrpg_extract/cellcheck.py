@@ -65,7 +65,7 @@ from .calibration import Calibration
 from .extract import ExtractionError, to_top_origin
 from .models import Finding, GateReport, RowSplit
 
-VERSION = 5
+VERSION = 6
 GATE = "cells"
 KINDS = ("merged_rows", "cut_phrases", "joined_columns", "left_out")
 REASONS = ("values", "aligned", "spaced", "ruled", "labels", "numbers")
@@ -319,57 +319,86 @@ def _row(cells: Sequence[_Cell], size: float, parted: Callable[[float, float], b
 
 
 def _part(filled: Sequence[_Cell], marks: Sequence[_Word], size: float) -> tuple[tuple[Cut, ...], str]:
-    """(where to cut each cell of a merged row, "") when its printed rows are
-    certain, or ((), why not).
+    """(where to cut the cells of a merged row, "") when its printed rows are
+    certain, or ((), why not). `filled` is every cell with text of the row, or
+    of several rows of the grid whose words stand on one another's lines: the
+    printed rows are then dealt out anew, each column's words in their order.
 
-    A printed row starts on a line where every filled cell of the row has
-    text; the first cell may be blank there when a plain value stands on the
-    line (a second part of the entry named above). Any other line must be the
-    wrap of one cell: that cell alone has text on it and on the line before,
-    no plain value, and it stands nearer the line above than the one below.
-    A cell is cut between its own words, never inside one, and only when its
-    words are, letter by letter and mark by mark, those printed in its place.
-    Last, the lines must not read as one entry's (`_wraps`)."""
+    A printed row starts on a line where every filled column has text; the
+    first may be blank there when a plain value stands on the line (a second
+    part of the entry named above). Any other line must be the wrap of one
+    column: that column alone has text on it and on the line before, no plain
+    value, and it stands nearer the line above than the one below. A cell is
+    cut between its own words, never inside one, and only when its words are,
+    letter by letter and mark by mark, those printed in its place. Last, the
+    lines must not read as one entry's (`_wraps`)."""
+    several = len({c.row for c in filled}) > 1
     if any(" | " in c.text or "\n" in c.text for c in filled):
         return (), "a cell holds the sign that parts cells"
-    if any(c.rows != 1 for c in filled):
+    if any(c.rows != 1 or (several and c.cols != 1) for c in filled):
         return (), "a cell runs over several rows of the grid"
-    if any(not c.words for c in filled) or len(filled) < 2:
+    cols = sorted({c.col for c in filled})
+    if any(not c.words for c in filled) or len(cols) < 2:
         return (), "a cell's text is not found on the page"
     lines = _lines((w for c in filled for w in c.words), size)
-    on: list[dict[int, list[_Word]]] = []
+    by_cell: dict[int, dict[int, list[_Word]]] = {}
+    on: dict[int, dict[int, list[tuple[_Word, int]]]] = {col: defaultdict(list) for col in cols}  # each column's words by line, with the row that holds them
     for cell in filled:
-        by: dict[int, list[_Word]] = defaultdict(list)
+        mine = by_cell[id(cell)] = defaultdict(list)
         for word in (*cell.words, *(m for m in marks if _inside((m.box[0] + m.box[2]) / 2, m.y, cell.box))):
-            by[min(range(len(lines)), key=lambda k: abs(lines[k] - word.y))].append(word)
-        on.append(by)
-    lead = next((i for i, c in enumerate(filled) if c.col == 0), None)
+            k = min(range(len(lines)), key=lambda k: abs(lines[k] - word.y))
+            mine[k].append(word)
+            on[cell.col][k].append((word, cell.row))
     starts: list[int] = []
     for k in range(len(lines)):
-        has = [i for i in range(len(filled)) if k in on[i]]
-        blank = [i for i in range(len(filled)) if k not in on[i]]
-        if not blank or (blank == [lead] and len(has) >= 2 and any(_is_value(on[i][k]) for i in has)):
+        has = [c for c in cols if k in on[c]]
+        blank = [c for c in cols if k not in on[c]]
+        if not blank or (blank == [0] and len(has) >= 2 and any(_is_value([w for w, _ in on[c][k]]) for c in has)):
             starts.append(k)
             continue
-        wraps = k and len(has) == 1 and k - 1 in on[has[0]] and not _is_value(on[has[0]][k])
+        wraps = k and len(has) == 1 and k - 1 in on[has[0]] and not _is_value([w for w, _ in on[has[0]][k]])
         if not wraps or (k + 1 < len(lines) and lines[k] - lines[k - 1] >= lines[k + 1] - lines[k]):
             return (), "a line fills only some of the cells"
     if len(starts) < 2 or starts[0] != 0:
         return (), "no second line fills the cells"
     bounds = list(zip(starts, (*starts[1:], len(lines))))
+    for col in cols:
+        held = [row for a, b in bounds for k in range(a, b) for _, row in sorted(on[col].get(k, ()), key=lambda w: w[0].box[0])]
+        if held != sorted(held):
+            return (), "a cell's words are not those printed, in their order"
     cuts: list[Cut] = []
-    columns: list[list[str]] = []
-    for cell, by in zip(filled, on):
-        printed = [[w.text for k in range(a, b) for w in sorted(by.get(k, ()), key=lambda w: w.box[0])] for a, b in bounds]
+    columns: dict[int, list[str]] = {col: [""] * len(bounds) for col in cols}
+    for cell in sorted(filled, key=lambda c: c.row):
+        printed = [[w.text for k in range(a, b) for w in sorted(by_cell[id(cell)].get(k, ()), key=lambda w: w.box[0])] for a, b in bounds]
         counts = _count(cell.text.split(), printed, _letters) or _count(cell.text.split(), printed, _key)
         if counts is None:
             return (), "a cell's words are not those printed, in their order"
         cuts += [(row, col, counts) for row, col in cell.at]
         words, ends = cell.text.split(), [sum(counts[: k + 1]) for k in range(len(counts))]
-        columns.append([" ".join(words[a:b]) for a, b in zip([0, *ends], ends)])
-    if _wraps(columns, top=filled[0].row == 0):
+        for n, (a, b) in enumerate(zip([0, *ends], ends)):
+            columns[cell.col][n] = " ".join([*columns[cell.col][n].split(), *words[a:b]])
+    if _wraps([columns[col] for col in cols], top=min(c.row for c in filled) == 0):
         return (), "its lines read as one entry that wraps"
     return tuple(sorted(cuts)), ""
+
+
+def _together(cells: Sequence[_Cell], size: float) -> dict[int, tuple[int, ...]]:
+    """Row of the grid -> the rows, itself included, whose words stand on one
+    another's printed lines, directly or through a row between: what the
+    extraction dealt out among neighbours must be put right as a whole."""
+    lines = _lines((w for c in cells for w in c.words), size)
+    group: dict[int, set[int]] = {c.row: {c.row} for c in cells}
+    first: dict[int, int] = {}
+    for cell in cells:
+        for word in cell.words:
+            line = min(range(len(lines)), key=lambda k: abs(lines[k] - word.y))
+            other = group[first.setdefault(line, cell.row)]
+            mine = group[cell.row]
+            if other is not mine:
+                other |= mine
+                for row in mine:
+                    group[row] = other
+    return {row: tuple(sorted(rows)) for row, rows in group.items()}
 
 
 def _wraps(columns: Sequence[Sequence[str]], top: bool) -> bool:
@@ -556,12 +585,24 @@ def judge(
             by_row[cell.row].append(cell)
     parted = _parter([_upright(tuple(s[:4]), turn) for s in page.get("shapes", ())], table)  # type: ignore[misc]
     marks = [w for w in words if not w.key]
+    together = _together([c for mine in by_row.values() for c in mine], size)
+    dealt: dict[tuple[int, ...], tuple[tuple[Cut, ...], str]] = {}
     merged, open_rows = [], defaultdict(list)
     for row, mine in sorted(by_row.items()):
         lines, reasons, open_ = _row(mine, size, parted)
         if reasons:
-            filled = sorted((c for c in cells if c.row <= row < c.row + c.rows and c.text.strip()), key=lambda c: c.col)
-            merged.append(MergedRow(row, lines, reasons, *_part(filled, marks, size)))
+            near_by = together[row]
+            if near_by not in dealt:
+                dealt[near_by] = ((), "")
+                if len(near_by) > 1 and near_by[-1] - near_by[0] == len(near_by) - 1:
+                    filled = [c for c in cells if c.text.strip() and any(c.row <= n < c.row + c.rows for n in near_by)]
+                    ys = [y for c in filled for y in (w.y for w in c.words)]
+                    if not any(w.key and w.cell is None and _inside(*middle(w.box), table, 1.0) and any(abs(w.y - y) <= SAME_LINE * size for y in ys) for w in words):
+                        dealt[near_by] = _part(filled, marks, size)
+            cuts, whole = dealt[near_by]
+            if not cuts:
+                cuts, whole = _part([c for c in cells if c.row <= row < c.row + c.rows and c.text.strip()], marks, size)
+            merged.append(MergedRow(row, lines, reasons, cuts, whole))
         elif open_:
             open_rows[open_].append(row)
     cut, joined = _columns(words, size)
@@ -650,8 +691,15 @@ def gate(found: Sequence[TableCheck]) -> GateReport:
 
 def splits(found: Sequence[TableCheck]) -> tuple[RowSplit, ...]:
     """The rulings that part the merged rows whose printed rows are certain
-    and that the profile does not split yet."""
-    return tuple(RowSplit(block_id=t.block_id, cells=m.cuts) for t in found for m in t.merged if m.cuts)
+    and that the profile does not split yet, one for the rows cut together."""
+    return tuple(RowSplit(block_id=t.block_id, cells=cuts) for t in found for cuts in dict.fromkeys(m.cuts for m in t.merged if m.cuts))
+
+
+def ruled(before: Sequence[RowSplit], new: Sequence[RowSplit]) -> tuple[RowSplit, ...]:
+    """The profile's rulings with the `new` ones: an earlier ruling on a cell
+    that a new one cuts gives way to it, so that no cell is cut twice."""
+    taken = {(s.block_id, row, col) for s in new for row, col, _ in s.cells}
+    return (*(s for s in before if not any((s.block_id, row, col) in taken for row, col, _ in s.cells)), *new)
 
 
 def render_splits(cal: Calibration, found: Sequence[TableCheck]) -> str:
@@ -662,15 +710,26 @@ def render_splits(cal: Calibration, found: Sequence[TableCheck]) -> str:
     out = [f"# {cal.book.book}: rows of the extraction's tables that hold several printed rows", ""]
     for t in found:
         cells = [row.split(" | ") for row in cal.by_id[t.block_id].text.split("\n")]
+        shown: set[tuple[Cut, ...]] = set()
         for m in t.merged:
-            out += [f"## {t.block_id}, page {t.page} (folio {cal.folio(t.page)}), row {m.row}: " + (f"left whole, {m.whole}" if m.whole else f"{len(m.cuts[0][2])} printed rows"), ""]
+            if m.cuts and m.cuts in shown:
+                continue  # listed with the row it is cut together with
+            shown.add(m.cuts)
+            place = {(r, c): _place(r, c, 1, 1, len(cells), len(cells[0]), cal.turned.get(t.block_id, 0))[:2] for r, c, _ in m.cuts}
+            held = sorted({row for row, _ in place.values()}) or [m.row]
+            named = f"row {held[0]}" if len(held) == 1 else f"rows {held[0]} to {held[-1]}"
+            out += [f"## {t.block_id}, page {t.page} (folio {cal.folio(t.page)}), {named}: " + (f"left whole, {m.whole}" if m.whole else f"{len(m.cuts[0][2])} printed rows"), ""]
             if m.whole:
                 continue
-            turn = cal.turned.get(t.block_id, 0)
-            order = sorted(m.cuts, key=lambda c: _place(c[0], c[1], 1, 1, len(cells), len(cells[0]), turn)[1])
-            out.append("- as extracted: " + " | ".join(cells[r][c] for r, c, _ in order))
+            cols = sorted({col for _, col in place.values()})
+            order = sorted(m.cuts, key=lambda cut: place[cut[0], cut[1]])
+
+            def line(words: Callable[[Cut], Sequence[str]], within: Sequence[int]) -> str:
+                return " | ".join(" ".join(w for cut in order if place[cut[0], cut[1]][1] == col and place[cut[0], cut[1]][0] in within for w in words(cut)) for col in cols)
+
+            out += ["- as extracted: " + line(lambda cut: cells[cut[0]][cut[1]].split(), [row]) for row in held]
             for k in range(len(order[0][2])):
-                out.append(f"- row {k + 1}: " + " | ".join(" ".join(cells[r][c].split()[sum(n[:k]) : sum(n[: k + 1])]) for r, c, n in order))
+                out.append(f"- row {k + 1}: " + line(lambda cut: cells[cut[0]][cut[1]].split()[sum(cut[2][:k]) : sum(cut[2][: k + 1])], held))
             out.append("")
     return "\n".join(out) + "\n"
 

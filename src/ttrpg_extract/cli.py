@@ -2291,14 +2291,15 @@ def cmd_cells(args: argparse.Namespace, root: Path) -> int:
         if args.splits:
             rulings = cellcheck.splits(found)
             tables = len({s.block_id for s in rulings})
-            whole = sum(len(t.merged) for t in found) - len(rulings)
+            whole = sum(bool(m.whole) for t in found for m in t.merged)
+            can = sum(bool(m.cuts) for t in found for m in t.merged)
             if rulings or whole:
                 paths.row_splits_path(root, book).write_text(cellcheck.render_splits(cal, found), encoding="utf-8", newline="\n")  # type: ignore[arg-type]
-                _say(f"{book:<12} {len(rulings)} merged row(s) of {tables} table(s) can be split, {whole} left whole"
+                _say(f"{book:<12} {can} merged row(s) of {tables} table(s) can be split, {whole} left whole"
                      + (": ruled in the profile; " if rulings and args.apply else ": nothing changed; ") + f"read {paths.row_splits_path(root, book)}")
             if rulings and args.apply:
                 # Read with its rulings before it is saved: one that does not fit the blocks is refused here.
-                cal = Calibration(cal.book, cal.profile.model_copy(update={"split_rows": cal.profile.split_rows + rulings}), cal.turned)  # type: ignore[union-attr]
+                cal = Calibration(cal.book, cal.profile.model_copy(update={"split_rows": cellcheck.ruled(cal.profile.split_rows, rulings)}), cal.turned)  # type: ignore[union-attr]
                 store.save_profile(root, cal.profile)
                 found = cellcheck.check_book(cal, store.read_json(saved), document, page_of)  # type: ignore[arg-type]
         made[book] = cellcheck.record(cal, document, found)  # type: ignore[arg-type]

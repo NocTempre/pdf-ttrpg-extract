@@ -172,18 +172,21 @@ class BlockOverride(Model):
 
 
 class RowSplit(Model):
-    """One row of a table's grid that holds several printed rows (D163).
+    """A row of a table's grid that holds several printed rows (D163), or
+    several rows of it next to one another that hold parts of one another's (D166).
 
     It says where each cell of the row is cut, as how many of the cell's words
     go to each printed row in turn, and holds none of them: the stored text
     stays as the extraction has it. A row of a table printed turned on its page
     is a column of the extraction's grid, so each cell is named by its own row
-    and column there."""
+    and column there. The cells of several rows are cut into the printed rows of
+    them all: a printed row is, column by column, what each gives to it, the
+    upper cell's words first."""
 
     block_id: str
     cells: tuple[tuple[int, int, tuple[int, ...]], ...] = Field(
         min_length=1,
-        description="(row, column, words that go to each printed row) of each cell of the row that holds text, in the extraction's grid, from 0.",
+        description="(row, column, words that go to each printed row) of each cell of the row, or rows, that holds text, in the extraction's grid, from 0.",
     )
 
     @model_validator(mode="after")
