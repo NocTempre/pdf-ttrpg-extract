@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,6 +66,33 @@ class Engine(Protocol):
 
 CUDA = "CUDAExecutionProvider"
 
+SMALL, MEDIUM = "small", "medium"
+"""The sizes of model a page can be read with. RapidOCR carries the small one; the medium is fetched when it is first asked for."""
+
+MEDIUM_FILES = {
+    "det": ("PaddlePaddle/PP-OCRv6_medium_det_onnx", "61323801669c338b7891481ec7bac61ce31b576a", "eb13b44b25bb36f89528b68720af8a61d9cf381176107f465db1757b65d086e1"),
+    "rec": ("PaddlePaddle/PP-OCRv6_medium_rec_onnx", "50c7eacafc52fa7bcf4194e8cd08e46f8558504b", "9c09abf0957f7968c7586464b7397b84ad2387a0497a351af40e9acc71b673ba"),
+}
+"""Part -> (where it is published, the revision, the digest of its weights). Apache 2.0."""
+
+
+def _medium() -> dict[str, Path]:
+    """The medium models' files, fetched the first time, and the letters the second one writes, one a line."""
+    import yaml
+    from huggingface_hub import hf_hub_download
+
+    out = {}
+    for part, (repo, revision, digest) in MEDIUM_FILES.items():
+        out[part] = Path(hf_hub_download(repo, "inference.onnx", revision=revision))
+        if hashlib.sha256(out[part].read_bytes()).hexdigest() != digest:
+            raise OcrError(f"{repo}: its weights are not the file this tool was tried with")
+    repo, revision, _ = MEDIUM_FILES["rec"]
+    told = Path(hf_hub_download(repo, "inference.yml", revision=revision))
+    out["letters"] = told.with_name("letters.txt")
+    letters = yaml.safe_load(told.read_text(encoding="utf-8"))["PostProcess"]["character_dict"]
+    out["letters"].write_text("\n".join(letters), encoding="utf-8")
+    return out
+
 
 def _own_cores() -> int | None:
     """How many threads to ask for where the system says which cores are ours.
@@ -93,7 +121,7 @@ class Rapid:
     Runtime both go on with the processor when a library is missing, and say
     so only in a log."""
 
-    def __init__(self, threads: int | None = None, cuda: bool = False) -> None:
+    def __init__(self, threads: int | None = None, cuda: bool = False, size: str = SMALL) -> None:
         import logging
         from importlib.metadata import version
 
@@ -104,6 +132,9 @@ class Rapid:
         if threads:
             params["EngineConfig.onnxruntime.intra_op_num_threads"] = threads
             params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
+        fetched = _medium() if size == MEDIUM else {}
+        if fetched:
+            params |= {"Det.model_path": str(fetched["det"]), "Rec.model_path": str(fetched["rec"]), "Rec.rec_keys_path": str(fetched["letters"])}
         if cuda:
             import onnxruntime
 
@@ -130,6 +161,8 @@ class Rapid:
         self.name = f"rapidocr {version('rapidocr')}"
         folder = Path(rapidocr.__file__).parent / "models"
         self.models = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()[:16] for p in sorted(folder.glob("*.onnx"))}
+        if fetched:
+            self.models = {n: d for n, d in self.models.items() if "_cls_" in n} | {f"medium_{part}": digest[:16] for part, (_, _, digest) in MEDIUM_FILES.items()}
 
     def __call__(self, image: "Image") -> list[Line]:
         import numpy
@@ -264,3 +297,31 @@ def load(out_dir: Path) -> Reading | None:
         sizes[page] = (float(data["size"][0]), float(data["size"][1]))
         lines[page] = tuple(Line((r[0], r[1], r[2], r[3]), r[4], r[5]) for r in data["lines"])
     return Reading(json.loads(meta.read_text(encoding="utf-8"))["made_from"], sizes, lines)
+
+
+@dataclass(frozen=True)
+class Tally:
+    """What can be counted of a reading with nothing to hold it against."""
+
+    pages: int
+    lines: int
+    words: int
+    known: int  # words of three letters or more that another book of the library prints too
+    long: int  # words of three letters or more
+    score: float
+
+
+_WORD = re.compile(r"[^\W\d_]{3,}")
+
+
+def vocabulary(texts: Iterable[str]) -> frozenset[str]:
+    return frozenset(w for text in texts for w in _WORD.findall(text.lower()))
+
+
+def tally(reading: Reading, pages: Iterable[int], known: frozenset[str]) -> Tally:
+    lines = [line for p in sorted(set(pages)) for line in reading.lines.get(p, ())]
+    long = [w for line in lines for w in _WORD.findall(line.text.lower())]
+    return Tally(
+        len({p for p in pages if p in reading.lines}), len(lines), sum(len(line.text.split()) for line in lines), sum(w in known for w in long), len(long),
+        sum(line.score for line in lines) / len(lines) if lines else 0.0,
+    )

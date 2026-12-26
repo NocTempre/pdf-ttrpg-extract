@@ -112,3 +112,9 @@ def test_the_card_is_opened_quietly_and_its_failure_is_not(monkeypatch):
     with pytest.raises(ocr.OcrError, match="the card was asked for"):
         ocr.Rapid(cuda=True)
     assert opened == [3, 2], "what is missing is said in a warning, so it is opened again with them"
+
+
+def test_two_models_are_counted_side_by_side_by_the_words_the_library_knows():
+    known = ocr.vocabulary(["Vorl and Quell", "the Brindle"])
+    reading = ocr.Reading({}, {}, {1: (ocr.Line((0, 0, 1, 1), "Vorl qvell 12", 0.9), ocr.Line((0, 0, 1, 1), "the ab", 0.7)), 2: (ocr.Line((0, 0, 1, 1), "Quell", 1.0),)})
+    assert ocr.tally(reading, [1, 3], known) == ocr.Tally(pages=1, lines=2, words=5, known=2, long=3, score=pytest.approx(0.8))

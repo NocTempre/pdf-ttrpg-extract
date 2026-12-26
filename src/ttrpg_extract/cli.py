@@ -2168,6 +2168,7 @@ def cmd_ocr(args: argparse.Namespace, root: Path) -> int:
     if pdf is None:
         _say(f"REFUSED: {why or 'no PDF was given (--pdf, --pdf-dir or ' + paths.PDF_DIR_ENV + ')'}")
         return EXIT_REFUSED
+    out_dir = paths.ocr_medium_dir(root, args.book) if args.model == ocr.MEDIUM else paths.ocr_dir(root, args.book)
     began = time.monotonic()
 
     def say(done: int, wanted: int) -> None:
@@ -2176,7 +2177,7 @@ def cmd_ocr(args: argparse.Namespace, root: Path) -> int:
 
     try:
         run = ocr.read_book(
-            pdf, sizes, ocr.Rapid(args.threads, cuda=args.device == "cuda"), paths.ocr_dir(root, args.book),
+            pdf, sizes, ocr.Rapid(args.threads, cuda=args.device == "cuda", size=args.model), out_dir,
             pages=_parse_pages(args.pages), dpi=args.dpi, replace=args.replace, say=say,
         )
     except ocr.OcrError as error:
@@ -2190,6 +2191,15 @@ def cmd_ocr(args: argparse.Namespace, root: Path) -> int:
     )
     for page, reason in run.unusable.items():
         _say(f"  p{page} NOT read: {reason}")
+    small, medium = ocr.load(paths.ocr_dir(root, args.book)), ocr.load(paths.ocr_medium_dir(root, args.book)) if args.model == ocr.MEDIUM else None
+    if medium is not None and small is not None:
+        both = sorted(set(small.lines) & set(medium.lines))
+        others = [b for b in paths.stored_books(root) if b != args.book]
+        known = ocr.vocabulary(block.text or "" for b in others for block in store.load_blocks(root, b).blocks)
+        _say(f"the {len(both)} page(s) read with both models; known = words of three letters or more that another of the {len(others)} book(s) prints")
+        for name, reading in ((ocr.SMALL, small), (ocr.MEDIUM, medium)):
+            t = ocr.tally(reading, both, known)
+            _say(f"  {name:<7} {t.lines} line(s), {t.words} word(s), {t.known} of {t.long} known ({t.known / max(1, t.long):.1%}), score {t.score:.3f}")
     return EXIT_OK
 
 
@@ -2311,6 +2321,86 @@ def cmd_cells(args: argparse.Namespace, root: Path) -> int:
         _say(f"written: {root / 'cells.csv'}, and cells.json in each book's folder")
     bad = any(t.get(kind) for one in made.values() for t in one["tables"] for kind in cellcheck.KINDS)
     return EXIT_GATE if bad else EXIT_OK
+
+
+def cmd_witness(args: argparse.Namespace, root: Path) -> int:
+    """Read the tables again with a cell detector, and with `--read` the
+    doubtful ones with a small vision model, and store what they say beside
+    the extraction (D167). Changes no block, no table and no ruling."""
+    import csv
+
+    from . import audit, ocr, witness
+
+    stored = paths.stored_books(root)
+    if strange := [b for b in args.book or () if b not in stored]:
+        _say(f"REFUSED: {' '.join(strange)}: no extraction and profile")
+        return EXIT_REFUSED
+    try:
+        detector = witness.CellBoxes(witness.fetch(witness.CELLS), args.threads)
+        reader = witness.TableReader(witness.fetch(witness.READING), args.device == "cuda", args.threads) if args.read else None
+    except witness.WitnessError as error:
+        _say(f"REFUSED: {error}")
+        return EXIT_REFUSED
+    made: dict[str, dict] = {}
+    without: dict[str, list[str]] = {}
+    for book in args.book or stored:
+        held, saved = paths.stream_dir(root, book), paths.docling_json_path(root, book)
+        document = store.read_json(held / "document.json") if (held / "document.json").is_file() else None
+        pdf, why = _source_pdf(args, root, book)
+        cal = None
+        if pdf is None:
+            why = why or "no PDF was given (--pdf-dir or " + paths.PDF_DIR_ENV + ")"
+        elif document is None or not saved.is_file():
+            why = "no stream or no saved Docling document"
+        elif document.get("version") != stream.VERSION or document["pdf"]["sha256"] != hashlib.sha256(pdf.read_bytes()).hexdigest():
+            why = "a stream of an older version or of another PDF"
+        else:
+            try:
+                cal = _calibration(root, book)
+            except (CoherenceError, ValidationError):
+                why = "a profile that does not fit the extraction"
+        if cal is None:
+            without.setdefault(why, []).append(book)
+            continue
+
+        def page_of(n: int, held: Path = held) -> dict | None:
+            path = held / f"page-{n:04d}.json"
+            return store.read_json(path) if path.is_file() else None  # type: ignore[return-value]
+
+        source, out = audit._Pdf(pdf), paths.witness_path(root, book)
+
+        def image_of(n: int, scale: float, source=source, sizes=cal.book.page_sizes):
+            return None if n > source.page_count or source.unusable(n, sizes[n]) else source.image(n, scale)
+
+        try:
+            before = store.read_json(out) if out.is_file() else None
+            now = witness.record(cal, document["pdf"]["sha256"], [])  # type: ignore[index]
+            if witness.same_source(before, now):
+                now = before  # type: ignore[assignment]
+            else:
+                read = ocr.load(paths.ocr_dir(root, book))
+                now["tables"] = witness.read_book(cal, store.read_json(saved), document, page_of, image_of, detector, lines=read.lines if read else None)  # type: ignore[arg-type]
+                store.write_json(out, now)
+            if reader is not None:
+                witness.ask_reader(
+                    cal, now["tables"], image_of, reader, most=args.most, keep=lambda out=out, now=now: store.write_json(out, now),
+                    say=lambda k, n, book=book: _say(f"  {book}: {k} of {n} read") if k % 10 == 0 else None,
+                )
+        finally:
+            source.close()
+        made[book] = now
+        _say(f"{book:<12} {len(now['tables'])} table(s)")
+    for why, books in without.items():
+        _say(f"not looked at, {why}: {' '.join(books)}")
+    if not made:
+        return EXIT_REFUSED
+    _say(witness.render(made))
+    with open(root / "witness.csv", "w", encoding="utf-8-sig", newline="") as fh:
+        sheet = csv.writer(fh, lineterminator="\n")
+        sheet.writerow(witness.COLUMNS)
+        sheet.writerows(row for book, one in made.items() for row in witness.rows(book, one))
+    _say(f"written: {root / 'witness.csv'} (counts only), and witness.json in each book's folder")
+    return EXIT_OK
 
 
 def cmd_abbreviations(args: argparse.Namespace, root: Path) -> int:
@@ -3197,6 +3287,7 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--dpi", type=int, default=200, help="pixels per inch of the page image read")
     sp.add_argument("--threads", type=int, help="processor threads the engine uses; default: its own choice")
     sp.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="cuda needs onnxruntime-gpu in place of onnxruntime")
+    sp.add_argument("--model", choices=("small", "medium"), default="small", help="medium: a larger model, about three times as slow, fetched once and kept apart from the reading other steps use; the two are then counted side by side")
     sp.add_argument("--replace", action="store_true", help="read again over a reading made with another PDF, engine or dpi")
 
     sp = add("readings", cmd_readings, "compare the extraction with the OCR reading and list where they disagree; corrects nothing")
@@ -3226,6 +3317,15 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--splits", action="store_true", help="also write each book's merged rows, before and after they are split, to row-splits.md in its folder")
     sp.add_argument("--apply", action="store_true", help="with --splits: rule the splits in each book's profile; the source document and the SRD then print the rows apart when they are next made")
     sp.add_argument("--limit", type=int, default=30, help="tables to print, those with the most defects first; all are stored")
+
+    sp = sub.add_parser("witness", help="read each table's place on the page again with a cell detector, and with --read the doubtful ones with a small vision model, both on this machine; stores what they say as evidence and changes nothing")
+    sp.set_defaults(func=cmd_witness)
+    sp.add_argument("--book", nargs="+", help="these books alone; without it, every stored book")
+    sp.add_argument("--pdf-dir", help=f"a folder holding the books' PDFs under the names Docling recorded (or set {paths.PDF_DIR_ENV})")
+    sp.add_argument("--read", action="store_true", help="also ask the vision model about the tables that have a defect or that the detector sees otherwise")
+    sp.add_argument("--most", type=int, default=25, help="with --read: tables to ask it about in a book at most, spread over the book")
+    sp.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="where the vision model runs; the detector runs on the processor")
+    sp.add_argument("--threads", type=int, help="processor threads; default: every core this machine gives")
 
     sp = sub.add_parser("navigation", help="match the book's contents, bookmarks and index to its headings and blocks, from the PDF's own links; no model")
     sp.set_defaults(func=cmd_navigation)

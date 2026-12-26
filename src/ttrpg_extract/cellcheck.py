@@ -466,8 +466,27 @@ def _parter(shapes: Sequence[Box], table: Box) -> Callable[[float, float], bool]
     return lambda a, b: any(a < y < b for y in ruled)
 
 
+CONTENTS = "a contents or index list"
+"""Why a list with leaders is not checked."""
+
+
+@dataclass(frozen=True)
+class Printed:
+    """What a table's page prints in its place, read upright: what any grid for the table is judged by."""
+
+    table: Box
+    size: float  # its median type size
+    words: tuple[_Word, ...]
+
+
 def check_table(item: Mapping, page_no: int, page: Mapping, sizes: Mapping[int, float], *, height: float, turn: int = 0, others: Sequence[Box] = ()) -> TableCheck:
-    """One table of the saved Docling document against its page of the stream.
+    """`read_table` for a caller that wants the finding alone."""
+    return read_table(item, page_no, page, sizes, height=height, turn=turn, others=others)[0]
+
+
+def read_table(item: Mapping, page_no: int, page: Mapping, sizes: Mapping[int, float], *, height: float, turn: int = 0, others: Sequence[Box] = ()) -> tuple[TableCheck, Printed | None]:
+    """One table of the saved Docling document against its page of the stream,
+    and what the page prints there (None when it was not checked).
 
     `sizes` gives the type size of each text style that shows, by the stream's
     number for it; `others` the boxes of the page's other blocks, whose words
@@ -477,11 +496,11 @@ def check_table(item: Mapping, page_no: int, page: Mapping, sizes: Mapping[int, 
     high, wide = int(data.get("num_rows") or 0), int(data.get("num_cols") or 0)
     held = [c for c in data.get("table_cells") or () if c.get("bbox")]
     if not high or not wide or not held:
-        return TableCheck(ref, page_no, high, wide, why_not="no cells with a place")
+        return TableCheck(ref, page_no, high, wide, why_not="no cells with a place"), None
 
     led = {int(c.get("start_row_offset_idx", 0)) for c in held if _LEADERS.search(str(c.get("text") or ""))}
     if len(led) >= max(3, LEADER_ROWS * high):
-        return TableCheck(ref, page_no, high, wide, why_not="a contents or index list")
+        return TableCheck(ref, page_no, high, wide, why_not=CONTENTS), None
 
     def boxed(bbox: Mapping) -> Box:
         b = to_top_origin(bbox, height)
@@ -497,7 +516,7 @@ def check_table(item: Mapping, page_no: int, page: Mapping, sizes: Mapping[int, 
             at = tuple((i, j) for i in range(r0, r1) for j in range(c0, c1))
             cells.append(_Cell(row, col, rows, cols, boxed(c["bbox"]), [k for t in text.split() if (k := _key(t))], text=text, at=at))
     except (KeyError, IndexError, TypeError, ExtractionError):
-        return TableCheck(ref, page_no, high, wide, why_not="cells that cannot be read")
+        return TableCheck(ref, page_no, high, wide, why_not="cells that cannot be read"), None
     if turn in (90, 270):
         high, wide = wide, high
 
@@ -510,7 +529,7 @@ def check_table(item: Mapping, page_no: int, page: Mapping, sizes: Mapping[int, 
     middle = lambda b: ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)  # noqa: E731
     inner = [(b, run) for _, b, run in near if _inside(*middle(b), table, 1.0)]
     if not inner:
-        return TableCheck(ref, page_no, high, wide, why_not="no text of the page in its box")
+        return TableCheck(ref, page_no, high, wide, why_not="no text of the page in its box"), None
     size = median(sizes[run[5]] for _, run in inner for _ in range(len(run[4].strip()) or 1)) or 1.0
     around = (table[0] - BESIDE * size, table[1], table[2] + BESIDE * size, table[3])
     runs = [(b, str(run[4])) for _, b, run in near if _inside(*middle(b), around)]
@@ -521,8 +540,16 @@ def check_table(item: Mapping, page_no: int, page: Mapping, sizes: Mapping[int, 
     words = [w for w in words if w.cell is not None or not any(_inside(*middle(w.box), o) for o in elsewhere)]
     keyed = [w for w in words if w.key]
     if sum(w.cell is not None for w in keyed) < READABLE * len(keyed):
-        return TableCheck(ref, page_no, high, wide, why_not="text the PDF holds in other letters than it prints")
+        return TableCheck(ref, page_no, high, wide, why_not="text the PDF holds in other letters than it prints"), None
 
+    return judge(ref, page_no, high, wide, cells, words, size, table, page, turn), Printed(table, size, tuple(words))
+
+
+def judge(
+    ref: str, page_no: int, high: int, wide: int, cells: Sequence[_Cell], words: Sequence[_Word], size: float, table: Box, page: Mapping, turn: int
+) -> TableCheck:
+    """A grid of `high` rows and `wide` columns, its words already given to its cells, by the defects this check knows."""
+    middle = lambda b: ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)  # noqa: E731
     by_row: dict[int, list[_Cell]] = defaultdict(list)
     for cell in cells:
         if cell.rows == 1 and cell.words:
@@ -551,9 +578,10 @@ def check_table(item: Mapping, page_no: int, page: Mapping, sizes: Mapping[int, 
     )
 
 
-def check_book(cal: Calibration, doc: Mapping, document: Mapping, page_of: Callable[[int], Mapping | None]) -> tuple[TableCheck, ...]:
+def check_book(cal: Calibration, doc: Mapping, document: Mapping, page_of: Callable[[int], Mapping | None], printed: dict[str, Printed] | None = None) -> tuple[TableCheck, ...]:
     """Every table of the flow. `document` is the stream's record of the book
-    and `page_of` gives a page of it, or None."""
+    and `page_of` gives a page of it, or None. `printed`, when given, is filled
+    with what the page prints in the place of each table that was checked."""
     sizes = {i: float(s["size"]) or 1.0 for i, s in enumerate(document["styles"]) if not s.get("invisible")}
     items = {str(t.get("self_ref")): t for t in doc.get("tables") or ()}
     spots: dict[int, list[tuple[str, Box]]] = defaultdict(list)
@@ -587,7 +615,9 @@ def check_book(cal: Calibration, doc: Mapping, document: Mapping, page_of: Calla
         area = (b.x1 - b.x0) * (b.bottom - b.top)
         # A larger block around the table does not own its words; one inside it, or beside it, does.
         others = [o for ident, o in spots[n] if ident != block.id and (o[2] - o[0]) * (o[3] - o[1]) < area or ident != block.id and not _around(o, (b.x0, b.top, b.x1, b.bottom))]
-        found = check_table(item, n, page, sizes, height=high, turn=cal.turned.get(block.id, 0), others=others)
+        found, there = read_table(item, n, page, sizes, height=high, turn=cal.turned.get(block.id, 0), others=others)
+        if printed is not None and there is not None:
+            printed[block.id] = there
         ruled = {s.cells for s in cal.profile.split_rows if s.block_id == block.id}
         still = tuple(m for m in found.merged if m.cuts not in ruled)
         out.append(replace(found, merged=still, parted=len(found.merged) - len(still)))

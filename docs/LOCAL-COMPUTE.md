@@ -14,6 +14,7 @@ Three stages need real compute. Every other stage is pure Python over saved file
 |-------|--------------|----------------------------|
 | `extract` | Docling's layout and table models (PyTorch) | `extract --device cuda` runs them on an NVIDIA card; a strong CPU works too |
 | `ocr` | RapidOCR's three small models (ONNX Runtime) | `ocr --device cuda` runs them on an NVIDIA card; 8 processor cores read a page in 5 to 7 seconds |
+| `witness` | PaddleOCR's table cell detector (ONNX Runtime) and, with `--read`, PaddleOCR-VL-1.6 (PyTorch) | The detector: about 0.3 s a table on 4 cores. The vision model: 3.2 GB of memory, 12 s to several minutes a table on a processor; `--device cuda` is not tried on any card yet |
 | `tag-local` | A language model, one request a page | Sends the tag requests to OpenAI-compatible servers on the owner's machines instead of the batch API (D63) |
 
 Statements in the body describe this tool's code and tests. What depends on the hardware and on third-party software is under [Open Questions](#open-questions) until a probe or a run settles it.

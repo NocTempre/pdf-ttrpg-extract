@@ -2517,3 +2517,18 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - Not carried: conversion plans, marking and symbol inks.
 - Rejected: carrying by block id, which is D19's failure; leaving the version or small moves out of the id, which orphans everything stored; using parts of an answer, since the model answered the whole request.
 - Cost: no model call.
+
+## 2026-12-23 — D167: Tables are read again on this machine, and what is seen is stored as evidence
+
+- Problem: Docling reads each table once. Where `cells` finds a fault, nothing else on the machine says what the table should be, and a model asked to resolve it has the faulty grid and the page alone. The owner asked for a trial of three local tools as evidence for that step.
+- Ruling: `witness` looks at each table's place on the page with PaddleOCR's table cell detector (boxes only; the words put in them are the PDF's) and, with `--read`, asks PaddleOCR-VL for the doubtful ones. Both grids are stored in `witness.json` beside the extraction. No block, table or profile changes. `ocr --model medium` reads pages with a larger model into a folder of its own. All are Apache 2.0, fetched at a fixed revision and checked by digest.
+- Not shown to any model step yet: that waits for a run on real pages.
+- **How it was measured: on pages drawn again from the stored text, with other fonts and no artwork, since no PDF was at hand.** Real pages can do worse. D163's splits were applied first; D164 was not yet in.
+- Detector, tables with a defect that come out with none: mm 23 of 23, jj 27 of 29, a205 10 of 13. Of 60 sound tables sampled in each, it made 1, 0 and 4 worse, and gave the same grid for 56, 56 and 39. Of the others, read, some are faults the check misses (mm 172 and 303 have two printed rows in one), others are the detector's own (a value column joined to its label in small lists of a205; a last row or a head moved). Side note: nordlond-complete, 54 of 68, 6 worse.
+- No defect by the check is not proof: mm 490, jj 170 and jj 471 passed with a wrong or lost head, or as one column. So the detector's grid is evidence and never replaces a table by itself.
+- PaddleOCR-VL: 9 tables of mm only, then stopped. It found the detector's rows and columns in all 9, and Docling's own, before splits, in 3; cell for cell it was at least 0.87 alike with the detector's. 12 s for a small table and up to 11 min for one of 14 rows, on two busy processor threads. Not run on a graphics card.
+- Medium OCR: two readable pages, 3 times as slow, 603 of 683 and 709 of 840 words right against 603 and 708 for the small model. No use there; books with unreadable text were not tried.
+- Speed: a205's 153 tables took 41 s with the detector on 4 cores, drawing the pages included.
+- Limits: no book of Swords of the Serpentine was tried. The check has no rule for one printed row cut in two, nor for a value under the wrong head.
+- Rejected: taking the detector's grid wherever it has no defect (above); the vision model's words, which are its own.
+- Cost: no paid model call.

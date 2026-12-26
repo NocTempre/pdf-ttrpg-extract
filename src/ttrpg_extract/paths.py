@@ -282,6 +282,11 @@ def ocr_dir(root: Path, book: str) -> Path:
     return book_dir(root, book) / "ocr"
 
 
+def ocr_medium_dir(root: Path, book: str) -> Path:
+    """The same pages read with the larger OCR model, kept apart from the reading other steps use (D167)."""
+    return ocr_dir(root, book) / "medium"
+
+
 def stored_books(root: Path) -> list[str]:
     """Every book with an extraction and a profile, by alias. The data
     directory holds other files and folders beside the books."""
@@ -304,6 +309,11 @@ def cells_path(root: Path, book: str) -> Path:
 def row_splits_path(root: Path, book: str) -> Path:
     """The merged rows `cells --splits` can part, before and after, to read against the page (D163). Holds words of the book."""
     return book_dir(root, book) / "row-splits.md"
+
+
+def witness_path(root: Path, book: str) -> Path:
+    """What the cell detector and the vision model make of the book's tables (`witness`, D167). Holds words of the book."""
+    return book_dir(root, book) / "witness.json"
 
 
 def navigation_path(root: Path, book: str) -> Path:
