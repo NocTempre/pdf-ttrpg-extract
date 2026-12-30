@@ -45,7 +45,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import connections, copies, folders, naming, ocr, outline, paths, runs, store, stream, tagger
+from . import connections, copies, folders, modeltasks, naming, ocr, outline, paths, runs, store, stream, tagger
 from .calibration import Calibration
 
 HOME = "_service"
@@ -646,7 +646,7 @@ class Service:
         self.books: list[Book] = []
         self.before: dict[str, str] = {}  # how far each book was on the pass before
         self.needs: dict[str, str] = {}
-        self.sizes: dict[tuple[str, str, int], tuple[dict[str, int], int]] = {}
+        self.sizes: dict[tuple, tuple[dict[str, int], int]] = {}
         self.polled: dict[Path, float] = {}
         self.looked: dict[tuple, str] = {}  # a run and the times of its files -> why it cannot be used
         self.extractions: dict[str, tuple[int, str]] = {}  # book -> the time of its blocks, and the extraction they are
@@ -1636,45 +1636,21 @@ class Service:
         book.notes[:] = [n for n in book.notes if not n.startswith(about)] + ([f"{about}: {text}"] if text else [])
 
     def _size(self, alias: str, feature: str, reads: int, model: str = "") -> tuple[dict[str, int], int]:
-        """(what the batch would send, its output cap). The outline may leave
-        blocks out of it, so this is the most. Requests that take a stored
-        answer of an earlier extraction (D165) are not sent and not counted;
-        they are looked up each time, as a run set aside changes them."""
-        import importlib
-
-        from . import carry, modelparts, prompt
-        from .models import PageRequest
+        """(what the batch would send, its output cap), by the requests the
+        command will send (`modeltasks`). Requests that take a stored answer
+        of an earlier extraction (D165) are not sent and not counted; they are
+        looked up each time, as a run set aside changes them."""
+        from . import carry
 
         at, name = connections.split(model) if model else ("", "")
         earlier = bool(name) and carry.any_answered(self.root, alias, feature, dict(KEPT)[feature])
-        key = (alias, feature, reads)
+        read = {"outline": (), "reread": ("outline", "compact")}.get(feature, ("outline",))  # the runs its requests are made from
+        key = (alias, feature, reads, _mtime(*(r / "raw.jsonl" for f in read for r in self.live(alias, f))))
         if earlier or key not in self.sizes:
             cal = Calibration(store.load_blocks(self.root, alias), store.load_profile(self.root, alias))
-
-            def sized(asked, spec, leave_out=None) -> dict[str, int]:
-                """The requests as the command will send them, so that one it asks is never taken for one it need not."""
-                if not earlier:
-                    return tagger.estimate(asked, spec)
-                if leave_out is not None:
-                    from .cli import _outline_unread
-
-                    asked = leave_out(asked, _outline_unread(self.root, alias, cal, None)[0] or {})
-                held = carry.answers(self.root, cal, feature, dict(KEPT)[feature], spec, asked, model=name, connection="" if at == connections.ANTHROPIC else at)
-                return tagger.estimate(carry.left(asked, held), spec)
-
-            if feature == "tag":
-                size = sized(store.read_jsonl(paths.tags_dir(self.root, alias, prompt.PROMPT_VERSION) / "requests.jsonl", PageRequest), tagger.TAG_SPEC), TAG_TOKENS
-            else:
-                if feature == "reread":  # what the stored terse lines would be read again by
-                    from . import compact, reread
-
-                    made, _ = compact.stored(self.root, cal)
-                    asked = reread.build_requests(cal, made) if made is not None else ()
-                    size = sized(asked, reread.spec(), reread.leave_out), reread.DEFAULT_MAX_TOKENS
-                else:
-                    kind = importlib.import_module({"fixes": ".modelfixes", "depicts": ".modeldepicts", "parts": ".modelparts", "ties": ".modelties", "sort": ".sorting", "compact": ".compact"}[feature], __package__)
-                    asked = kind.build_requests(cal, root=self.root) if feature in LACKS else kind.build_requests(cal)  # its OCR and pictures are read from the book's folder
-                    size = sized(asked, kind.spec(), None if feature in LACKS else getattr(kind, "leave_out", modelparts.leave_out)), kind.DEFAULT_MAX_TOKENS
+            made = modeltasks.plan(self.root, cal, feature)
+            asked = modeltasks.ask(self.root, cal, made, name, "" if at == connections.ANTHROPIC else at)
+            size = asked.size, TAG_TOKENS if feature == "tag" else made.max_tokens
             if earlier:
                 return size
             self.sizes[key] = size
@@ -1897,15 +1873,15 @@ class Service:
             if self.stopped(book, "outline", reads):  # asked before any money is put aside
                 book.waits = False
                 return []
-            cal = Calibration(store.load_blocks(self.root, book.alias), store.load_profile(self.root, book.alias))
-            usd = self.purse.at_most(model, tagger.estimate([outline.build_request(cal, (), ())], spec), OUTLINE_TOKENS)
+            size, cap = self._size(book.alias, "outline", reads, model)
+            usd = self.purse.at_most(model, size, cap)
             why = self.purse.why_not(book.alias, model, usd)
             if why:
                 book.notes.append(f"no outline: {why}")
                 return []
             ident = f"{ident}/{1 + sum(i.startswith(ident + '/') for i in self.purse.rows())}"
             self.purse.reserve(ident, book.alias, "outline", model, usd)
-            if not self.do(book, "outline", [*command, "--max-tokens", str(OUTLINE_TOKENS), "--yes-spend"], reads, halts=False):
+            if not self.do(book, "outline", [*command, "--max-tokens", str(cap), "--yes-spend"], reads, halts=False):
                 # A refusal sends nothing. A crash may have come after the batch went out, so its money stays counted.
                 if not batch.exists() and self._failed(book.alias).get("outline", {}).get("refused"):
                     self.purse.release(ident)
@@ -2062,9 +2038,6 @@ class Service:
 
 ASKS_A_MODEL = tuple(f"{feature}{end}" for feature in FEATURES for end in ("", "-collect"))
 """The stages that are given the settings' API key."""
-
-OUTLINE_TOKENS = 8000
-"""Output cap of the outline request, as the command's own."""
 
 
 @contextmanager

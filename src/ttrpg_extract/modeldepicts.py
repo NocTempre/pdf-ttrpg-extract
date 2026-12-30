@@ -580,7 +580,7 @@ def stored(root: Path, cal: Calibration) -> tuple[tuple[Depicted, ...] | None, s
 
 
 def bound(root: Path):
-    """This module as `cli._locate` takes a kind of request, reading the
+    """This module as `modeltasks.plan` takes a kind of request, reading the
     crops and the OCR under `root`, and the crops from there when sent."""
     from types import SimpleNamespace
 

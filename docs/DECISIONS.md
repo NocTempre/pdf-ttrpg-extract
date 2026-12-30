@@ -2591,3 +2591,14 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - Rejected: moving the sending and collecting of runs here too. It is the next change, if any, and this one is easier to read without it.
 - Not checked: no real book was built, and the page was not looked at in a browser. A book with two outlines, refused before, now builds by the newer one, so its next build can differ from one made by a named run.
 - Cost: no model call.
+
+## 2026-12-30 — D172: A model task has one path, and its price is made from the requests it sends
+
+- Problem: `cli.py` held the same steps three times (`tag`, `outline`, and the rest), and the service built each task's requests again in its own way to price them. The two did not agree: the service priced a sorting with the passages the outline leaves unread, which are not sent, and an outline without the answers of an earlier extraction, which are not paid for.
+- Ruling (owner, 2026-12-30, to start it): `modeltasks.py` plans, prices, sends and collects every task. The command and the service make the same `Asked`, so the money put aside is the most the sent requests can cost. What differs between tasks is a row of `TASKS`.
+- What a book leaves unread is read in `outline.left_unread`, which the service took from `cli.py` before.
+- Changed on the way: the money put aside is lower where the outline leaves passages out, and priced again when another outline is in use. `tag` now records its output cap like the others, and a collect with no `--max-tokens` uses the cap the batch was sent with; for a model asked in turns that is the cap of each request. A command names the reason in the same words for each task.
+- Kept as it was: only `outline` refuses to collect a batch made from another extraction. Its answer is then paid for and not stored, against D129; the others store theirs.
+- Rejected: collecting in the service itself without the command. The command is what keeps a stage's log and can be stopped.
+- Not checked: nothing was sent to a real model, and no real book was priced.
+- Cost: no model call.

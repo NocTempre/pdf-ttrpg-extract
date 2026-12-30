@@ -316,7 +316,7 @@ def render_local(cal: Calibration, requests: Sequence[PageRequest]) -> str:
 
 
 def bound(made: compact.Compaction):
-    """This module as `cli._locate` takes a kind of request, for a second reading of `made`."""
+    """This module as `modeltasks.plan` takes a kind of request, for a second reading of `made`."""
     from types import SimpleNamespace
 
     return SimpleNamespace(

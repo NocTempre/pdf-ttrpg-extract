@@ -577,7 +577,7 @@ def spec(chosen: AudienceList = TRIALLED):
 
 
 def bound(chosen: AudienceList):
-    """This module as `cli._locate` takes a kind of request, for a run made with `chosen`."""
+    """This module as `modeltasks.plan` takes a kind of request, for a run made with `chosen`."""
     from types import SimpleNamespace
 
     return SimpleNamespace(

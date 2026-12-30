@@ -794,7 +794,7 @@ def stored(root: Path, cal: Calibration) -> tuple[tuple[FixesPage, ...] | None, 
 
 
 def bound(root: Path):
-    """This module as `cli._locate` takes a kind of request, reading what lies
+    """This module as `modeltasks.plan` takes a kind of request, reading what lies
     beside the extraction under `root` and the page images from there when sent."""
     from types import SimpleNamespace
 

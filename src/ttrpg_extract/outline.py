@@ -43,10 +43,11 @@ import json
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 from pydantic import ValidationError
 
-from . import prompt, textnorm
+from . import prompt, runs, textnorm
 from .calibration import Calibration
 from .models import (
     BBox,
@@ -455,3 +456,38 @@ def render_summary(cal: Calibration, outline: BookOutline) -> str:
             f"{kind:<10}{len(mine)} part(s), {blocks} block(s), {letters} letters; whole pages {page_ranges(whole.get(kind, ()))}"
         )
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# The stored run a book goes by
+# --------------------------------------------------------------------------
+
+
+def left_unread(root: Path, cal: Calibration, name: str | None = None) -> tuple[dict[str, str] | None, str]:
+    """What the book's collected outline leaves unread (block id -> why), and
+    the name of the run it was read from: the one named, or the newest that
+    can be used (D171). None with the reason when there is none."""
+    found = {r.name.split("/", 1)[1]: r for r in runs.every(root, cal, "outline") if r.name.split("/")[0] == PROMPT_VERSION}
+    if name is not None:
+        if name not in found or found[name].why:
+            return None, f"no collected outline run named {name} for this extraction"
+        found = {name: found[name]}
+    usable = runs.newest(tuple(found.values()))
+    if not usable:
+        return None, "no outline is collected for this extraction: nothing is left unread by kind"
+    failed = ""
+    for run in usable:
+        at = run.home.name
+        raw = next((r for r in run.raws if run.requests and r.request_id == run.requests[0].request_id), None)
+        result = verify(run.requests[0], raw) if raw is not None else None
+        if result is None or result.error:
+            why = "holds no response" if result is None else f"came back with an error ({result.error})"
+            failed = failed or f"outline run {at} {why}: nothing is left unread by kind"
+            continue
+        left = unread(parts(cal, result), run.batch.get("skipped_pages", ()))
+        # Pages the profile rules unread where the outline did not find the part: an outline's own kind stands.
+        for block in cal.flow:
+            if block.page in cal.unread_pages:
+                left.setdefault(block.id, cal.unread_pages[block.page])
+        return left, at
+    return None, failed

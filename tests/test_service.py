@@ -238,7 +238,7 @@ def test_a_batch_is_reserved_at_its_most_waited_for_and_settled_at_its_cost(plac
     (book,) = s.once()
     assert book.state == "a batch is out: outline" and "source" not in stages(c)
     reserved = s.purse.held()
-    assert reserved > service.OUTLINE_TOKENS * 5.0 / 1e6
+    assert reserved > outline.DEFAULT_MAX_TOKENS * 5.0 / 1e6
     assert s.once()[0].state == "a batch is out: outline"
     c.ended = True
     assert s.once()[0].state == "done" and stages(c).count("outline") == 1

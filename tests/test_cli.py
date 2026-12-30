@@ -319,7 +319,7 @@ def test_tag_passes_effort_to_the_tagger_and_records_it(data, capsys, monkeypatc
     assert len(sha) == 64 and sha == store.jsonl_digest(
         store.read_jsonl(paths.tags_dir(root, "synth", prompt.PROMPT_VERSION) / "requests.jsonl", PageRequest)
     )
-    assert batch == {"batch_id": "batch-synthetic", "model": "some-model", "effort": effort, "requests": 1, "extraction": store.load_blocks(root, "synth").extraction_id}
+    assert batch == {"batch_id": "batch-synthetic", "model": "some-model", "effort": effort, "max_tokens": 16000, "requests": 1, "extraction": store.load_blocks(root, "synth").extraction_id}
 
 
 def test_tag_refuses_an_effort_the_api_does_not_name(data, capsys):

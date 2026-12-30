@@ -21,7 +21,7 @@ from typing import Sequence
 from . import canon as canon_mod
 from pydantic import ValidationError
 
-from . import paths, store, stream, textnorm
+from . import outline, paths, store, stream, textnorm
 from .calibration import Calibration, CoherenceError
 from .models import PageRequest, RawTagResult
 
@@ -151,7 +151,7 @@ def _parts_runs(root: Path, book: str, cal: Calibration) -> tuple[list, list[str
         found.append(modelparts.Run(model if name == model else f"{name} ({model})", requests, modelparts.verify_all(requests, raws)))
         shown = {b.id for r in requests for b in r.blocks}
         read_pages = {r.page for r in requests}
-        unread = (_outline_unread(root, book, cal, batch["outline"])[0] if batch.get("outline") else None) or {}
+        unread = (outline.left_unread(root, cal, batch["outline"])[0] if batch.get("outline") else None) or {}
         missed = [
             b
             for b in cal.flow
@@ -165,44 +165,12 @@ def _parts_runs(root: Path, book: str, cal: Calibration) -> tuple[list, list[str
     return found, notes
 
 
-def _outline_unread(root: Path, book: str, cal: Calibration, name: str | None) -> tuple[dict[str, str] | None, str]:
-    """What the book's collected outline leaves unread (block id -> why), and
-    the name of the run it was read from: the one named, or the newest that
-    can be used (D171). None with the reason when there is none."""
-    from . import outline, runs
-
-    found = {r.name.split("/", 1)[1]: r for r in runs.every(root, cal, "outline") if r.name.split("/")[0] == outline.PROMPT_VERSION}
-    if name is not None:
-        if name not in found or found[name].why:
-            return None, f"no collected outline run named {name} for this extraction"
-        found = {name: found[name]}
-    usable = runs.newest(tuple(found.values()))
-    if not usable:
-        return None, "no outline is collected for this extraction: nothing is left unread by kind"
-    failed = ""
-    for run in usable:
-        at = run.home.name
-        raw = next((r for r in run.raws if run.requests and r.request_id == run.requests[0].request_id), None)
-        result = outline.verify(run.requests[0], raw) if raw is not None else None
-        if result is None or result.error:
-            why = "holds no response" if result is None else f"came back with an error ({result.error})"
-            failed = failed or f"outline run {at} {why}: nothing is left unread by kind"
-            continue
-        left = outline.unread(outline.parts(cal, result), run.batch.get("skipped_pages", ()))
-        # Pages the profile rules unread where the outline did not find the part: an outline's own kind stands.
-        for block in cal.flow:
-            if block.page in cal.unread_pages:
-                left.setdefault(block.id, cal.unread_pages[block.page])
-        return left, at
-    return None, failed
-
-
 def _left_unread(root: Path, book: str, cal: Calibration, name: str | None = None) -> tuple[dict[str, str] | None, str, str]:
     """(what is left unread, the outline run it goes by or 'none', the line
     that says so): by the book's outline, and where none can be used by the
     pages the profile rules unread alone (D170). None, with why, when a run
     was named and cannot be used."""
-    unread, note = _outline_unread(root, book, cal, name)
+    unread, note = outline.left_unread(root, cal, name)
     if unread is not None:
         return unread, note, f"unread      by outline run {note}: {len(unread)} block(s)"
     if name is not None:
@@ -449,7 +417,7 @@ def cmd_compare(args: argparse.Namespace, root: Path) -> int:
 
 
 def cmd_requests(args: argparse.Namespace, root: Path) -> int:
-    from . import prompt, tagger
+    from . import modeltasks, prompt, tagger
 
     cal = _calibration(root, args.book)
     pages: set[int] = set(_parse_pages(args.pages) or ())
@@ -466,140 +434,81 @@ def cmd_requests(args: argparse.Namespace, root: Path) -> int:
     if _held_back(cal, requests):
         return EXIT_REFUSED
     path = _requests_path(root, args.book, prompt.PROMPT_VERSION)
-    _put_by_stale(root, cal, "tag", path.parent)
+    if modeltasks.put_by_stale(root, cal, modeltasks.TASKS["tag"], path.parent):
+        _say(PUT_BY)
     store.write_jsonl(path, requests)
     _say(f"{len(requests)} request(s) for {args.book} at prompt {prompt.PROMPT_VERSION}")
     _say(json.dumps(tagger.estimate(requests), indent=1, sort_keys=True))
     return EXIT_OK
 
 
-def _put_by_stale(root: Path, cal: Calibration, feature: str, home: Path) -> None:
-    """Move a run answered on another extraction to the stored runs, before
-    this extraction's is written in its place: its answers were paid for, and
-    those to the same questions are used again (D165)."""
-    from . import runs
-
-    files = [home / name for name in ("batch.json", "requests.jsonl", "raw.jsonl")]
-    if not all(f.exists() for f in files):
-        return
-    named = store.read_json(files[0]).get("extraction")  # type: ignore[union-attr]
-    if named == cal.book.extraction_id or not named and not runs.blocks_differ(cal.by_id, store.read_jsonl(files[1], PageRequest)):
-        return
-    runs.put_by(root, cal.book.book, feature, home, paths.book_dir(root, cal.book.book))
-    _say("stored    the run that was here answered another extraction; it is with the stored runs now")
+PUT_BY = "stored    the run that was here answered another extraction; it is with the stored runs now"
 
 
-def _carried(args: argparse.Namespace, root: Path, cal: Calibration, feature: str, folder: str, spec, requests):
-    """The answers of earlier runs that these requests can take, and the requests left to ask (`carry.answers`)."""
-    from . import carry
+def _collected(args: argparse.Namespace, root: Path, name: str, home: Path, spec, max_tokens: int, extraction: str | None = None):
+    """The answers of a task's batch, stored, with what it spent said
+    (`modeltasks.collect`), or None, with why, while there are none."""
+    from . import connections, modeltasks
 
-    held = carry.answers(root, cal, feature, folder, spec, requests, model=args.model, connection=args.connection or "", effort=args.effort) if args.model else ()
-    if held:
-        _say(f"carried   {len(held)} of {len(requests)} request(s) read as ones already answered on another extraction: their answers are used and they are not sent")
-    return held, carry.left(requests, held)
-
-
-def _submit(worker, home: Path, held, asked) -> tuple[str, dict]:
-    """(the batch's id, what its record says of answers carried), with the
-    rest sent. A run with nothing to send is collected at once, like one that
-    is asked in turns."""
-    from . import carry
-
-    (home / carry.CARRIED).unlink(missing_ok=True)
-    if held:
-        store.write_jsonl(home / carry.CARRIED, held)
-    if asked or not held:
-        return worker.submit(asked), {"carried": len(held)} if held else {}
-    (home / "answers.jsonl").unlink(missing_ok=True)
-    return f"turns-carried-{store.jsonl_digest(held)[:12]}", {"carried": len(held)}
-
-
-def _collect(worker, home: Path, batch_id: str, requests, args: argparse.Namespace):
-    """(every answer of a run in request order, the tokens it used), or None while the batch is out."""
-    from . import carry
-
-    held = carry.held(home)
-    asked = carry.left(requests, held)
-    if held and not asked:
-        return held, {"input_tokens": 0, "output_tokens": 0}
-    if not _how_far(worker, batch_id, asked, args).ended:
+    try:
+        batch, requests = modeltasks.out(home, modeltasks.TASKS[name], extraction)
+    except modeltasks.Refused as why:
+        _say(str(why))
         return None
-    # Passing the requests gives request order and an error row for any page the batch never answered.
-    raws = worker.collect(batch_id, asked)
-    return carry.merged(requests, held, raws), getattr(worker, "last_usage", None)
+    worker = connections.worker(args.connection, args.model, home=home, spec=spec, max_tokens=args.max_tokens or batch.get("max_tokens") or max_tokens, effort=args.effort)
+    got = modeltasks.collect(home, batch, requests, worker, args.minutes)
+    if got.status:
+        _say(got.status)
+    if got.raws is None:
+        return None
+    if got.usage:
+        _say("tokens    " + ", ".join(f"{n} {name}" for name, n in sorted(got.usage.items())))
+    return got
 
 
-def _how_far(worker, batch_id: str, requests, args: argparse.Namespace):
-    """How far a batch is. A model that answers at once is asked for a while first (D127)."""
-    away = ""
-    if hasattr(worker, "work"):
-        away = worker.work(requests, args.minutes * 60)
-        status = worker.progress(requests)
-    else:
-        status = worker.status(batch_id)
-    _say(f"batch {batch_id}: {status}" + (f"; it waits: {away}" if away and not status.ended else ""))
-    return status
+def _send(args: argparse.Namespace, root: Path, cal: Calibration, plan, home: Path) -> int:
+    """Say what a plan would send, and send it when the spend is confirmed."""
+    from . import connections, modeltasks, tagger
+
+    name, cap = plan.task.name, args.max_tokens or plan.max_tokens
+    asked = modeltasks.ask(root, cal, plan, args.model, args.connection or "", args.effort)
+    if asked.held:
+        _say(f"carried   {len(asked.held)} of {len(plan.requests)} request(s) read as ones already answered on another extraction: their answers are used and they are not sent")
+    _say(json.dumps(asked.size, indent=1, sort_keys=True))
+    if not plan.requests or _held_back(cal, plan.requests):
+        return EXIT_REFUSED
+    tagger.check_images(plan.requests, plan.spec)  # a page image that cannot be sent refuses the run before anything is written
+    if not args.model or not args.yes_spend:
+        _say(f"this would send {len(asked.left)} {plan.task.unit} of book text to {args.model or 'a model; name it with --model'}; pass --yes-spend to submit")
+        return EXIT_REFUSED
+    worker = connections.worker(args.connection, args.model, home=home, spec=plan.spec, max_tokens=cap, effort=args.effort)
+    pictures = sum(r.image is not None for r in plan.requests)
+    if pictures and not getattr(getattr(worker, "worker", worker), "takes_images", True):
+        _say(f"REFUSED: {pictures} request(s) carry the page's picture and this connection is not given pictures; nothing was written or sent")
+        return EXIT_REFUSED
+    if modeltasks.put_by_stale(root, cal, plan.task, home):
+        _say(PUT_BY)
+    try:
+        ident = modeltasks.send(cal, asked, worker, home, cap, args.force)
+    except modeltasks.Refused as why:
+        _say(str(why))
+        return EXIT_REFUSED
+    _say(f"submitted batch {ident}; run {name} --collect with the same model{'' if name == 'tag' else ' and run name'} when it has ended")
+    return EXIT_OK
 
 
 def cmd_tag(args: argparse.Namespace, root: Path) -> int:
-    from . import connections, prompt, tagger
+    from . import modeltasks, tagger
 
-    version = prompt.PROMPT_VERSION
-    requests = store.read_jsonl(_requests_path(root, args.book, version), PageRequest)
-    batch_file = _batch_path(root, args.book, version)
-    worker = connections.worker(args.connection, args.model, home=batch_file.parent, spec=tagger.TAG_SPEC, max_tokens=args.max_tokens or tagger.DEFAULT_MAX_TOKENS, effort=args.effort)
-
+    home = _requests_path(root, args.book, tagger.TAG_SPEC.version).parent
     if args.collect:
-        if not batch_file.exists():
-            _say("no submitted batch to collect")
-            return EXIT_REFUSED
-        why = _answers_other_requests(root, args.book, version, requests, collected=False)
-        if why:
-            _say(f"REFUSED: {why}; nothing was stored. Submit these requests with tag --force.")
-            return EXIT_REFUSED
-        batch_id = store.read_json(batch_file)["batch_id"]
-        got = _collect(worker, batch_file.parent, batch_id, requests, args)
+        got = _collected(args, root, "tag", home, tagger.TAG_SPEC, tagger.DEFAULT_MAX_TOKENS)
         if got is None:
             return EXIT_REFUSED
-        raws, used = got
-        store.write_jsonl(_raw_path(root, args.book, version), raws)
-        batch = store.read_json(batch_file)
-        if batch.get("requests_sha"):
-            batch = {**batch, "collected_sha": batch["requests_sha"]}
-        if used:
-            batch = {**batch, "usage": used}  # what the batch spent is kept with the batch, not only said
-            _say("tokens    " + ", ".join(f"{n} {name}" for name, n in sorted(used.items())))
-        store.write_json(batch_file, batch)
-        _say(f"stored {len(raws)} response(s), {sum(1 for r in raws if r.error)} with errors")
+        _say(f"stored {len(got.raws)} response(s), {sum(1 for r in got.raws if r.error)} with errors")
         return EXIT_OK
-
     cal = _calibration(root, args.book)
-    held, asked = _carried(args, root, cal, "tag", "tags", tagger.TAG_SPEC, requests)
-    _say(json.dumps(tagger.estimate(asked), indent=1, sort_keys=True))
-    if not args.yes_spend:
-        _say(f"this would send {len(asked)} page(s) of book text to {args.model}; pass --yes-spend to submit")
-        return EXIT_REFUSED
-    if batch_file.exists() and not args.force:
-        _say("a batch is already submitted for this prompt version; collect it, or pass --force to submit again")
-        return EXIT_REFUSED
-    if _held_back(cal, requests):
-        return EXIT_REFUSED
-    batch_id, note = _submit(worker, batch_file.parent, held, asked)
-    store.write_json(
-        batch_file,
-        {
-            "batch_id": batch_id,
-            "model": args.model,
-            **({"connection": args.connection} if args.connection else {}),
-            "effort": args.effort,
-            "requests": len(requests),
-            "requests_sha": store.jsonl_digest(requests),
-            "extraction": cal.book.extraction_id,
-            **note,
-        },
-    )
-    _say(f"submitted batch {batch_id}; run tag --collect when it has ended")
-    return EXIT_OK
+    return _send(args, root, cal, modeltasks.plan(root, cal, "tag"), home)
 
 
 def _local_run_refusal(home: Path, extraction: str) -> str | None:
@@ -830,15 +739,11 @@ def cmd_train_export(args: argparse.Namespace, root: Path) -> int:
 
 
 def cmd_parts(args: argparse.Namespace, root: Path) -> int:
-    from . import modelparts
-
-    return _locate(args, root, modelparts, paths.parts_dir, "parts", "rule-parts", "rule parts")
+    return _locate(args, root, "parts")
 
 
 def cmd_ties(args: argparse.Namespace, root: Path) -> int:
-    from . import modelties
-
-    return _locate(args, root, modelties, paths.ties_dir, "ties", "tie", "ties")
+    return _locate(args, root, "ties")
 
 
 def cmd_fixes(args: argparse.Namespace, root: Path) -> int:
@@ -846,10 +751,7 @@ def cmd_fixes(args: argparse.Namespace, root: Path) -> int:
     blocks, its OCR lines, its picture and the book's own words, and the
     repairs a model proposes there, checked. Corrections cover every block,
     so the outline's unread parts are read too. Nothing is written to a profile."""
-    from . import modelfixes
-
-    args.read_all = True
-    return _locate(args, root, modelfixes.bound(root), paths.fixes_dir, "fixes", "corrections", "the LLM corrections")
+    return _locate(args, root, "fixes")
 
 
 def cmd_depicts(args: argparse.Namespace, root: Path) -> int:
@@ -857,16 +759,11 @@ def cmd_depicts(args: argparse.Namespace, root: Path) -> int:
     crop and its captions, and the kinds and subject words a model gives,
     checked for their form. A picture is no passage the outline leaves
     unread, so every one is read."""
-    from . import modeldepicts
-
-    args.read_all = True
-    return _locate(args, root, modeldepicts.bound(root), paths.depicts_dir, "depicts", "picture", "what the pictures show", unit="picture(s)")
+    return _locate(args, root, "depicts")
 
 
 def cmd_sort(args: argparse.Namespace, root: Path) -> int:
-    from . import sorting
-
-    return _locate(args, root, sorting, paths.sort_dir, "sort", "sorting", "kinds")
+    return _locate(args, root, "sort")
 
 
 def _asked_recipe(args: argparse.Namespace):
@@ -1171,14 +1068,12 @@ def cmd_audience(args: argparse.Namespace, root: Path) -> int:
     chosen = _audience_list(args.list)
     if chosen is None:
         return EXIT_REFUSED
-    return _locate(args, root, audience.bound(chosen), paths.audience_dir, "audience", "audience", "audiences", unit="run(s) of sections")
+    return _locate(args, root, "audience", audience.bound(chosen))
 
 
 def cmd_compact(args: argparse.Namespace, root: Path) -> int:
     """Ask a model for each section's terse lines (D148), or collect them."""
-    from . import compact
-
-    return _locate(args, root, compact, paths.compact_dir, "compact", "compaction", "the terse lines of each section", unit="run(s) of sections")
+    return _locate(args, root, "compact")
 
 
 def cmd_reread(args: argparse.Namespace, root: Path) -> int:
@@ -1186,13 +1081,13 @@ def cmd_reread(args: argparse.Namespace, root: Path) -> int:
     from . import compact, reread
 
     if args.collect:
-        return _locate(args, root, reread.bound(compact.Compaction("", {})), paths.reread_dir, "reread", "second reading", "what the terse lines lose", unit="run(s) of sections")
+        return _locate(args, root, "reread", reread.bound(compact.Compaction("", {})))
     made, why = compact.stored(root, _calibration(root, args.book))
     if made is None:
         _say(f"REFUSED: {args.book}: {why}; nothing was sent")
         return EXIT_REFUSED
     _say(f"reading   compaction run {made.run}")
-    return _locate(args, root, reread.bound(made), paths.reread_dir, "reread", "second reading", "what the terse lines lose", unit="run(s) of sections")
+    return _locate(args, root, "reread", reread.bound(made))
 
 
 def _audience_list(name: str):
@@ -1241,205 +1136,88 @@ def cmd_audience_compare(args: argparse.Namespace, root: Path) -> int:
     return EXIT_OK
 
 
-def _locate(args: argparse.Namespace, root: Path, kind, home_dir, command: str, noun: str, what: str, unit: str = "page(s)") -> int:
-    """A blind locating request (`modelparts`, `modelties`, `audience`):
-    sized, held back, submitted, or collected. `kind` is the module that
-    owns the request; each kind keeps its runs in its own directory. A kind
-    that has its own way of leaving blocks out (`leave_out`) or of saying
-    what its requests hold (`render_local`) is asked for it."""
-    from . import connections, modelparts, tagger
+def _locate(args: argparse.Namespace, root: Path, name: str, kind=None) -> int:
+    """A task that reads passages (`modeltasks.TASKS`): planned, sized and
+    sent, or collected. `kind` is what owns the request when it is not the
+    task's own module as it stands."""
+    from . import modeltasks
 
-    if args.max_tokens is None:
-        args.max_tokens = kind.DEFAULT_MAX_TOKENS
-    spec = kind.spec()
-    home = home_dir(root, args.book, spec.version, args.run or args.model)
-    requests_file, batch_file, raw_file = home / "requests.jsonl", home / "batch.json", home / "raw.jsonl"
-    worker = connections.worker(args.connection, args.model, home=home, spec=spec, max_tokens=args.max_tokens, effort=args.effort)
-
+    task = modeltasks.TASKS[name]
     if args.collect:
-        if not batch_file.exists():
-            _say(f"no submitted {noun} batch to collect for this model")
-            return EXIT_REFUSED
-        batch = store.read_json(batch_file)
-        requests = store.read_jsonl(requests_file, PageRequest)
-        if batch.get("requests_sha") != store.jsonl_digest(requests):
-            _say("REFUSED: the requests file changed after the batch was submitted; nothing was stored")
-            return EXIT_REFUSED
-        got = _collect(worker, home, batch["batch_id"], requests, args)
+        kind = kind or task.kind(root, None)
+        spec = kind.spec()
+        got = _collected(args, root, name, task.home(root, args.book, spec.version, args.run or args.model), spec, kind.DEFAULT_MAX_TOKENS)
         if got is None:
             return EXIT_REFUSED
-        raws, used = got
-        store.write_jsonl(raw_file, raws)
-        store.write_json(batch_file, {**batch, "collected_sha": batch["requests_sha"], **({"usage": used} if used else {})})
-        if used:
-            _say("tokens    " + ", ".join(f"{n} {name}" for name, n in sorted(used.items())))
-        verified = kind.verify_all(requests, raws)
+        verified = kind.verify_all(got.requests, got.raws)
         _say(kind.render_summary(verified))
         if hasattr(kind, "packing"):
-            _say(kind.render_packing(kind.packing(requests, verified)))
+            _say(kind.render_packing(kind.packing(got.requests, verified)))
             _say(kind.PACKING_NOT_CHECKED)
         return EXIT_OK
 
     cal = _calibration(root, args.book)
+    kind = kind or task.kind(root, cal)
     pages = _parse_pages(args.pages)
     only = [b.strip() for b in args.blocks.split(",") if b.strip()] if args.blocks else None
     if args.blocks_file:
         only = [*(only or ()), *(line.strip() for line in Path(args.blocks_file).read_text(encoding="utf-8").splitlines() if line.strip())]
     if not pages and not only and not args.all:
-        _say(f"name what to read for {what}: --pages, --blocks, or --all for the whole book")
+        _say(f"name what to read for {task.what}: --pages, --blocks, or --all for the whole book")
         return EXIT_REFUSED
-    requests = kind.build_requests(cal, pages, only)
-    left_unread: dict[str, int] = {}
-    outline_run = None
-    if args.read_all:
+    plan = modeltasks.plan(root, cal, name, kind=kind, pages=pages, only=only, read_all=args.read_all, outline_run=args.outline_run)
+    if args.read_all or task.whole:
         _say("unread    --read-all: every block is read, whatever the outline says")
-    else:
-        from . import outline
-
-        why, note = _outline_unread(root, args.book, cal, args.outline_run)
-        if why is None:
-            _say(f"unread    {note}")
-            if args.outline_run:
-                return EXIT_REFUSED
-            if args.all:
-                # The ruling on what a book leaves unread must not lapse because its outline is missing or out of date.
-                _say(
-                    "REFUSED: a whole-book pass goes by the book's outline and none can be used; "
-                    "run outline for this book and collect it, or pass --read-all to read every block"
-                )
-                return EXIT_REFUSED
-        else:
-            outline_run = note
-            by_reason: dict[str, list] = {}
-            for block in (b for r in requests for b in r.blocks if b.id in why):
-                by_reason.setdefault(why[block.id], []).append(block)
-            left_unread = {reason: len(blocks) for reason, blocks in sorted(by_reason.items())}
-            said = "; ".join(
-                f"{reason} {len(blocks)} block(s) on pages {outline.page_ranges(b.page for b in blocks)}"
-                for reason, blocks in sorted(by_reason.items())
+    elif plan.outline is None:
+        _say(f"unread    {plan.no_outline}")
+        if args.outline_run:
+            return EXIT_REFUSED
+        if args.all:
+            # The ruling on what a book leaves unread must not lapse because its outline is missing or out of date.
+            _say(
+                "REFUSED: a whole-book pass goes by the book's outline and none can be used; "
+                "run outline for this book and collect it, or pass --read-all to read every block"
             )
-            _say(f"unread    by outline run {note}: {said or 'no block of these requests'}")
-            requests = getattr(kind, "leave_out", modelparts.leave_out)(requests, why)
-    _say(f"{len(requests)} {noun} request(s) for {args.book} at prompt {spec.version}")
+            return EXIT_REFUSED
+    else:
+        said = "; ".join(
+            f"{reason} {len(blocks)} block(s) on pages {outline.page_ranges(b.page for b in blocks)}"
+            for reason, blocks in plan.unread.items()
+        )
+        _say(f"unread    by outline run {plan.outline}: {said or 'no block of these requests'}")
+    _say(f"{len(plan.requests)} {task.noun} request(s) for {args.book} at prompt {plan.spec.version}")
     if hasattr(kind, "render_local"):
-        _say(kind.render_local(cal, requests))
-    held, asked = _carried(args, root, cal, command, command, spec, requests)
-    _say(json.dumps(tagger.estimate(asked, spec), indent=1, sort_keys=True))
-    if not requests or _held_back(cal, requests):
-        return EXIT_REFUSED
-    tagger.check_images(requests, spec)  # a page image that cannot be sent refuses the run before anything is written
-    if any(r.image is not None for r in requests) and not getattr(getattr(worker, "worker", worker), "takes_images", True):
-        _say(f"REFUSED: {sum(r.image is not None for r in requests)} request(s) carry the page's picture and this connection is not given pictures; nothing was written or sent")
-        return EXIT_REFUSED
-    if not args.yes_spend:
-        _say(f"this would send {len(asked)} {unit} of book text to {args.model}; pass --yes-spend to submit")
-        return EXIT_REFUSED
-    _put_by_stale(root, cal, command, home)
-    if batch_file.exists() and not args.force:
-        _say(f"a {noun} batch is already submitted for this model and prompt version; collect it, or pass --force")
-        return EXIT_REFUSED
-    store.write_jsonl(requests_file, requests)
-    batch_id, note = _submit(worker, home, held, asked)
-    store.write_json(
-        batch_file,
-        {
-            "batch_id": batch_id,
-            "model": args.model,
-            **({"connection": args.connection} if args.connection else {}),
-            "effort": args.effort,
-            "max_tokens": args.max_tokens,
-            "requests": len(requests),
-            "requests_sha": store.jsonl_digest(requests),
-            "extraction": cal.book.extraction_id,
-            "outline": outline_run,
-            "left_unread": left_unread,
-            **note,
-            **getattr(kind, "batch_extra", {}),
-        },
-    )
-    _say(f"submitted batch {batch_id}; run {command} --collect with the same model and run name when it has ended")
-    return EXIT_OK
+        _say(kind.render_local(cal, plan.requests))
+    return _send(args, root, cal, plan, task.home(root, args.book, plan.spec.version, args.run or args.model))
 
 
 def cmd_outline(args: argparse.Namespace, root: Path) -> int:
-    from . import connections, outline, tagger
+    from . import modeltasks
 
-    spec = outline.spec()
     cal = _calibration(root, args.book)
-    home = paths.outline_dir(root, args.book, spec.version, args.run or args.model or "unsent")
-    requests_file, batch_file, raw_file = home / "requests.jsonl", home / "batch.json", home / "raw.jsonl"
-
+    version = outline.spec().version
+    home = paths.outline_dir(root, args.book, version, args.run or args.model or "unsent")
     if args.collect:
-        if not args.model or not batch_file.exists():
-            _say("no submitted outline batch to collect for this model")
-            return EXIT_REFUSED
-        batch = store.read_json(batch_file)
-        requests = store.read_jsonl(requests_file, PageRequest)
-        if batch.get("requests_sha") != store.jsonl_digest(requests):
-            _say("REFUSED: the request file changed after the batch was submitted; nothing was stored")
-            return EXIT_REFUSED
-        if batch.get("extraction") != cal.book.extraction_id:
-            _say("REFUSED: the outline batch was made from another extraction of this book; nothing was stored")
-            return EXIT_REFUSED
-        worker = connections.worker(args.connection, args.model, home=home, spec=spec, max_tokens=batch.get("max_tokens", args.max_tokens), effort=args.effort)
-        got = _collect(worker, home, batch["batch_id"], requests, args)
+        got = _collected(args, root, "outline", home, outline.spec(), outline.DEFAULT_MAX_TOKENS, cal.book.extraction_id)
         if got is None:
             return EXIT_REFUSED
-        raws, used = got
-        store.write_jsonl(raw_file, raws)
-        store.write_json(batch_file, {**batch, "collected_sha": batch["requests_sha"], **({"usage": used} if used else {})})
-        raw = next((r for r in raws if r.request_id == requests[0].request_id), None)
+        raw = next((r for r in got.raws if r.request_id == got.requests[0].request_id), None)
         if raw is None:
             _say("outline   error: no stored response")
             return EXIT_REFUSED
-        _say(outline.render_summary(cal, outline.verify(requests[0], raw)))
+        _say(outline.render_summary(cal, outline.verify(got.requests[0], raw)))
         return EXIT_OK
 
     saved = paths.docling_json_path(root, args.book)
     labelled = outline.labelled_index_pages(store.read_json(saved) if saved.exists() else None)
-    contents = _parse_pages(args.contents_pages) or ()
-    skipped = _parse_pages(args.skip_pages) or ()
-    request = outline.build_request(cal, contents, skipped)
-    _say(f"1 outline request for {args.book} at prompt {spec.version}")
+    plan = modeltasks.plan(root, cal, "outline", contents=_parse_pages(args.contents_pages) or (), skipped=_parse_pages(args.skip_pages) or ())
+    (request,) = plan.requests
+    _say(f"1 outline request for {args.book} at prompt {version}")
     _say(outline.render_local(cal, request, labelled))
-    _say(json.dumps(tagger.estimate([request], spec), indent=1, sort_keys=True))
     if not request.blocks:
         _say("REFUSED: the flow holds no heading; there is no outline to send")
         return EXIT_REFUSED
-    if _held_back(cal, [request]):
-        return EXIT_REFUSED
-    held, asked = _carried(args, root, cal, "outline", "outline", spec, (request,))
-    if not args.model or not args.yes_spend:
-        _say(
-            f"this would send {len(request.blocks)} heading(s) and {len(request.context_before)} block(s) of contents pages "
-            "to a model; name it with --model and pass --yes-spend to submit"
-        )
-        return EXIT_REFUSED
-    _put_by_stale(root, cal, "outline", home)
-    if batch_file.exists() and not args.force:
-        _say("an outline batch is already submitted for this model and prompt version; collect it, or pass --force")
-        return EXIT_REFUSED
-    worker = connections.worker(args.connection, args.model, home=home, spec=spec, max_tokens=args.max_tokens, effort=args.effort)
-    store.write_jsonl(requests_file, [request])
-    batch_id, note = _submit(worker, home, held, asked)
-    store.write_json(
-        batch_file,
-        {
-            "batch_id": batch_id,
-            "model": args.model,
-            **({"connection": args.connection} if args.connection else {}),
-            "effort": args.effort,
-            "max_tokens": args.max_tokens,
-            "requests": 1,
-            "requests_sha": store.jsonl_digest([request]),
-            "extraction": cal.book.extraction_id,
-            "contents_pages": list(contents),
-            "skipped_pages": list(skipped),
-            **note,
-        },
-    )
-    _say(f"submitted batch {batch_id}; run outline --collect with the same model and run name when it has ended")
-    return EXIT_OK
+    return _send(args, root, cal, plan, home)
 
 
 def cmd_build(args: argparse.Namespace, root: Path) -> int:
@@ -1633,7 +1411,7 @@ def _srd_composed(args: argparse.Namespace, root: Path, cal: Calibration):
     unread: dict[str, str] | None = None
     name, kept = f"{args.book}-srd-all", "everything kept"
     if args.leave_unread:
-        unread, note = _outline_unread(root, args.book, cal, args.outline_run)
+        unread, note = outline.left_unread(root, cal, args.outline_run)
         if unread is None:
             _say(f"REFUSED: --leave-unread goes by the book's outline; {note}; nothing was written")
             return EXIT_REFUSED
@@ -2227,7 +2005,7 @@ def cmd_navigation(args: argparse.Namespace, root: Path) -> int:
         _say(f"REFUSED: {args.book} has no extraction and profile")
         return EXIT_REFUSED
     cal = _calibration(root, args.book)
-    unread, note = _outline_unread(root, args.book, cal, args.outline_run)
+    unread, note = outline.left_unread(root, cal, args.outline_run)
     held = paths.stream_dir(root, args.book)
     made = navigation.make(cal, held if (held / "document.json").is_file() else None, unread)
     made["outline"] = note if unread is not None else None
@@ -2511,7 +2289,7 @@ def cmd_tags(args: argparse.Namespace, root: Path) -> int:
     what each run was shown, and the projection of section tags onto today's
     sections. Asks no model; the console gets counts."""
     cal = _calibration(root, args.book)
-    unread, note = _outline_unread(root, args.book, cal, args.outline_run)
+    unread, note = outline.left_unread(root, cal, args.outline_run)
     if unread is None and args.outline_run is not None:
         _say(f"REFUSED: {note}; nothing was written")
         return EXIT_REFUSED
@@ -2640,7 +2418,7 @@ def cmd_srd_ask(args: argparse.Namespace, root: Path) -> int:
         if readings is None:
             _say(f"REFUSED: {why}; nothing was written")
             return EXIT_REFUSED
-        unread, note = _outline_unread(root, args.book, cal, None)
+        unread, note = outline.left_unread(root, cal, None)
         _say("unread      " + (f"by outline run {note}" if unread is not None else f"nothing left unread: {note}"))
         comp = srd.compose(cal, unread, srdcut.cut(cal, readings).cut)
         bare = srdcut.bare_headings(cal, comp)
@@ -3228,7 +3006,7 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--contents-pages", help="pdf pages of the book's own contents page, e.g. 5-7; their text goes beside the headings")
     sp.add_argument("--skip-pages", help="pdf pages whose headings stay out of the request, e.g. 1-6")
     sp.add_argument("--run", help="a name for this run's directory; the default is the model's name")
-    sp.add_argument("--max-tokens", type=int, default=8000, help="output cap of the request")
+    sp.add_argument("--max-tokens", type=int, default=None, help="output cap of the request")
     sp.add_argument(
         "--effort",
         choices=("low", "medium", "high", "xhigh", "max"),
