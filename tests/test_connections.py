@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from test_service import Commands, make, place, put  # noqa: F401
+from test_service import Commands, leave, make, place, put  # noqa: F401
 from test_tagger import completion, requests_for
 from ttrpg_extract import cli, connections, panel, paths, service, store, tagger
 from ttrpg_extract.connections import Connection, ConnectionsError, Turns, made_from
@@ -373,9 +373,8 @@ def turning(place, ends, **settings):  # noqa: F811
         if code == service.EXIT_OK:
             (home / "raw.jsonl").write_text("")
         s.turn_until = min(s.turn_until, 1.0) if line.startswith("batch") else s.turn_until  # the slice is used up
-        log = s._log(book, stage)
-        log.parent.mkdir(parents=True, exist_ok=True)
-        log.write_text(line, encoding="utf-8")
+        batch, _, waits = line.partition("; it waits: ")
+        leave(s._log(book, stage), code, line, progress=batch.partition(": ")[2] if line.startswith("batch") else "", waits=waits)
         return code
 
     s.run = run

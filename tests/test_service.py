@@ -6,7 +6,7 @@ import os
 import pytest
 from synth import PAGE_H, PAGE_W, BookBuilder, profile_for
 
-from ttrpg_extract import extract, naming, ocr, outline, paths, service, store, stream
+from ttrpg_extract import builds, extract, naming, ocr, outcomes, outline, paths, service, store, stream
 from ttrpg_extract.models import PageRequest
 
 MODEL = "some-model"
@@ -28,6 +28,14 @@ def answered(root, home, book, raw="", **more):
     store.write_json(home / "batch.json", {**batch, "collected_sha": store.jsonl_digest(store.read_jsonl(home / "requests.jsonl", PageRequest)), **more})
 
 
+def leave(log, code, line, progress="", waits="", begun=0):
+    """What a command leaves: its printed line, and the record beside it (`outcomes`)."""
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(line, encoding="utf-8")
+    ended = outcomes.OUT if progress else {0: outcomes.OK, 2: outcomes.REFUSED, 3: outcomes.GATE}.get(code, outcomes.BROKE)
+    outcomes.write(log, outcomes.Outcome(ended, line if ended != outcomes.BROKE else "", progress, waits, begun))
+
+
 class Commands:
     """Stands in for the command line: each stage writes what the real one
     writes, and fails when told to."""
@@ -44,12 +52,12 @@ class Commands:
         log.parent.mkdir(parents=True, exist_ok=True)
         if stage in self.fail:
             code, line = self.fail[stage]
-            log.write_text(line, encoding="utf-8")
+            leave(log, code, line)
             return code
-        log.write_text("fine", encoding="utf-8")
+        leave(log, 0, "fine")
         getattr(self, "_" + stage.replace("-", "_"))(book)
         if stage == "outline-collect" and not self.ended:
-            log.write_text("batch b1: in_progress", encoding="utf-8")
+            leave(log, 2, "batch b1: in_progress", progress="in_progress")
             return service.EXIT_REFUSED
         return service.EXIT_OK
 
@@ -131,7 +139,7 @@ def test_a_pdf_put_in_the_folder_goes_all_the_way_and_is_left_alone_after(place)
     s, c = make(place)
     (book,) = s.once()
     assert book.alias == "the-book-of-vorls-v2" and book.state == "done" and not book.needs_you
-    assert stages(c) == ["extract", "profile", "stream", "ocr", "source", "abbreviations", "navigation", "readings"]
+    assert stages(c) == ["extract", "profile", "stream", "ocr", "source", "readings", "abbreviations", "navigation"]
     c.calls.clear()
     assert [b.state for b in s.once()] == ["done"] and c.calls == []
     again, c2 = make(place)  # a service started anew knows what is on disk
@@ -251,7 +259,7 @@ def test_the_limit_holds_over_every_book_and_a_raised_one_is_used(place):
     s, c = make(place, limit_usd=0.06, **PRICED)  # room for one request at its most, about $0.04
     s.once()
     assert stages(c).count("outline") == 1 and s.purse.held() <= 0.06
-    assert stages(c, "two")[-1] == "readings" and "outline" not in stages(c, "two")
+    assert stages(c, "two")[-1] == "navigation" and "outline" not in stages(c, "two")
     more, c2 = make(place, commands=c, limit_usd=1.0, **PRICED)
     c.calls.clear()
     more.once()
@@ -336,7 +344,7 @@ def test_every_stage_is_a_command_the_parser_knows(place):
     s.once()
     c.ended = True
     s.once()
-    assert seen == ["extract", "profile", "stream", "ocr", "outline", "outline", "source", "abbreviations", "navigation", "readings"]
+    assert seen == ["extract", "profile", "stream", "ocr", "outline", "outline", "source", "readings", "abbreviations", "navigation"]
 
 
 def test_a_book_made_before_the_service_came_is_known_by_its_file_and_not_made_again(place, monkeypatch):
@@ -351,7 +359,7 @@ def test_a_book_made_before_the_service_came_is_known_by_its_file_and_not_made_a
     put(place, "Other.pdf", b"%PDF other")
     books = {b.pdf.name: b.alias for b in s.once()}
     assert books == {"Vorls.pdf": "vv", "Other.pdf": "other"}
-    assert stages(c, "vv") == ["stream", "ocr", "source", "abbreviations", "navigation", "readings"] and "extract" in stages(c, "other")
+    assert stages(c, "vv") == ["stream", "ocr", "source", "readings", "abbreviations", "navigation"] and "extract" in stages(c, "other")
 
 
 def test_a_file_of_the_same_name_that_is_another_book_gets_a_folder_of_its_own(place, monkeypatch):
@@ -584,10 +592,10 @@ def test_a_build_waits_for_its_books_and_puts_them_first(place):
     s, c = asking(place, outline_model=MODEL)
     s.once()
     s.control.ask("skip", "bbb", {"bbb"})
-    s.build("player", ["bbb"], "For Us!")
-    assert s.queue()[0] == "bbb" and s.builds[0]["id"] == "for-us-player"
+    s.builds.ask("player", ["bbb"], "For Us!")
+    assert s.queue()[0] == "bbb" and s.builds.entries[0]["id"] == "for-us-player"
     s.once()
-    assert s.builds[0]["state"] == "waiting" and "no model is picked" in s.builds[0]["why"]
+    assert s.builds.entries[0]["state"] == "waiting" and "no model is picked" in s.builds.entries[0]["why"]
     s.choose({"sort_model": MODEL})
     c.ended = True
     made = []
@@ -599,11 +607,11 @@ def test_a_build_waits_for_its_books_and_puts_them_first(place):
     c._export = export
     for _ in range(4):
         s.once()
-    assert made == ["_exports"] and s.builds[0]["state"] == "done" and s.builds[0]["files"] == ["for-us-player.md"]
-    assert service.Service(s.root, place / "in", s.settings).builds == s.builds
+    assert made == ["_exports"] and s.builds.entries[0]["state"] == "done" and s.builds.entries[0]["files"] == ["for-us-player.md"]
+    assert service.Service(s.root, place / "in", s.settings).builds.entries == s.builds.entries
     for kind, books in (("novel", ["bbb"]), ("srd", []), ("srd", ["zzz"]), ("srd", "bbb")):
         with pytest.raises(ValueError):
-            s.build(kind, books)
+            s.builds.ask(kind, books)
 
 
 def test_a_wiki_is_built_from_the_source_documents_with_no_model(place):
@@ -617,10 +625,10 @@ def test_a_wiki_is_built_from_the_source_documents_with_no_model(place):
         store.write_json(paths.exports_dir(s.root) / "lore-wiki.json", {"files": ["lore-wiki.tiddlers.json"], "books": {}, "checks_clean": True})
 
     c._wiki = wiki
-    s.build("wiki", ["aaa"], "Lore")
-    assert s.unsorted("aaa", "wiki") == "", "a wiki waits for no sorting, only for the source document"
+    s.builds.ask("wiki", ["aaa"], "Lore")
+    assert s.builds.unsorted("aaa", "wiki") == "", "a wiki waits for no sorting, only for the source document"
     s.once()
-    assert asked == [("_exports", "wiki")] and s.builds[0]["id"] == "lore-wiki" and s.builds[0]["state"] == "done" and s.builds[0]["files"] == ["lore-wiki.tiddlers.json"]
+    assert asked == [("_exports", "wiki")] and s.builds.entries[0]["id"] == "lore-wiki" and s.builds.entries[0]["state"] == "done" and s.builds.entries[0]["files"] == ["lore-wiki.tiddlers.json"]
 
 
 def test_two_books_of_one_name_make_two_builds_and_each_is_built_again_in_its_own_place(place):
@@ -630,13 +638,13 @@ def test_two_books_of_one_name_make_two_builds_and_each_is_built_again_in_its_ow
     s.once()
     s.rename("aaa", "The Vorl Hold")
     s.rename("bbb", "The Vorl Hold")
-    s.build("wiki", ["aaa"])
-    s.build("wiki", ["bbb"])
-    first, second = (b["id"] for b in s.builds)
-    assert first == "the-vorl-hold-wiki" and second != first and second.endswith("-wiki") and len(s.builds) == 2
-    s.build("wiki", ["bbb"], second[: -len("-wiki")])
-    s.build("wiki", ["aaa"], first[: -len("-wiki")])
-    assert sorted(b["id"] for b in s.builds) == sorted([first, second]) and len(s.builds) == 2
+    s.builds.ask("wiki", ["aaa"])
+    s.builds.ask("wiki", ["bbb"])
+    first, second = (b["id"] for b in s.builds.entries)
+    assert first == "the-vorl-hold-wiki" and second != first and second.endswith("-wiki") and len(s.builds.entries) == 2
+    s.builds.ask("wiki", ["bbb"], second[: -len("-wiki")])
+    s.builds.ask("wiki", ["aaa"], first[: -len("-wiki")])
+    assert sorted(b["id"] for b in s.builds.entries) == sorted([first, second]) and len(s.builds.entries) == 2
 
 
 def stamped(stamp: str, revised: bool = False, pages: int = 6) -> bytes:
@@ -707,14 +715,14 @@ def test_a_build_is_the_running_step_and_says_which_book_of_how_many_it_is_on(pl
     put(place, "Bbb.pdf", b"%PDF b")
     s, c = make(place)
     s.once()
-    s.build("wiki", ["aaa", "bbb"], "Lore")
-    s.build("wiki", ["bbb"], "Bee")
+    s.builds.ask("wiki", ["aaa", "bbb"], "Lore")
+    s.builds.ask("wiki", ["bbb"], "Bee")
     assert [(b["id"], b["place"]) for b in panel.state(s)["builds"]] == [("bee-wiki", 2), ("lore-wiki", 1)]
     seen = []
 
     def wiki(book):
         log = s._log("_exports", "wiki")
-        log.write_text("-- aaa: read\n-- bbb: read\n" if s.now["build"] == "lore-wiki" else "", encoding="utf-8")
+        leave(log, 0, "read", begun=2 if s.now["build"] == "lore-wiki" else 0)
         seen.append(panel.state(s)["now"])
         store.write_json(paths.exports_dir(s.root) / f"{s.now['build']}.json", {"files": [], "books": {}, "checks_clean": True})
 
@@ -732,20 +740,20 @@ def test_a_build_by_its_own_settings_is_held_with_them_and_built_again_by_them(p
     put(place, "Aaa.pdf", b"%PDF a")
     s, c = make(place)
     s.once()
-    s.build("custom", ["aaa"], "Secrets", {"kinds": ["lore"], "readers": ["judge", "spoiler"]})
-    one = s.builds[-1]
+    s.builds.ask("custom", ["aaa"], "Secrets", {"kinds": ["lore"], "readers": ["judge", "spoiler"]})
+    one = s.builds.entries[-1]
     assert one["id"] == "secrets-custom" and one["kind"] == "custom" and one["settings"]["readers"] == ["judge", "spoiler"] and one["settings"]["headings"] == "printed"
-    s.build("custom", ["aaa"], "Secrets", sorting.PRESETS["srd"].recipe.settings())
-    assert s.builds[-1]["id"] == "secrets-srd" and s.builds[-1]["kind"] == "srd", "the SRD's settings are the SRD"
-    s.build("custom", ["aaa"], "Secrets", {"kinds": ["rule"], "readers": ["anyone"]})
-    assert re.fullmatch(r"secrets-[0-9a-f]{6}-custom", s.builds[-1]["id"]), "one name and other settings: a place of its own"
-    s.build("custom", ["aaa"], "Secrets", {"kinds": ["lore"], "readers": ["judge", "spoiler"]})
-    assert [b["id"] for b in s.builds] == ["secrets-srd", s.builds[1]["id"], "secrets-custom"], "built again in its own place"
+    s.builds.ask("custom", ["aaa"], "Secrets", sorting.PRESETS["srd"].recipe.settings())
+    assert s.builds.entries[-1]["id"] == "secrets-srd" and s.builds.entries[-1]["kind"] == "srd", "the SRD's settings are the SRD"
+    s.builds.ask("custom", ["aaa"], "Secrets", {"kinds": ["rule"], "readers": ["anyone"]})
+    assert re.fullmatch(r"secrets-[0-9a-f]{6}-custom", s.builds.entries[-1]["id"]), "one name and other settings: a place of its own"
+    s.builds.ask("custom", ["aaa"], "Secrets", {"kinds": ["lore"], "readers": ["judge", "spoiler"]})
+    assert [b["id"] for b in s.builds.entries] == ["secrets-srd", s.builds.entries[1]["id"], "secrets-custom"], "built again in its own place"
     old = {"id": "old-player", "kind": "player", "books": ["aaa"], "state": "done", "why": "", "files": []}
-    assert s.settings_of(old) == sorting.PRESETS["player"].recipe.settings() and s.settings_of({**old, "kind": "wiki"}) is None
+    assert s.builds.settings_of(old) == sorting.PRESETS["player"].recipe.settings() and s.builds.settings_of({**old, "kind": "wiki"}) is None
     for bad in ({"kinds": ["rule"], "readers": ["anyone"], "unread": True}, {"kinds": []}, None):
         with pytest.raises(ValueError):
-            s.build("custom", ["aaa"], "X", bad)
+            s.builds.ask("custom", ["aaa"], "X", bad)
     run = paths.book_dir(s.root, "aaa") / "sort" / "v" / "r"
     answered(s.root, run, "aaa")
     sent = {}
@@ -757,9 +765,9 @@ def test_a_build_by_its_own_settings_is_held_with_them_and_built_again_by_them(p
 
     c._export = export
     s.once()
-    assert all(b["state"] == "done" for b in s.builds) and len(sent) == 3
+    assert all(b["state"] == "done" for b in s.builds.entries) and len(sent) == 3
     held = sent["secrets-custom"]
-    assert held[held.index("--kind") + 1] == "custom" and json.loads(held[held.index("--settings") + 1]) == s.builds[-1]["settings"]
+    assert held[held.index("--kind") + 1] == "custom" and json.loads(held[held.index("--settings") + 1]) == s.builds.entries[-1]["settings"]
     assert "--settings" not in sent["secrets-srd"] and sent["secrets-srd"][sent["secrets-srd"].index("--kind") + 1] == "srd"
 
 
@@ -767,9 +775,9 @@ def test_rule_snips_wait_for_the_tag_store_and_are_built_with_no_settings(place)
     put(place, "Aaa.pdf", b"%PDF a")
     s, c = make(place)
     s.once()
-    s.build("snips", ["aaa"], "Vaults", {"kinds": ["rule"], "readers": ["anyone"]})
-    one = s.builds[-1]
-    assert one["id"] == "vaults-snips" and one["settings"] is None and "tag store" in s.unsorted("aaa", "snips")
+    s.builds.ask("snips", ["aaa"], "Vaults", {"kinds": ["rule"], "readers": ["anyone"]})
+    one = s.builds.entries[-1]
+    assert one["id"] == "vaults-snips" and one["settings"] is None and "tag store" in s.builds.unsorted("aaa", "snips")
     sent = []
 
     def snips(book):
@@ -783,7 +791,7 @@ def test_rule_snips_wait_for_the_tag_store_and_are_built_with_no_settings(place)
     home.mkdir(parents=True)
     (home / "tags.jsonl").write_text("", encoding="utf-8")
     s.once()
-    assert sent == [["snips", "--book", "aaa", "--name", "vaults-snips"]] and s.builds[-1]["state"] == "done"
+    assert sent == [["snips", "--book", "aaa", "--name", "vaults-snips"]] and s.builds.entries[-1]["state"] == "done"
 
 
 def test_a_redacted_build_waits_for_a_stored_redaction_and_says_so(place):
@@ -793,12 +801,12 @@ def test_a_redacted_build_waits_for_a_stored_redaction_and_says_so(place):
     s, c = make(place)
     s.once()
     settings = {**sorting.PRESETS["srd"].recipe.settings(), "redact": True}
-    assert s.unsorted("aaa", "custom", settings).startswith("it has no stored redaction")
+    assert s.builds.unsorted("aaa", "custom", settings).startswith("it has no stored redaction")
     home = paths.srd_redactions_dir(s.root, "aaa")
     home.mkdir(parents=True)
     (home / "names.json").write_text("{}", encoding="utf-8")
-    assert not s.unsorted("aaa", "custom", settings).startswith("it has no stored redaction")
-    assert not s.unsorted("aaa", "srd").startswith("it has no stored redaction")
+    assert not s.builds.unsorted("aaa", "custom", settings).startswith("it has no stored redaction")
+    assert not s.builds.unsorted("aaa", "srd").startswith("it has no stored redaction")
 
 
 def test_a_build_whose_checks_find_something_is_done_with_its_files_and_says_so(place):
@@ -810,17 +818,17 @@ def test_a_build_whose_checks_find_something_is_done_with_its_files_and_says_so(
     answered(s.root, paths.book_dir(s.root, "aaa") / "sort" / "v" / "m", "aaa")
     paths.srd_redactions_dir(s.root, "aaa").mkdir(parents=True, exist_ok=True)
     (paths.srd_redactions_dir(s.root, "aaa") / "names.json").write_text("{}", encoding="utf-8")
-    s.build("custom", ["aaa"], "Named out", {**sorting.PRESETS["srd"].recipe.settings(), "redact": True})
+    s.builds.ask("custom", ["aaa"], "Named out", {**sorting.PRESETS["srd"].recipe.settings(), "redact": True})
     asked = []
 
     def run(book, stage, arguments):
         asked.append(list(arguments))
         store.write_json(paths.exports_dir(s.root) / "named-out-custom.json", {"files": ["named-out-custom.md"], "books": {"aaa": {}}, "checks_clean": False})
-        return service.EXIT_GATE
+        return outcomes.EXIT_GATE
 
     s.run = run
-    s._build()
-    one = s.builds[-1]
+    s.builds.make()
+    one = s.builds.entries[-1]
     assert asked and "--settings" in asked[0] and '"redact": true' in asked[0][asked[0].index("--settings") + 1]
     assert one["state"] == "done" and one["files"] == ["named-out-custom.md"] and one["why"].startswith("a check found something")
 
@@ -834,27 +842,27 @@ def test_a_build_holds_its_layout_and_two_layouts_of_one_name_are_two_builds_wit
     put(place, "Aaa.pdf", b"%PDF a")
     s, c = make(place)
     s.once()
-    s.build("player", ["aaa"], "Lay")
-    plain = s.builds[-1]
+    s.builds.ask("player", ["aaa"], "Lay")
+    plain = s.builds.entries[-1]
     assert plain["id"] == "lay-player" and plain["layout"] == booklayout.PLAIN.settings(), "a preset build laid out plain keeps the id it always had"
-    s.build("player", ["aaa"], "Lay", None, {"design": "book", "art": "kept"})
-    styled = s.builds[-1]
-    assert re.fullmatch(r"lay-[0-9a-f]{6}-player", styled["id"]) and styled["layout"]["design"] == "book" and len(s.builds) == 2
-    assert s.unlaid("aaa", styled["layout"]) == "its pictures are not cropped yet: the source step crops them"
+    s.builds.ask("player", ["aaa"], "Lay", None, {"design": "book", "art": "kept"})
+    styled = s.builds.entries[-1]
+    assert re.fullmatch(r"lay-[0-9a-f]{6}-player", styled["id"]) and styled["layout"]["design"] == "book" and len(s.builds.entries) == 2
+    assert s.builds.unlaid("aaa", styled["layout"]) == "its pictures are not cropped yet: the source step crops them"
     old = {"id": "old-player", "kind": "player", "books": ["aaa"], "state": "done", "why": "", "files": []}
-    assert s.layout_of(old) == booklayout.PLAIN.settings() and s.layout_of({**old, "kind": "wiki"}) is None
+    assert s.builds.layout_of(old) == booklayout.PLAIN.settings() and s.builds.layout_of({**old, "kind": "wiki"}) is None
     for bad in ({"design": "grand"}, {"columns": 9}, "sideways"):
         with pytest.raises(ValueError):
-            s.build("player", ["aaa"], "X", None, bad)
+            s.builds.ask("player", ["aaa"], "X", None, bad)
     (paths.source_dir(s.root, "aaa") / "assets").mkdir(parents=True, exist_ok=True)
     (paths.source_dir(s.root, "aaa") / "assets" / "pictures.json").write_text("{}", encoding="utf-8")
-    assert s.unlaid("aaa", styled["layout"]) == ""
+    assert s.builds.unlaid("aaa", styled["layout"]) == ""
     style = paths.stream_dir(s.root, "aaa") / "style.json"
     held = style.read_bytes()
     style.unlink()
-    assert s.unlaid("aaa", styled["layout"]) == "its design is not read yet: the stream step reads it"
+    assert s.builds.unlaid("aaa", styled["layout"]) == "its design is not read yet: the stream step reads it"
     style.write_bytes(held)
-    assert s.unlaid("aaa", styled["layout"]) == ""
+    assert s.builds.unlaid("aaa", styled["layout"]) == ""
     run = paths.book_dir(s.root, "aaa") / "sort" / "v" / "r"
     answered(s.root, run, "aaa")
     sent = {}
@@ -865,16 +873,16 @@ def test_a_build_holds_its_layout_and_two_layouts_of_one_name_are_two_builds_wit
         store.write_json(paths.exports_dir(s.root) / f"{name}.json", {"files": [], "books": {}, "checks_clean": True})
 
     c._export = export
-    s.builds.append({**old, "state": "waiting"})  # asked for before a build held its layout: built plain
+    s.builds.entries.append({**old, "state": "waiting"})  # asked for before a build held its layout: built plain
     s.once()
-    assert all(b["state"] == "done" for b in s.builds) and len(sent) == 3
+    assert all(b["state"] == "done" for b in s.builds.entries) and len(sent) == 3
     assert "--layout" not in sent["lay-player"] and "--layout" not in sent["old-player"] and "--pdfs" not in sent["lay-player"]
     given = sent[styled["id"]]
     assert json.loads(given[given.index("--layout") + 1]) == styled["layout"]
     assert json.loads(given[given.index("--pdfs") + 1]) == {"aaa": str(place / "in" / "Aaa.pdf")}, "the book's own file, the one stream and source ran on"
-    s.builds.append({**old, "id": "bad-player", "state": "waiting", "layout": {"design": "grand"}})
+    s.builds.entries.append({**old, "id": "bad-player", "state": "waiting", "layout": {"design": "grand"}})
     s.once()
-    assert s.builds[-1]["state"] == "stopped" and "its settings" in s.builds[-1]["why"]
+    assert s.builds.entries[-1]["state"] == "stopped" and "its settings" in s.builds.entries[-1]["why"]
 
 
 def test_a_preview_runs_a_command_of_its_own_and_queues_nothing_for_a_book_not_ready(place):
@@ -883,30 +891,30 @@ def test_a_preview_runs_a_command_of_its_own_and_queues_nothing_for_a_book_not_r
     s.once()
     asked_before = (list(s.control.first), set(s.control.include) if hasattr(s.control, "include") else None)
     with pytest.raises(ValueError, match="aaa|Aaa"):
-        s.preview("aaa", "player", None, {"design": "book"})
+        s.builds.preview("aaa", "player", None, {"design": "book"})
     assert (list(s.control.first), set(s.control.include) if hasattr(s.control, "include") else None) == asked_before, "a preview asks the queue for nothing"
     with pytest.raises(ValueError, match="TiddlyWiki"):
-        s.preview("aaa", "wiki")
+        s.builds.preview("aaa", "wiki")
     run = paths.book_dir(s.root, "aaa") / "sort" / "v" / "r"
     answered(s.root, run, "aaa")
     shown = []
 
     def show(book, arguments):
         shown.append(arguments)
-        home = paths.srd_dir(s.root, book) / "preview" / service.PREVIEW_NAME
+        home = paths.srd_dir(s.root, book) / "preview" / builds.PREVIEW_NAME
         home.mkdir(parents=True, exist_ok=True)
         store.write_json(home / "preview.json", {"pages": ["page-1.png"], "sources": [None], "why_no_source": "no PDF was given", "nodes": 4, "of": 9, "clean": True, "seconds": 0.5})
         return service.EXIT_OK
 
     s.show = show
-    seen = s.preview("aaa", "srd")
+    seen = s.builds.preview("aaa", "srd")
     assert seen["pages"][0].startswith("/files/aaa/srd/preview/build-tab/page-1.png?v=") and seen["sources"] == [None] and seen["nodes"] == 4
     given = shown[-1]
     assert given[:2] == ["preview", "--book"] and json.loads(given[given.index("--layout") + 1])["design"] == "plain" and json.loads(given[given.index("--pdfs") + 1]) == {"aaa": str(place / "in" / "Aaa.pdf")}
     assert s.process is None, "the step's own slot, which Stop ends, is not the preview's"
     s.show = lambda book, arguments: None
     with pytest.raises(ValueError):
-        s.preview("aaa", "srd")
+        s.builds.preview("aaa", "srd")
 
 
 def test_a_redacted_build_is_markdown_only_so_it_is_held_plain_and_has_no_preview(place):
@@ -916,14 +924,14 @@ def test_a_redacted_build_is_markdown_only_so_it_is_held_plain_and_has_no_previe
     s, c = make(place)
     s.once()
     redacted = {**sorting.PRESETS["srd"].recipe.settings(), "redact": True}
-    s.build("custom", ["aaa"], "Hidden", redacted, {"design": "book", "art": "kept"})
-    assert s.builds[-1]["layout"] == booklayout.PLAIN.settings(), "the stored redactions are applied to Markdown only, which has no layout"
+    s.builds.ask("custom", ["aaa"], "Hidden", redacted, {"design": "book", "art": "kept"})
+    assert s.builds.entries[-1]["layout"] == booklayout.PLAIN.settings(), "the stored redactions are applied to Markdown only, which has no layout"
     with pytest.raises(ValueError, match="Markdown only"):
-        s.preview("aaa", "custom", redacted, {"design": "book"})
+        s.builds.preview("aaa", "custom", redacted, {"design": "book"})
     with pytest.raises(ValueError, match="no pages to preview"):
-        s.preview("aaa", "snips")
-    s.build("snips", ["aaa"], "Snips", None, {"design": "book"})
-    assert s.builds[-1]["layout"] is None and s.layout_of(s.builds[-1]) is None, "the rule snips are no version and have no layout"
+        s.builds.preview("aaa", "snips")
+    s.builds.ask("snips", ["aaa"], "Snips", None, {"design": "book"})
+    assert s.builds.entries[-1]["layout"] is None and s.builds.layout_of(s.builds.entries[-1]) is None, "the rule snips are no version and have no layout"
 
 
 def test_a_name_holds_its_settings_and_how_they_are_laid_out(place):
@@ -931,16 +939,16 @@ def test_a_name_holds_its_settings_and_how_they_are_laid_out(place):
 
     s, c = make(place)
     srd = sorting.PRESETS["srd"].recipe.settings()
-    s.save_settings("Fighter", {**srd, "subjects": ["fighter"]}, {"design": "book", "art": "kept"})
-    assert store.read_json(s.saved_path)["Fighter"] == {"settings": {**srd, "subjects": ["fighter"]}, "layout": {"design": "book", "art": "kept", "furniture": True, "columns": None}}
-    s.save_settings("Hidden", {**srd, "redact": True}, {"design": "book"})
-    assert s.saved["Hidden"]["layout"] == booklayout.PLAIN.settings(), "the stored redactions are Markdown only"
+    s.builds.save("Fighter", {**srd, "subjects": ["fighter"]}, {"design": "book", "art": "kept"})
+    assert store.read_json(s.builds.saved_path)["Fighter"] == {"settings": {**srd, "subjects": ["fighter"]}, "layout": {"design": "book", "art": "kept", "furniture": True, "columns": None}}
+    s.builds.save("Hidden", {**srd, "redact": True}, {"design": "book"})
+    assert s.builds.saved["Hidden"]["layout"] == booklayout.PLAIN.settings(), "the stored redactions are Markdown only"
     with pytest.raises(ValueError):
-        s.save_settings("Odd", srd, {"design": "scroll"})
-    assert "Odd" not in s.saved
-    store.write_json(s.saved_path, {"Before": srd})  # a name saved before it held a layout
+        s.builds.save("Odd", srd, {"design": "scroll"})
+    assert "Odd" not in s.builds.saved
+    store.write_json(s.builds.saved_path, {"Before": srd})  # a name saved before it held a layout
     again, _ = make(place)
-    assert again.saved["Before"] == {"settings": srd, "layout": booklayout.PLAIN.settings()}
+    assert again.builds.saved["Before"] == {"settings": srd, "layout": booklayout.PLAIN.settings()}
 
 
 def test_corrections_wait_for_the_pages_drawn_from_this_profile_need_no_outline_and_read_every_block(place):
@@ -1120,3 +1128,23 @@ def test_answers_that_cannot_be_used_stop_their_step_with_the_reason_and_are_not
     # Another run that can be used, beside it, is enough.
     answered(s.root, run.parent / "second", alias)
     assert s.has_answer(alias, "outline") and panel.steps(s, alias, {})[0]["outline"][0] == "done"
+
+
+def test_a_build_stopped_by_a_person_does_not_count_against_the_step_after_it(place):
+    put(place, "Aaa.pdf", b"%PDF a")
+    s, c = make(place)
+    s.once()
+    s.builds.ask("wiki", ["aaa"], "Lore")
+    real = s.run
+
+    def run(book, stage, arguments):
+        s.cutting = True
+        return -15
+
+    s.run = run
+    s.builds.make()
+    s.run = real
+    assert s.builds.entries[0]["why"].startswith("stopped by you") and not s.cutting and s.now == {}
+    c.fail["stream"] = (2, "REFUSED: no style")
+    s.control.again.add("aaa")
+    assert not s.do(s.books[0], "stream", ["stream"], 1) and s.failed("aaa")["stream"]["why"] == "REFUSED: no style"

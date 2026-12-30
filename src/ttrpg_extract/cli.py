@@ -21,8 +21,9 @@ from typing import Sequence
 from . import canon as canon_mod
 from pydantic import ValidationError
 
-from . import outline, paths, store, stream, textnorm
+from . import composed, outcomes, outline, paths, store, stream, textnorm
 from .calibration import Calibration, CoherenceError
+from .composed import calibration as _calibration
 from .models import PageRequest, RawTagResult
 
 EXIT_OK = 0
@@ -34,14 +35,8 @@ AUDIT_JPEG = 80
 
 
 def _say(text: str = "") -> None:
+    outcomes.say(text)
     sys.stdout.write(text + "\n")
-
-
-def _navigation(root: Path, book: str, cal: Calibration) -> dict | None:
-    """The book's navigation record, or None when it has none or it was made from another extraction."""
-    found = paths.navigation_path(root, book)
-    nav = store.read_json(found) if found.exists() else None
-    return nav if isinstance(nav, dict) and nav.get("extraction") == cal.book.extraction_id else None
 
 
 def _notes_after(texts: list[Path]) -> list[str]:
@@ -59,19 +54,6 @@ def _notes_after(texts: list[Path]) -> list[str]:
         out.append(re.sub(r"(?<!\\)\[\^(\d+)\]", on, text))
         before += most
     return out
-
-
-def _sections(root: Path, book: str, cal: Calibration) -> dict[str, tuple[str, ...]]:
-    """Each block's bookmark titles, outermost first (`navigation.sections`), from the PDF's own bookmarks."""
-    from . import navigation
-
-    return navigation.sections(cal, _navigation(root, book, cal), navigation.bookmarks_of(paths.stream_dir(root, book)))
-
-
-def _calibration(root: Path, book: str) -> Calibration:
-    """A book's blocks through its profile, with the tables and pictures its PDF prints turned (D131)."""
-    blocks = store.load_blocks(root, book)
-    return Calibration(blocks, store.load_profile(root, book), stream.turned(paths.stream_dir(root, book), blocks))
 
 
 def _parse_pages(spec: str | None) -> tuple[int, ...] | None:
@@ -163,20 +145,6 @@ def _parts_runs(root: Path, book: str, cal: Calibration) -> tuple[list, list[str
                 "are running text now and were not in its requests (ruled since, not asked for, or held back)"
             )
     return found, notes
-
-
-def _left_unread(root: Path, book: str, cal: Calibration, name: str | None = None) -> tuple[dict[str, str] | None, str, str]:
-    """(what is left unread, the outline run it goes by or 'none', the line
-    that says so): by the book's outline, and where none can be used by the
-    pages the profile rules unread alone (D170). None, with why, when a run
-    was named and cannot be used."""
-    unread, note = outline.left_unread(root, cal, name)
-    if unread is not None:
-        return unread, note, f"unread      by outline run {note}: {len(unread)} block(s)"
-    if name is not None:
-        return None, "none", note
-    unread = {b.id: cal.unread_pages[b.page] for b in cal.flow if b.page in cal.unread_pages}
-    return unread, "none", f"unread      {note}; {len(unread)} block(s) on pages the profile rules unread"
 
 
 def _held_back(cal: Calibration, requests) -> bool:
@@ -459,6 +427,8 @@ def _collected(args: argparse.Namespace, root: Path, name: str, home: Path, spec
     got = modeltasks.collect(home, batch, requests, worker, args.minutes)
     if got.status:
         _say(got.status)
+    if got.raws is None:
+        outcomes.still_out(got.progress, got.waits)
     if got.raws is None:
         return None
     if got.usage:
@@ -781,62 +751,13 @@ def _asked_recipe(args: argparse.Namespace):
     return recipe
 
 
-def _ready_to_cut(root: Path, book: str, recipe, layout) -> tuple[tuple | None, str]:
-    """((book, calibration, sort run found, its name, readings, inks,
-    redactions, terse lines, what is left unread), '') when the book can be cut by these settings and laid out
-    by `layout`, or (None, why not). Writes nothing. A build with the stored
-    redactions is Markdown only, so its layout is not looked at (D144)."""
-    from . import booklayout, sorting
-
-    if book not in paths.stored_books(root):
-        return None, f"{book} has no extraction and profile"
-    cal = _calibration(root, book)
-    unread, _run, said = _left_unread(root, book, cal)
-    found, run = sorting.stored(root, cal)
-    readings, why = _srd_readings(root, book, cal) if recipe.labels else ([], "")
-    inks, no_inks = _symbol_inks(root, book, cal)
-    if readings is None or inks is None:
-        return None, f"{book}: {why if readings is None else no_inks}"
-    if found is None and not readings:
-        return None, f"{book}: {run}"
-    redactions = None
-    if recipe.redact:
-        redactions, said = _srd_redactions(root, book, cal)
-        if not redactions:
-            return None, f"{book}: {said if redactions is None else 'it has no stored redaction (srd-redact stores one)'}"
-    elif why := booklayout.unready(cal, root, layout):  # a setting with no data behind it refuses (D147)
-        return None, f"{book}: {why}"
-    compaction = None
-    if recipe.compact:  # terse lines come from a stored, verified run, or the build is refused (D148)
-        from . import compact
-
-        compaction, said = compact.stored(root, cal)
-        if compaction is None:
-            return None, f"{book}: {said}"
-        if compaction.read is None:  # every section would print the book's words under a title that says terse lines
-            return None, f"{book}: its terse lines (run {compaction.run}) are not read again yet (`reread`)"
-    return (book, cal, found, run, readings, inks, redactions, compaction, (unread, said)), ""
-
-
-def _cut_composed(root: Path, cal: Calibration, found, readings, inks, recipe, compaction, left):
-    """(the cut, its composition, nodes printed, the composition mended, the
-    terse lines put in or None): what an export and its preview both lay
-    out, the same way. Terse lines go in before mending (D148)."""
-    from . import sorting, srd
-
-    unread, said = left
-    _say(said)
-    made = sorting.cut(cal, found, recipe, readings, _sections(root, cal.book.book, cal) if recipe.subjects else None)
-    comp = srd.compose(cal, unread, made.cut, inks)
-    _say(srd.render_composition(comp))
-    terse = None
-    if compaction is not None:
-        from . import compact
-
-        terse = compact.apply(cal, comp, made.cut, compaction)
-        _say(compact.render_applied(compaction, terse))
-        comp = terse.comp
-    return made, comp, len(comp.nodes), srd.mend(cal, comp), terse
+def _composed(ready: composed.Ready) -> composed.Composed:
+    """A build's book cut and composed, with what that left out said."""
+    _say(ready.said)
+    made = composed.make(ready)
+    for line in made.said:
+        _say(line)
+    return made
 
 
 def cmd_preview(args: argparse.Namespace, root: Path) -> int:
@@ -856,21 +777,21 @@ def cmd_preview(args: argparse.Namespace, root: Path) -> int:
     if recipe.redact:
         _say("REFUSED: a build with the stored redactions is Markdown only: it has no pages to preview; nothing was drawn")
         return EXIT_REFUSED
-    ready, why = _ready_to_cut(root, args.book, recipe, args.layout)
-    if ready is None:
+    try:
+        ready = composed.ready(root, args.book, recipe, args.layout)
+    except composed.NotReady as why:
         _say(f"REFUSED: {why}; nothing was drawn")
         return EXIT_REFUSED
-    book, cal, found, run, readings, inks, _redactions, compaction, left = ready
-    began = time.monotonic()
-    _made, _comp, _printed, mended, _terse = _cut_composed(root, cal, found, readings, inks, recipe, compaction, left)
-    if not mended.comp.nodes:
+    book, cal, began = ready.book, ready.cal, time.monotonic()
+    comp = _composed(ready).comp
+    if not comp.nodes:
         _say(f"REFUSED: {book}: nothing is left to print in this version; nothing was drawn")
         return EXIT_REFUSED
     layout = args.layout
     pdf, why_no_pdf = _source_pdf(args, root, book)
     seen = booklayout.preview(
-        cal, mended.comp, args.name, root=root, pages=args.pages, title=f"{book}: preview", foot=f"{book}: preview",
-        folios={p: cal.folio(p) for p in {n.page for n in mended.comp.nodes}},
+        cal, comp, args.name, root=root, pages=args.pages, title=f"{book}: preview", foot=f"{book}: preview",
+        folios={p: cal.folio(p) for p in {n.page for n in comp.nodes}},
         design=booklayout.read_design(cal, root)[0] if layout.design == "book" else None, pdf=pdf,
         why_no_pdf=why_no_pdf or "no PDF was given", art=layout.art, furniture=layout.furniture, columns=layout.columns,
     )
@@ -879,12 +800,12 @@ def cmd_preview(args: argparse.Namespace, root: Path) -> int:
     store.write_json(home / "preview.json", {
         "book": book, "kind": args.kind, "settings": recipe.settings(), "layout": layout.settings(),
         "pages": [p.name for p in seen.pages], "sources": [x.name if x else None for x in seen.sources],
-        "why_no_source": seen.why_no_source, "nodes": seen.nodes, "of": len(mended.comp.nodes), "clean": seen.built.clean and not short, "short": short,
+        "why_no_source": seen.why_no_source, "nodes": seen.nodes, "of": len(comp.nodes), "clean": seen.built.clean and not short, "short": short,
         "seconds": round(time.monotonic() - began, 1),
     })
     if said := booklayout.render(seen.built):
         _say(said)
-    _say(f"preview written: {len(seen.pages)} page(s) of {seen.nodes} of {len(mended.comp.nodes)} node(s), {sum(x is not None for x in seen.sources)} beside the book's, clean {seen.built.clean and not short}{', the design drawn without what the book PDF lends' if short else ''}, {home}")
+    _say(f"preview written: {len(seen.pages)} page(s) of {seen.nodes} of {len(comp.nodes)} node(s), {sum(x is not None for x in seen.sources)} beside the book's, clean {seen.built.clean and not short}{', the design drawn without what the book PDF lends' if short else ''}, {home}")
     return EXIT_OK
 
 
@@ -894,7 +815,7 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
     checks one; several are then put one after the other under one name."""
     import shutil
 
-    from . import booklayout, naming, navigation, sorting, srd, srdmd
+    from . import booklayout, naming, sorting, srdmd
 
     try:
         import pymupdf
@@ -910,44 +831,36 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
     suffix = args.kind if args.kind != sorting.CUSTOM else f"custom-{hashlib.sha256(json.dumps(recipe.settings(), sort_keys=True).encode()).hexdigest()[:6]}"
     suffix += f"-{layout.tag()}" if layout.tag() else ""  # a build laid out otherwise does not overwrite this one's files
     books = list(dict.fromkeys([args.book, *(args.more or ())]))
-    ready = []
-    for book in books:  # all of them are looked at before anything is written
-        one, why = _ready_to_cut(root, book, recipe, layout)
-        if one is None:
-            _say(f"REFUSED: {why}; nothing was written")
-            return EXIT_REFUSED
-        ready.append(one)
+    ready = [composed.ready(root, book, recipe, layout) for book in books]  # all of them are looked at before anything is written
     out, name = paths.exports_dir(root), args.name or f"{'-'.join(books)[:60]}-{args.kind}"
     if name != Path(name).name or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
         _say("REFUSED: a name holds small letters, figures and hyphens only")
         return EXIT_REFUSED
     out.mkdir(parents=True, exist_ok=True)
     counted, worst, texts, sheets, notes = {}, EXIT_OK, [], [], 0
-    for book, cal, found, run, readings, inks, redactions, compaction, left in ready:
-        _say(f"-- {book}: {args.kind}{', ' + layout.describe() if layout.describe() else ''}, by {run if found is not None else 'stored readings only'}")
-        made, comp, printed, mended, terse = _cut_composed(root, cal, found, readings, inks, recipe, compaction, left)
-        comp, one = mended.comp, argparse.Namespace(**{**vars(args), "book": book, "columns": None, "examples_stay": "example" in recipe.kinds})
-        counted[book] = {"run": run if found is not None else None, "flow": comp.flow, "printed": printed, "left_out": dict(Counter(comp.left_out.values()).most_common()), "stale": made.stale}
-        if terse is not None:
-            counted[book]["terse"] = {"run": compaction.run, "read_again": compaction.reread_run or None, "sections": terse.terse, "in_the_books_words": dict(terse.book_words),
-                                      "lines": terse.lines, "lines_withheld": terse.lines_withheld, "letters": list(terse.letters)}
-        if not comp.nodes:
-            _say(f"{book}: nothing is left to print in this version")
+    for book in ready:
+        cal = book.cal
+        outcomes.book_begun()
+        _say(f"-- {book.book}: {args.kind}{', ' + layout.describe() if layout.describe() else ''}, by {book.run or 'stored readings only'}")
+        done = _composed(book)
+        one = argparse.Namespace(**{**vars(args), "book": book.book, "columns": None, "examples_stay": "example" in recipe.kinds})
+        whole = done.mended.comp
+        counted[book.book] = {"run": book.run or None, "flow": whole.flow, "printed": done.printed, "left_out": dict(Counter(whole.left_out.values()).most_common()), "stale": done.made.stale}
+        if done.terse is not None:
+            counted[book.book]["terse"] = {"run": book.compaction.run, "read_again": book.compaction.reread_run or None, "sections": done.terse.terse, "in_the_books_words": dict(done.terse.book_words),
+                                           "lines": done.terse.lines, "lines_withheld": done.terse.lines_withheld, "letters": list(done.terse.letters)}
+        if not whole.nodes:
+            _say(f"{book.book}: nothing is left to print in this version")
             continue
-        folios, title, file = {p: cal.folio(p) for p in {n.page for n in comp.nodes}}, f"{naming.labelled(root, book)}: {sorting.describe(recipe)}", f"{book}-{suffix}"
-        applied = None
-        if redactions:  # a rewording is printed only with its footnote, which the Markdown file alone has (D144)
-            from . import srdredact
-
-            applied = srdredact.apply(comp, redactions)
-            comp = applied.comp
-            notes += len(applied.notes)
-        codes = [_srd_markdown(one, root, cal, comp, mended, made, printed, file, title, folios, applied)]
-        texts.append(paths.srd_dir(root, book) / f"{file}.md")
+        title, file = f"{naming.labelled(root, book.book)}: {sorting.describe(recipe)}", f"{book.book}-{suffix}"
+        if done.applied is not None:  # a rewording is printed only with its footnote, which the Markdown file alone has (D144)
+            notes += len(done.applied.notes)
+        codes = [_srd_markdown(one, root, cal, done, file, title)]
+        texts.append(paths.srd_dir(root, book.book) / f"{file}.md")
         if pymupdf is not None and not recipe.redact:
-            codes.append(_srd_pdf(one, root, cal, comp, mended, made, printed, file, title, folios))
-            sheets.append((book, paths.srd_dir(root, book) / f"{file}.pdf"))
-        counted[book]["checks_clean"] = max(codes) == EXIT_OK
+            codes.append(_srd_pdf(one, root, cal, done, file, title))
+            sheets.append((book.book, paths.srd_dir(root, book.book) / f"{file}.pdf"))
+        counted[book.book]["checks_clean"] = max(codes) == EXIT_OK
         worst = max(worst, *codes)
     if not texts:
         _say("REFUSED: no book has anything to print in this version")
@@ -1001,8 +914,9 @@ def cmd_wiki(args: argparse.Namespace, root: Path) -> int:
         items, _ = snips.load(root, book, cal)  # a book without a tag store is built without its keywords
         keywords = None if items is None else [
             {k: r[k] for k in ("text", "block", "basis", "folio")}
-            for r in snips.rows(snips.Book(book, naming.labelled(root, book), cal, items, nav, _sections(root, book, cal))).rows if r["what"] == "keyword"]
+            for r in snips.rows(snips.Book(book, naming.labelled(root, book), cal, items, nav, composed.sections(root, cal))).rows if r["what"] == "keyword"]
         depicted, _ = modeldepicts.stored(root, cal)  # a book with no picture run of this extraction is built without what its pictures show
+        outcomes.book_begun()
         _say(f"-- {book}: read")
         ready.append(wiki.Book(book, naming.labelled(root, book), cal, entries, written.parent, nav, short, keywords, depicted))
     out, name = paths.exports_dir(root), args.name or f"{'-'.join(books)[:60]}-wiki"
@@ -1043,13 +957,14 @@ def cmd_snips(args: argparse.Namespace, root: Path) -> int:
         if found is None:
             _say(f"REFUSED: {book}: {why}; nothing was written")
             return EXIT_REFUSED
-        ready.append(snips.Book(book, naming.labelled(root, book), cal, found, _navigation(root, book, cal), _sections(root, book, cal)))
+        ready.append(snips.Book(book, naming.labelled(root, book), cal, found, composed.navigation_of(root, cal), composed.sections(root, cal)))
     out, name = paths.exports_dir(root), args.name or f"{'-'.join(books)[:60]}-snips"
     if name != Path(name).name or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
         _say("REFUSED: a name holds small letters, figures and hyphens only")
         return EXIT_REFUSED
     made = snips.Made()
     for one in ready:
+        outcomes.book_begun()
         _say(f"-- {one.alias}: read")
         part = snips.rows(one)
         made.rows.extend(part.rows)
@@ -1379,33 +1294,20 @@ def cmd_srd(args: argparse.Namespace, root: Path) -> int:
         _say("REFUSED: --redact prints each rewording with a footnote of its original, which only the Markdown file has; nothing was written")
         return EXIT_REFUSED
     cal = _calibration(root, args.book)
-    composed = _srd_composed(args, root, cal)
-    if isinstance(composed, int):
-        return composed
-    comp, mended, made, printed, name, kept = composed
-    folios = {page: cal.folio(page) for page in {n.page for n in comp.nodes}}
+    redactions = None
+    if args.redact:
+        redactions, why = composed.srd_redactions(root, cal)
+        _say(f"redactions  {why}")
+    done, name, kept = _srd_composed(args, root, cal, redactions)
     title = f"{args.book}: text laid out fresh, {kept}"
-    if args.markdown:
-        applied = None
-        if args.redact:
-            from . import srdredact
-
-            redactions, why = _srd_redactions(root, args.book, cal)
-            if redactions is None:
-                _say(f"REFUSED: {why}; nothing was written")
-                return EXIT_REFUSED
-            _say(f"redactions  {why}")
-            applied = srdredact.apply(comp, redactions)
-            comp, name, title = applied.comp, f"{name}-redacted", f"{title}, and the names of its setting"
-        return _srd_markdown(args, root, cal, comp, mended, made, printed, name, title, folios, applied)
-    return _srd_pdf(args, root, cal, comp, mended, made, printed, name, title, folios)
+    if args.redact:
+        name, title = f"{name}-redacted", f"{title}, and the names of its setting"
+    return (_srd_markdown if args.markdown else _srd_pdf)(args, root, cal, done, name, title)
 
 
-def _srd_composed(args: argparse.Namespace, root: Path, cal: Calibration):
-    """What `srd` prints, composed and mended, by the options that choose
-    it: (composition, what mending did, the cut made or None, blocks printed,
-    the file's name, what was kept in words). An exit code when it is
-    refused; what was refused is said."""
+def _srd_composed(args: argparse.Namespace, root: Path, cal: Calibration, redactions=None) -> tuple[composed.Composed, str, str]:
+    """What `srd` prints, by the options that choose it: (the book composed,
+    the file's name, what was kept in words)."""
     from . import srd, srdcut
 
     unread: dict[str, str] | None = None
@@ -1413,16 +1315,12 @@ def _srd_composed(args: argparse.Namespace, root: Path, cal: Calibration):
     if args.leave_unread:
         unread, note = outline.left_unread(root, cal, args.outline_run)
         if unread is None:
-            _say(f"REFUSED: --leave-unread goes by the book's outline; {note}; nothing was written")
-            return EXIT_REFUSED
+            raise composed.NotReady(f"--leave-unread goes by the book's outline; {note}")
         _say(f"unread      by outline run {note}")
         name, kept = f"{args.book}-srd-less-unread", "less what its outline leaves unread"
     made = None
     if args.mechanics:
-        readings, why = _srd_readings(root, args.book, cal)
-        if readings is None:
-            _say(f"REFUSED: {why}; nothing was written")
-            return EXIT_REFUSED
+        readings, why = composed.srd_readings(root, cal)
         _say(f"readings    {why}")
         made = srdcut.cut(cal, readings)
         name = f"{args.book}-srd-mechanics" + ("-less-unread" if args.leave_unread else "")
@@ -1434,23 +1332,17 @@ def _srd_composed(args: argparse.Namespace, root: Path, cal: Calibration):
             if block.page not in only:
                 unread.setdefault(block.id, "not on the pages asked for")
         name, kept = f"{name}-p{only[0]}-{only[-1]}", f"{kept}; pages {only[0]} to {only[-1]} only"
-    inks, why = _symbol_inks(root, args.book, cal)
-    if inks is None:
-        _say(f"REFUSED: {why}; nothing was written")
-        return EXIT_REFUSED
+    inks, why = composed.symbol_inks(root, cal)
     if cal.glyphs:
         _say(f"inks        {why}")
-    comp = srd.compose(cal, unread, made.cut if made is not None else None, inks)
-    _say(srd.render_composition(comp))
-    printed = len(comp.nodes)
-    # The accounting above is of blocks; from here a paragraph the extraction broke in two is one node.
-    mended = srd.mend(cal, comp)
-    comp = mended.comp
-    _say(srd.render_mended(mended))
-    return comp, mended, made, printed, name, kept
+    done = composed.compose(cal, unread, made, inks, redactions=redactions)
+    for line in done.said:
+        _say(line)
+    _say(srd.render_mended(done.mended))
+    return done, name, kept
 
 
-def _srd_pdf(args, root: Path, cal: Calibration, comp, mended, made, printed: int, name: str, title: str, folios: dict[int, int]) -> int:
+def _srd_pdf(args, root: Path, cal: Calibration, done: composed.Composed, name: str, title: str) -> int:
     """The composition laid out as a PDF (`booklayout.lay_out`), and the checks of the written file.
     `--layout book` lays it out in the book's design, read from what is stored, with the font programs and
     furniture of the book's PDF when one is found (`--pdf`, `--pdf-dir`, or TTRPG_EXTRACT_PDFS)."""
@@ -1458,6 +1350,8 @@ def _srd_pdf(args, root: Path, cal: Calibration, comp, mended, made, printed: in
 
     from . import booklayout, design, srd, srdcut
 
+    comp, mended, made, printed = done.comp, done.mended, done.made, done.printed
+    folios = {page: cal.folio(page) for page in {n.page for n in mended.comp.nodes}}
     held = getattr(args, "layout", None)
     laid = held if isinstance(held, booklayout.Settings) else booklayout.Settings.of(held)
     read, why_not = booklayout.read_design(cal, root) if laid.design == "book" else (None, "")
@@ -1549,9 +1443,7 @@ def _mended_report(mended) -> dict:
     }
 
 
-def _srd_markdown(
-    args, root: Path, cal: Calibration, comp, mended, made, printed: int, name: str, title: str, folios: dict[int, int], applied=None
-) -> int:
+def _srd_markdown(args, root: Path, cal: Calibration, done: composed.Composed, name: str, title: str) -> int:
     """The composition written as one Markdown file, and the file read back:
     every node is the block at its place, and the searches for a purchaser's
     line, for left-out text and for example labels run on what was read.
@@ -1559,7 +1451,9 @@ def _srd_markdown(
     name still printed, in a node or in a footnote, fails the gate."""
     from . import gates, srdcut, srdmd, srdredact
 
-    out = paths.srd_dir(root, args.book) / f"{name}.md"
+    comp, mended, made, printed = done.comp, done.mended, done.made, done.printed
+    folios = {page: cal.folio(page) for page in {n.page for n in mended.comp.nodes}}
+    applied, out = done.applied, paths.srd_dir(root, args.book) / f"{name}.md"
     srdmd.write(comp, out, folios, title=title, notes=applied.notes if applied is not None else ())
     blocks = srdmd.read(out)
     back = srdmd.read_back(comp, blocks)
@@ -1570,7 +1464,7 @@ def _srd_markdown(
     if applied is not None:
         written = srdmd.notes(out)
         notes_same = sum(1 for number, words in applied.notes if written.get(number) == words) if len(written) == len(applied.notes) else 0
-        notes_named = srdredact.names_in(written.values(), _srd_redactions(root, args.book, cal)[0] or ())
+        notes_named = srdredact.names_in(written.values(), composed.srd_redactions(root, cal)[0])
         _say(srdredact.render(applied, notes_same, notes_named))
     _say("purchaser   " + ("no purchaser's line is known for this book" if repeating is None else f"{repeating} purchaser's line(s) found in the written file"))
     checked = srdcut.check(comp, [text]) if made is not None else None
@@ -1650,15 +1544,9 @@ def cmd_source(args: argparse.Namespace, root: Path) -> int:
     from . import sourcedoc, tagstore
 
     cal = _calibration(root, args.book)
-    unread, outline_run, said = _left_unread(root, args.book, cal, args.outline_run)
-    if unread is None:
-        _say(f"REFUSED: {said}; nothing was written")
-        return EXIT_REFUSED
+    unread, outline_run, said = composed.left_unread(root, cal, args.outline_run)
     _say(said)
-    inks, why = _symbol_inks(root, args.book, cal)
-    if inks is None:
-        _say(f"REFUSED: {why}; nothing was written")
-        return EXIT_REFUSED
+    inks, _why = composed.symbol_inks(root, cal)
     found_tags, items, digest = _tag_store(root, cal, unread)
     made_from = {
         "profile": sourcedoc.profile_digest(cal),
@@ -2300,23 +2188,6 @@ def cmd_tags(args: argparse.Namespace, root: Path) -> int:
     return EXIT_GATE if tagstore.unplaced(found, items) else EXIT_OK
 
 
-def _symbol_inks(root: Path, book: str, cal: Calibration) -> tuple[dict | None, str]:
-    """(block id -> the ink of each named symbol in it, a note), or (None, why)
-    when the stored inks were read for another extraction: they are placed on
-    its blocks, and the build does not mix. With none stored, symbols are
-    printed by name alone and the note says so."""
-    from .models import SymbolInks
-
-    file = paths.srd_inks_path(root, book)
-    if not file.exists():
-        return {}, "none stored: a named symbol is printed with no word for its ink (srd-inks reads them from the PDF)"
-    stored = store.read_model(file, SymbolInks)
-    if stored.book != book or stored.extraction != cal.book.extraction_id:
-        return None, "the stored symbol inks were read for another book or another extraction"
-    placed = sum(1 for row in stored.blocks.values() for ink in row if ink is not None)
-    return dict(stored.blocks), f"{placed} symbol(s) with an ink in {len(stored.blocks)} block(s), {sum(stored.unplaced.values())} with none"
-
-
 def cmd_srd_inks(args: argparse.Namespace, root: Path) -> int:
     """Read the ink of each named symbol from the book's PDF, place it on
     the extraction's blocks by position, and store it with the book. The
@@ -2337,38 +2208,6 @@ def cmd_srd_inks(args: argparse.Namespace, root: Path) -> int:
     return EXIT_OK
 
 
-def _srd_readings(root: Path, book: str, cal: Calibration) -> tuple[list | None, str]:
-    """(the book's stored readings, a note), or (None, why) when one of them
-    was made from another extraction: its block ids and sentence numbers are
-    then of another text, and the build does not mix."""
-    from .models import SrdReading
-
-    found = []
-    home = paths.srd_readings_dir(root, book)
-    for file in sorted(home.glob("*.json")) if home.is_dir() else ():
-        reading = store.read_model(file, SrdReading)
-        if reading.book != book or reading.extraction != cal.book.extraction_id:
-            return None, f"the reading {file.stem} was made from another book or another extraction"
-        found.append(reading)
-    asked = {i for r in found for i in r.asked}
-    return found, f"{len(found)} stored reading(s), asked about {len(asked)} block(s)"
-
-
-def _srd_redactions(root: Path, book: str, cal: Calibration) -> tuple[list | None, str]:
-    """(the book's stored redactions in the order of their names, a note),
-    or (None, why) when one was made from another extraction."""
-    from .models import SrdRedaction
-
-    found = []
-    home = paths.srd_redactions_dir(root, book)
-    for file in sorted(home.glob("*.json")) if home.is_dir() else ():
-        redaction = store.read_model(file, SrdRedaction)
-        if redaction.book != book or redaction.extraction != cal.book.extraction_id:
-            return None, f"the redaction {file.stem} was made from another book or another extraction"
-        found.append(redaction)
-    return found, f"{len(found)} stored redaction(s), {len({n for r in found for n in r.names})} name(s) listed"
-
-
 def cmd_srd_redact(args: argparse.Namespace, root: Path) -> int:
     """Read an operator's redaction against the composition `srd` would
     print with the same options, and store what stands: rows and columns of
@@ -2384,10 +2223,8 @@ def cmd_srd_redact(args: argparse.Namespace, root: Path) -> int:
     except OSError as exc:
         _say(f"REFUSED: the answers or the names could not be read ({type(exc).__name__})")
         return EXIT_REFUSED
-    composed = _srd_composed(args, root, cal)
-    if isinstance(composed, int):
-        return composed
-    redaction = srdredact.take(composed[0], cal.book.extraction_id, lines, names, args.source)
+    done, _name, _kept = _srd_composed(args, root, cal)
+    redaction = srdredact.take(done.comp, cal.book.extraction_id, lines, names, args.source)
     home = paths.srd_redactions_dir(root, args.book)
     home.mkdir(parents=True, exist_ok=True)
     store.write_model(home / f"{args.name}.json", redaction)
@@ -2414,10 +2251,7 @@ def cmd_srd_ask(args: argparse.Namespace, root: Path) -> int:
     if args.bare_headings is not None:
         from . import srd
 
-        readings, why = _srd_readings(root, args.book, cal)
-        if readings is None:
-            _say(f"REFUSED: {why}; nothing was written")
-            return EXIT_REFUSED
+        readings, _why = composed.srd_readings(root, cal)
         unread, note = outline.left_unread(root, cal, None)
         _say("unread      " + (f"by outline run {note}" if unread is not None else f"nothing left unread: {note}"))
         comp = srd.compose(cal, unread, srdcut.cut(cal, readings).cut)
@@ -3125,6 +2959,13 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    outcomes.begin()
+    code = _main(argv)
+    outcomes.end(code)
+    return code
+
+
+def _main(argv: Sequence[str] | None) -> int:
     from .audit import AuditError
     from .connections import ConnectionsError
     from .extract import ExtractionError
@@ -3139,6 +2980,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return args.func(args, root)
     except (paths.DataDirError, store.StoreError, IndexRefusedError, CoherenceError, ExtractionError, AuditError, MarkingError, KeyRefusedError, ConnectionsError, ImageError, MapWallsError) as exc:
         _say(f"REFUSED: {exc}")
+        return EXIT_REFUSED
+    except composed.NotReady as exc:
+        _say(f"REFUSED: {exc}; nothing was written")
         return EXIT_REFUSED
     except ValidationError as exc:
         # Field path and error type only: the message and the input would

@@ -2602,3 +2602,39 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - Rejected: collecting in the service itself without the command. The command is what keeps a stage's log and can be stopped.
 - Not checked: nothing was sent to a real model, and no real book was priced.
 - Cost: no model call.
+
+## 2026-12-30 — D173: One module loads and composes what a book prints
+
+- Problem: the order of compose, terse lines, mend and redact, and the loading before it, stood in the commands, each deciding for itself what to do when something is missing. The service guessed from file names whether a build could be made, by a rule of its own.
+- Ruling (owner, 2026-12-30, to complete the plan of the review): `composed.py` loads a book, says why it is not ready, and composes it. `export`, `preview`, `srd` and `source` read by it and only write files. What a build is made from, and when stored readings stand in for a sorting, is said once (`wants`, `readings_do`) and used by the command and the service.
+- Changed on the way: a build that prints only what was read is refused when nothing was sorted, where it used to compose and find nothing left to print. The page says so when the second reading in use is of other terse lines than those in use; it called such a book ready and the build was refused. A batch is priced from the calibration the command uses, its turned tables with it.
+- `srd` still prints everything when it is not told to leave the unread out (D73).
+- Rejected: one report for the PDF and the Markdown file. They check different things.
+- Not checked: no real book was built.
+- Cost: no model call.
+
+## 2026-12-30 — D174: A stage leaves how it ended as data
+
+- Problem: the service and the page learnt how a stage ended, what a batch waits for, and how many books of a build are begun by looking for words in its log (`REFUSED`, `: in_progress`, `; it waits: `, `-- `). A line worded otherwise changed what the service did.
+- Ruling (owner, 2026-12-30, to complete the plan of the review): a command that the service runs leaves a small record beside its log (`outcomes.py`), and the service decides by it alone. The printed lines stay as they are, for people. Still one process per stage, with its state on disk (D112).
+- A process that breaks down leaves no reason; the last line of its log is shown as it stands, and nothing is decided by it.
+- Changed on the way: a refusal to collect whose line does not begin with REFUSED, such as "no submitted batch to collect", is shown as a refusal. It was passed over in silence.
+- Rejected: the record on the last line of the log. It would be a sentence to search for again.
+- Cost: none.
+
+## 2026-12-30 — D175: The builds are a module of their own
+
+- Problem: asking for, making, previewing and deleting builds, and the settings kept under names, were fifteen methods and four attributes in the middle of `Service`, among the steps of a book.
+- Ruling (owner, 2026-12-30, to complete the plan of the review): `builds.py` holds them and their two files, as `Purse`, `Control` and `Register` hold theirs. What it needs of the service is written down as `Host`, and its tests give it a host of their own. The files keep their names and form, so what was asked for before stands.
+- Changed on the way: a build that a person stopped says so. Its reason read "exit -15", and the stop stayed on record, so the next step that failed was passed over as stopped too. Steps and builds now run through one door, `Service.perform`.
+- Rejected: moving the preview's process out of the service; it starts commands, and the service is what starts commands.
+- Cost: none.
+
+## 2026-12-30 — D176: One table of steps, walked by the service and shown by the page
+
+- Problem: what a step needs, what makes it out of date, and what is set aside when it is done again stood in five places: the order of `Service.advance`, its comparisons of file times, `_asks`, `REDO`, and the page's columns. The page asked only whether a step's file exists, so it showed as done what the service was about to make again.
+- Ruling (owner, 2026-12-30, to complete the plan of the review): `steps.py` holds one row for each step. The service makes what the row calls out of date, and the page shows the same row. `FEATURES`, `KEPT`, `REDO` and the page's columns are read off it and were checked to be what they were.
+- The page says "done, to be made again" of a step that is out of date. The step stays done, so an extraction that is done stays so when an answer comes (D168).
+- "OCR compared" is made after the source document and before the abbreviations, in the order of the columns. It was made last. Nothing reads one of the three from another.
+- Kept out of the table: whether an answer can be used (`runs.look`), what the corrections and the picture step check of the page images and the crops, and the money. Each is more than a time. The page does not look whether every page of an OCR was read, as that reads the whole extraction of every book.
+- Cost: none.

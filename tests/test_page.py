@@ -14,7 +14,7 @@ import pytest
 
 from test_service import MODEL, make, place, put  # noqa: F401
 from test_views import book
-from ttrpg_extract import panel, paths, service, store
+from ttrpg_extract import builds, panel, paths, service, store
 
 sync_api = pytest.importorskip("playwright.sync_api")
 WORD = "sk-vorl-0123456789abcdef"
@@ -312,7 +312,7 @@ def test_the_books_picked_for_a_build_are_listed_by_name_and_put_in_order_by_arr
     page.get_by_role("checkbox", name="Aaa").check()
     page.click("#bgo")
     sync_api.expect(page.locator("#bsaid")).to_contain_text("Asked for")
-    assert s.builds[-1]["books"] == ["bbb", "aaa"] and s.builds[-1]["id"] == "bbb-aaa-" + s.builds[-1]["kind"]
+    assert s.builds.entries[-1]["books"] == ["bbb", "aaa"] and s.builds.entries[-1]["id"] == "bbb-aaa-" + s.builds.entries[-1]["kind"]
 
 
 def test_a_second_copy_is_deleted_or_kept_from_the_page(opened):
@@ -365,16 +365,16 @@ def test_a_build_is_made_by_settings_a_preset_fills_and_build_again_sends_them_b
     page.fill("#bname", "Lore rules")
     page.click("#bgo")
     sync_api.expect(page.locator("#bsaid")).to_contain_text("Asked for")
-    made = s.builds[-1]
+    made = s.builds.entries[-1]
     assert made["id"] == "lore-rules-custom" and made["settings"]["kinds"] == ["lore", "rule"] and made["settings"]["unread"] is True
     assert made["settings"]["subjects"] == ["fighter", "grey vorls"]
     sync_api.expect(page.locator("#builds")).to_contain_text("Own settings: rule, lore, for every reader, with what no answer covers; only under headings naming fighter, grey vorls")
-    s.builds = [{**made, "state": "done"}]
+    s.builds.entries = [{**made, "state": "done"}]
     page.reload()  # the form is the player version's again: Build again sends the row's settings, not the form's
     tab(page, "build")
     page.get_by_role("button", name="Build again").click()
     sync_api.expect(page.locator("#bsaid")).to_contain_text("Asked for")
-    assert [b["id"] for b in s.builds] == ["lore-rules-custom"] and s.builds[0]["settings"] == made["settings"]
+    assert [b["id"] for b in s.builds.entries] == ["lore-rules-custom"] and s.builds.entries[0]["settings"] == made["settings"]
 
 
 def test_settings_are_saved_under_a_name_picked_again_and_forgotten(opened):
@@ -388,7 +388,7 @@ def test_settings_are_saved_under_a_name_picked_again_and_forgotten(opened):
     page.fill("#bsavename", "  Fighter   SRD ")
     page.click("#bsave")
     sync_api.expect(page.locator('#bsaved option[value="Fighter SRD"]')).to_have_count(1)
-    held = s.saved["Fighter SRD"]
+    held = s.builds.saved["Fighter SRD"]
     assert held["settings"]["subjects"] == ["fighter"] and held["settings"]["kinds"] == ["rule"]
     assert held["layout"] == {"design": "book", "art": "kept", "furniture": True, "columns": None}
     page.locator('#kinds input[value="player"]').check()
@@ -406,7 +406,7 @@ def test_settings_are_saved_under_a_name_picked_again_and_forgotten(opened):
     page.select_option("#bsaved", "Fighter SRD")
     page.click("#bforget")
     sync_api.expect(page.locator('#bsaved option[value="Fighter SRD"]')).to_have_count(0)
-    assert "Fighter SRD" not in s.saved and store.read_json(s.saved_path) == {}
+    assert "Fighter SRD" not in s.builds.saved and store.read_json(s.builds.saved_path) == {}
 
 
 def test_a_built_wiki_in_its_sandbox_shows_a_picture_that_stands_beside_the_books(opened):
@@ -417,7 +417,7 @@ def test_a_built_wiki_in_its_sandbox_shows_a_picture_that_stands_beside_the_book
     there = paths.source_dir(s.root, "aaa") / "assets" / "pictures" / "2.png"
     there.parent.mkdir(parents=True, exist_ok=True)
     there.write_bytes(picture())
-    s.builds = [*s.builds, {"id": "pic-wiki", "kind": "wiki", "books": ["aaa"], "state": "done", "why": "", "files": ["pic-wiki.html"]}]
+    s.builds.entries = [*s.builds.entries, {"id": "pic-wiki", "kind": "wiki", "books": ["aaa"], "state": "done", "why": "", "files": ["pic-wiki.html"]}]
     page.goto(page.url.split("#")[0].rstrip("/") + "/files/_exports/pic-wiki.html")
     page.wait_for_function("document.getElementById('pic').complete")
     assert page.evaluate("document.getElementById('pic').naturalWidth") > 0, "a sandbox has no origin of its own: its pictures are named by the page's address (D138)"
@@ -446,7 +446,7 @@ def test_a_build_is_laid_out_by_settings_of_its_own_and_a_preview_shows_its_firs
 
     def show(book, arguments):
         shown.append(arguments)
-        home = paths.srd_dir(s.root, book) / "preview" / service.PREVIEW_NAME
+        home = paths.srd_dir(s.root, book) / "preview" / builds.PREVIEW_NAME
         home.mkdir(parents=True, exist_ok=True)
         for name in ("page-1.png", "page-1-book-p1.png"):
             (home / name).write_bytes(picture())
@@ -464,16 +464,16 @@ def test_a_build_is_laid_out_by_settings_of_its_own_and_a_preview_shows_its_firs
     page.fill("#bname", "Laid")
     page.click("#bgo")
     sync_api.expect(page.locator("#bsaid")).to_contain_text("Asked for")
-    made = s.builds[-1]
+    made = s.builds.entries[-1]
     assert made["id"] == "laid-player" and made["layout"] == asked
     sync_api.expect(page.locator("#builds")).to_contain_text("in the book's design, with its pictures, without its page furniture, in 2 columns")
-    s.builds = [{**made, "state": "done"}]
+    s.builds.entries = [{**made, "state": "done"}]
     page.reload()  # the form is plain again: Build again sends the row's layout, not the form's
     tab(page, "build")
     sync_api.expect(page.locator('#bdesigns input[value="plain"]')).to_be_checked()
     page.get_by_role("button", name="Build again").click()
     sync_api.expect(page.locator("#bsaid")).to_contain_text("Asked for")
-    assert [b["id"] for b in s.builds] == ["laid-player"] and s.builds[0]["layout"] == asked
+    assert [b["id"] for b in s.builds.entries] == ["laid-player"] and s.builds.entries[0]["layout"] == asked
 
 
 def test_the_layout_is_offered_only_for_a_version_drawn_as_pages(opened):
@@ -599,7 +599,7 @@ def test_a_build_is_deleted_and_the_finished_ones_cleared_after_a_yes_and_a_link
     made.mkdir(parents=True, exist_ok=True)
     for name in ("one-srd.md", "one-srd.json", "two-srd.md", "two-srd.json"):
         (made / name).write_text("x")
-    s.builds = [
+    s.builds.entries = [
         {"id": "one-srd", "kind": "srd", "books": ["aaa"], "state": "done", "why": "", "files": ["one-srd.md"]},
         {"id": "two-srd", "kind": "srd", "books": ["aaa"], "state": "stopped", "why": "", "files": ["two-srd.md"]},
         {"id": "wait-srd", "kind": "srd", "books": ["bbb"], "state": "waiting", "why": "", "files": []},
@@ -622,7 +622,7 @@ def test_a_build_is_deleted_and_the_finished_ones_cleared_after_a_yes_and_a_link
         sync_api.expect(page.locator("#bclear")).to_have_text("Delete the finished and stopped builds (1)")
         page.click("#bclear")
         sync_api.expect(page.locator("#builds")).not_to_contain_text("two-srd")
-        assert [b["id"] for b in s.builds] == ["wait-srd"] and not (made / "two-srd.md").exists()
+        assert [b["id"] for b in s.builds.entries] == ["wait-srd"] and not (made / "two-srd.md").exists()
     finally:
         panel.OPENER[0] = None
 
@@ -661,7 +661,7 @@ def test_a_heading_sorts_its_own_table_and_is_remembered(browser, place):  # noq
 def test_the_build_queue_has_its_own_done_and_sorts(opened):
     s, _, page = opened
     one = lambda name, state: {"id": f"{name}-srd", "kind": "srd", "books": ["aaa"], "state": state, "why": "", "files": []}  # noqa: E731
-    s.builds = [one("b", "done"), one("a", "done"), one("c", "done"), one("d", "waiting"), one("e", "stopped")]
+    s.builds.entries = [one("b", "done"), one("a", "done"), one("c", "done"), one("d", "waiting"), one("e", "stopped")]
     tab(page, "build")
     sync_api.expect(page.locator("#n-build")).to_have_text("1 to do, 3 done, 1 stopped")
     done = page.locator("#l-build-done td b")
@@ -758,7 +758,7 @@ def test_every_tab_fits_the_smallest_screen_and_can_be_read_and_pressed(opened, 
     s.again("ocr", ["bbb"])
     s.once()
     s.control.names["bbb"] = "The Exceedingly Long and Thoroughly Annotated Compendium of Tumbling Vorls"
-    s.builds = [{"id": f"{x}-srd", "kind": "srd", "books": ["aaa", "bbb"], "state": x, "why": "a reason", "files": ["x.pdf"]} for x in ("waiting", "stopped", "done")]
+    s.builds.entries = [{"id": f"{x}-srd", "kind": "srd", "books": ["aaa", "bbb"], "state": x, "why": "a reason", "files": ["x.pdf"]} for x in ("waiting", "stopped", "done")]
     panel._steps[1] = None
     page.set_viewport_size({"width": 1366, "height": 768})
     page.emulate_media(color_scheme=scheme)

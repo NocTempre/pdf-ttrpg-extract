@@ -45,8 +45,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from . import connections, copies, folders, modeltasks, naming, ocr, outline, paths, runs, store, stream, tagger
-from .calibration import Calibration
+from . import builds, composed, connections, copies, folders, modeltasks, naming, ocr, outcomes, outline, paths, runs, steps, store, stream, tagger
+from .outcomes import EXIT_OK, EXIT_REFUSED, CutShort
 
 HOME = "_service"
 """The service's own folder in the data directory. No book alias starts with '_'."""
@@ -57,26 +57,14 @@ TRIES = 3
 CHARS_PER_TOKEN = 2.0
 """Characters a token is taken to hold when a batch is sized. Low on purpose: the size is a limit and not a guess."""
 
-EXIT_OK, EXIT_REFUSED, EXIT_GATE = 0, 2, 3
-
 ROOM = 2e9
 """Bytes kept free on the disk. No stage is started with less: a full disk stops more than this service."""
 
 
-FEATURES = {
-    "outline": "Where each book's parts begin",
-    "fixes": "Corrections: where the extraction, the OCR and the page image disagree, what the page prints (stored beside the extraction, not applied)",
-    "depicts": "Pictures: what each shows (a creature, a map, a character, a diagram, an ornament...) and short subject words, to search and filter them by",
-    "tag": "Game mechanics: where each is defined and used",
-    "parts": "The parts of each rule",
-    "ties": "Amounts: what each is of, and when it holds",
-    "sort": "What each passage is, and who may read it: anyone, the judge, or nobody before play, a spoiler (the Builds tab needs this)",
-    "compact": "Terse lines: each section's sentences said again in fewer words, each line citing them (the ultra-lite needs this, D148)",
-    "reread": "A second reading of the terse lines, naming what they lose; a section is printed in them only when read again with nothing lost",
-}
+FEATURES = {step.key: step.asks for step in steps.ASKED}
 """What a model is asked, each by the command of that name, and said for a person."""
 
-KEPT = (("outline", "outline"), ("fixes", "fixes"), ("depicts", "depicts"), ("tag", "tags"), ("parts", "parts"), ("ties", "ties"), ("sort", "sort"), ("compact", "compact"), ("reread", "reread"))
+KEPT = tuple((step.key, step.folder) for step in steps.ASKED)
 """Each feature and the folder of a book its runs are kept in."""
 
 PRICES = {"claude-haiku-5-5": (0.05, 0.25), "claude-sonnet-5-5": (1.0, 5.0), "claude-opus-5-5": (2.0, 10.0)}
@@ -99,12 +87,7 @@ block, whatever the outline says, and is sent without one."""
 
 
 REDO: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
-    "all": (("",), ()),
-    "images": (("source/{book}.manifest.json",), ("source",)),
-    "stream": (("stream",), ("stream",)),
-    "ocr": (("ocr", "readings.json"), ("ocr", "readings")),
-    **{feature: ((folder,), (feature, f"{feature}-collect", *(("requests",) if feature == "tag" else ()))) for feature, folder in KEPT},
-    "compact": (("compact", "reread"), ("compact", "compact-collect", "reread", "reread-collect")),  # a second reading is of the lines set aside
+    step.redo: (step.clears, () if step.redo == "all" else steps.forgets(step)) for step in steps.TABLE if step.redo
 }
 """A step a person can have done again -> (what of the book's folder is set aside, the stages whose failures are forgotten). "all" is the whole folder and every failure."""
 
@@ -499,15 +482,8 @@ class Register:
 # --------------------------------------------------------------------------
 
 
-def _mtime(*files: Path) -> int:
-    return max((p.stat().st_mtime_ns for p in files if p.exists()), default=0)
-
-
+_mtime = steps.newest
 _turns = runs.turns
-
-
-class CutShort(Exception):
-    """A person stopped the stage that ran. It is not a failure, and what it had stored is kept."""
 
 
 class Control:
@@ -608,8 +584,6 @@ Runner = Callable[[str, str, Sequence[str]], int]
 """(book, stage, the command's arguments) -> its exit code."""
 
 
-PREVIEW_NAME = "build-tab"
-"""The folder under a book's srd/preview the Builds tab's preview is drawn in."""
 PREVIEW_SECONDS = 300
 """A preview is stopped when it takes longer."""
 
@@ -634,16 +608,12 @@ class Service:
         self.lines: deque[tuple[float, str]] = deque(maxlen=200)
         self.control = Control(root / HOME / "control.json")
         self.now: dict = {}  # the stage that runs: book, stage, since
-        self.builds_path = self.root / "_service" / "builds.json"
-        self.builds: list[dict] = store.read_json(self.builds_path) if self.builds_path.exists() else []  # type: ignore[assignment]
-        self.saved_path = self.root / "_service" / "saved-settings.json"
-        self.saved: dict[str, dict] = {n: self._kept(v) for n, v in (store.read_json(self.saved_path) if self.saved_path.exists() else {}).items()}  # type: ignore[union-attr]
         self.process: subprocess.Popen | None = None
         self.show = self._show  # draws a preview, apart from the step that runs (D147)
-        self._previewing = threading.Lock()
         self.cutting = False
         self.twins: list[tuple[str, str, str, str]] = []  # files refused: name, the book they are, the book's own file, `copy` or `watermark` (D136)
         self.books: list[Book] = []
+        self.builds = builds.Builds(root, self)
         self.before: dict[str, str] = {}  # how far each book was on the pass before
         self.needs: dict[str, str] = {}
         self.sizes: dict[tuple, tuple[dict[str, int], int]] = {}
@@ -795,7 +765,7 @@ class Service:
     def _command(self, book: str, stage: str, arguments: Sequence[str]) -> int:
         log = self._log(book, stage)
         log.parent.mkdir(parents=True, exist_ok=True)
-        env = {**os.environ, "PYTHONUNBUFFERED": "1"}  # what a command prints reaches its log as it goes, so the page can show how far it is
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", outcomes.PLACE: str(outcomes.clear(log))}  # what a command prints reaches its log as it goes, so the page can show how far it is
         own = self.settings.connections.get(connections.ANTHROPIC)
         if stage in ASKS_A_MODEL and (key := own.key if own and own.key else self.settings.api_key):
             env["ANTHROPIC_API_KEY"] = key
@@ -944,18 +914,21 @@ class Service:
         found = [r for r in self.live(book, feature) if (r / "raw.jsonl").exists()]
         if not found or not (blocks := paths.blocks_path(self.root, book)).exists():
             return ""
-        whys = []
-        for run in found:
-            key = (run, *(_mtime(run / name) for name in ("batch.json", "requests.jsonl", "raw.jsonl")), _mtime(blocks))
-            if key not in self.looked:
-                if _mtime(blocks) != self.extractions.get(book, (0, ""))[0]:
-                    self.extractions[book] = _mtime(blocks), store.load_blocks(self.root, book).extraction_id
-                by_id = lambda: {b.id: b for b in store.load_blocks(self.root, book).blocks}  # noqa: E731
-                self.looked = {k: v for k, v in self.looked.items() if k[0] != run} | {key: runs.look(run, extraction=self.extractions[book][1], blocks=by_id).why}
-            whys.append(self.looked[key])
+        whys = [self.unfit(book, run) for run in found]
         if feature == "tag":  # the index is still built from answers of before the record was kept (`cli._answers_other_requests`)
             whys = ["" if why == runs.NO_RECORD else why for why in whys]
         return "" if "" in whys else whys[0]
+
+    def unfit(self, book: str, run: Path) -> str:
+        """`runs.look` at one run of a book, looked up again only when a file of it changed."""
+        blocks = paths.blocks_path(self.root, book)
+        key = (run, *(_mtime(run / name) for name in ("batch.json", "requests.jsonl", "raw.jsonl")), _mtime(blocks))
+        if key not in self.looked:
+            if _mtime(blocks) != self.extractions.get(book, (0, ""))[0]:
+                self.extractions[book] = _mtime(blocks), store.load_blocks(self.root, book).extraction_id
+            by_id = lambda: {b.id: b for b in store.load_blocks(self.root, book).blocks}  # noqa: E731
+            self.looked = {k: v for k, v in self.looked.items() if k[0] != run} | {key: runs.look(run, extraction=self.extractions[book][1], blocks=by_id).why}
+        return self.looked[key]
 
     def estimate(self, books: Sequence[str], features: Sequence[str], model: str, again: bool = True) -> dict:
         """The most asking `model` for these tasks of these books could cost,
@@ -1180,7 +1153,7 @@ class Service:
         rest of a step the last one is kept. Then the stored runs asked for
         are put in use."""
         for book, asked in list(self.control.redo.items()):
-            home, failed = paths.book_dir(self.root, book), self._failed(book)
+            home, failed = paths.book_dir(self.root, book), self.failed(book)
             for step in ["all"] if "all" in asked else asked:
                 names, forgotten = REDO[step]
                 asks = list(FEATURES) if step == "all" else [step] if step in FEATURES else []
@@ -1217,274 +1190,22 @@ class Service:
             self.before.pop(book, None)
             self.control.change(lambda b=book: self.control.use.pop(b, None))
 
-    @staticmethod
-    def _kept(held: object) -> dict:
-        """What a name holds: {"settings", "layout"}. A name saved before it
-        held a layout (D145) is laid out plain."""
-        from .booklayout import PLAIN
-
-        if isinstance(held, Mapping) and isinstance(held.get("settings"), Mapping):
-            return {"settings": dict(held["settings"]), "layout": dict(held.get("layout") or PLAIN.settings())}
-        return {"settings": dict(held) if isinstance(held, Mapping) else {}, "layout": PLAIN.settings()}
-
-    def save_settings(self, name: str, settings: object, layout: object = None) -> None:
-        """Keep a build's settings under a name the Builds tab offers again: a
-        reader of the owner's own, such as a class's SRD or what a domain's
-        holder reads, made of kinds, readers and subjects (D145), with how it
-        is laid out (D147; plain with the stored redactions, Markdown only)."""
-        from .booklayout import PLAIN, Settings
-        from .sorting import Recipe
-
-        name = " ".join(str(name).split())
-        if not 1 <= len(name) <= 60:
-            raise ValueError("a name for settings is 1 to 60 characters")
-        if not isinstance(settings, Mapping):
-            raise ValueError("no settings were given")
-        recipe = Recipe.of(settings)
-        laid = PLAIN if recipe.redact else Settings.of(layout)
-        self.saved = {**self.saved, name: {"settings": recipe.settings(), "layout": laid.settings()}}
-        store.write_json(self.saved_path, self.saved)
-
-    def forget_settings(self, name: str) -> None:
-        """Forget settings kept under a name; the builds made by them keep theirs."""
-        self.saved = {k: v for k, v in self.saved.items() if k != name}
-        store.write_json(self.saved_path, self.saved)
-
-    def build(self, kind: str, books: Sequence[str], name: str = "", settings: Mapping | None = None, layout: Mapping | str | None = None) -> None:
-        """Ask for one version of one or several books, by a preset's name or
-        by its settings (D140), laid out by `layout` (D147; plain when none,
-        and always plain with the stored redactions, which are Markdown only).
-        A book whose passages are not sorted, or that lacks what the layout
-        reads, goes to the top of the queue, and the build waits."""
-        from .booklayout import PLAIN, Settings
-        from .sorting import APART, BUILDS, Recipe, preset_of, recipe_of
-
-        known = {b.alias for b in self.books if b.alias}
-        books = list(dict.fromkeys(books)) if isinstance(books, list) else []
-        if kind not in BUILDS:
-            raise ValueError("no such version")
-        if not books or not all(isinstance(b, str) and b in known for b in books):
-            raise ValueError("no book is picked, or one is not known")
-        held, laid = None, None
-        if kind not in APART:
-            recipe = Recipe.of(settings) if settings is not None else recipe_of(kind)
-            kind, held, laid = preset_of(recipe), recipe.settings(), (PLAIN if recipe.redact else Settings.of(layout)).settings()
-        base = re.sub(r"[^a-z0-9]+", "-", (str(name) or "-".join(self.label(b) for b in books)).lower()).strip("-")[:60].strip("-") or "build"
-        ident = f"{base}-{kind}"
-        if any(b["id"] == ident and (b["books"] != books or self.settings_of(b) != held or self._laid(b) != laid) for b in self.builds):  # two books of one title, or one name given twice: a build replaces only its own
-            told = " ".join(books) + (json.dumps(held, sort_keys=True) if kind == "custom" else "") + (json.dumps(laid, sort_keys=True) if laid and laid != PLAIN.settings() else "")
-            ident = f"{base[:52].strip('-')}-{hashlib.sha256(told.encode()).hexdigest()[:6]}-{kind}"
-        self.builds = [*(b for b in self.builds if b["id"] != ident), {"id": ident, "kind": kind, "books": books, "settings": held, "layout": laid, "state": "waiting", "why": "", "files": []}]
-        store.write_json(self.builds_path, self.builds)
-        late = [b for b in books if self.unsorted(b, kind, held) or self.unlaid(b, laid)]
-        if late:
-            self.control.ask("include", late, known)
-            self.control.ask("first", late, known)
-        self.control.wake.set()
-
-    @staticmethod
-    def layout_of(build: Mapping) -> dict | None:
-        """How a build is laid out (D147); one asked for before a build held
-        it is plain, and a TiddlyWiki has none. A layout this program no
-        longer takes raises ValueError."""
-        from .booklayout import Settings
-        from .sorting import APART
-
-        return None if build["kind"] in APART else Settings.of(build.get("layout")).settings()
-
-    @staticmethod
-    def _laid(build: Mapping) -> dict | None:
-        """`layout_of`, or what is held when this program no longer takes it."""
-        try:
-            return Service.layout_of(build)
-        except ValueError:
-            return build.get("layout")
-
-    def unlaid(self, book: str, layout: Mapping | None) -> str:
-        """Why a book cannot be laid out so yet, or '': its design is read by
-        the stream step, and its pictures cropped by the source step."""
-        if not layout:
-            return ""
-        if layout.get("design") == "book" and not stream.finished(paths.stream_dir(self.root, book), paths.blocks_path(self.root, book)):
-            failed = self._failed(book).get("stream")
-            return f"its design is not read: the stream step stopped: {failed['why']}" if failed else "its design is not read yet: the stream step reads it"
-        if layout.get("art") == "kept" and not (paths.source_dir(self.root, book) / "assets" / "pictures.json").exists():
-            failed = self._failed(book).get("source")
-            return f"its pictures are not cropped: the source step stopped: {failed['why']}" if failed else "its pictures are not cropped yet: the source step crops them"
-        return ""
-
-    def preview(self, book: str, kind: str, settings: Mapping | None = None, layout: Mapping | str | None = None) -> dict:
-        """The first pages of one book's build by these settings, drawn as
-        pictures beside the book's own pages, by a command of its own, one at
-        a time and apart from the step that runs (D147). A book that is not
-        ready is said so; nothing is queued for a preview."""
-        from urllib.parse import quote
-
-        from .booklayout import Settings
-        from .sorting import APART, PRESETS, Recipe, preset_of, recipe_of
-
-        known = {b.alias: b for b in self.books if b.alias}
-        if book not in known:
-            raise ValueError("no book is picked, or one is not known")
-        if kind not in (*PRESETS, "custom"):
-            raise ValueError("a TiddlyWiki or the rule snips have no pages to preview" if kind in APART else "no such version")
-        recipe = Recipe.of(settings) if settings is not None else recipe_of(kind)
-        if recipe.redact:
-            raise ValueError("a build with the stored redactions is Markdown only: it has no pages to preview")
-        kind, held, laid = preset_of(recipe), recipe.settings(), Settings.of(layout).settings()
-        if why := self.unsorted(book, kind, held) or self.unlaid(book, laid):
-            raise ValueError(f"{self.label(book)}: {why}")
-        if not self._previewing.acquire(blocking=False):
-            raise ValueError("a preview is being drawn; ask again when it is shown")
-        home = paths.srd_dir(self.root, book) / "preview" / PREVIEW_NAME
-        try:
-            (home / "preview.json").unlink(missing_ok=True)
-            code = self.show(book, [
-                "preview", "--book", book, "--kind", kind, *(["--settings", json.dumps(held)] if kind == "custom" else []),
-                "--layout", json.dumps(laid), "--pdfs", json.dumps({book: str(known[book].pdf)}), "--name", PREVIEW_NAME,
-            ])
-        finally:
-            self._previewing.release()
-        said = home / "preview.json"
-        if code != EXIT_OK or not said.is_file():
-            raise ValueError(self._why(book, "preview", EXIT_REFUSED if code is None else code))
-        found: dict = store.read_json(said)  # type: ignore[assignment]
-        at, stamp = f"/files/{quote(book)}/srd/preview/{PREVIEW_NAME}/", said.stat().st_mtime_ns  # a new preview is a new address, never one the browser holds
-        return {
-            "book": book, "pages": [f"{at}{n}?v={stamp}" for n in found["pages"]], "sources": [f"{at}{n}?v={stamp}" if n else None for n in found["sources"]],
-            "why_no_source": found["why_no_source"], "nodes": found["nodes"], "of": found["of"], "clean": found["clean"], "seconds": found["seconds"],
-        }
-
     def _show(self, book: str, arguments: Sequence[str]) -> int | None:
         """A preview's command, with its own log and a time it must end by; None when it was stopped for taking longer."""
         log = self._log(book, "preview")
         log.parent.mkdir(parents=True, exist_ok=True)
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", outcomes.PLACE: str(outcomes.clear(log))}
         with open(log, "w", encoding="utf-8") as fh:
             try:
                 return subprocess.run(
                     [sys.executable, "-X", "utf8", "-m", "ttrpg_extract.cli", "--data-dir", str(self.root), *arguments],
-                    stdout=fh, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUNBUFFERED": "1"}, timeout=PREVIEW_SECONDS, check=False,
+                    stdout=fh, stderr=subprocess.STDOUT, env=env, timeout=PREVIEW_SECONDS, check=False,
                 ).returncode
             except subprocess.TimeoutExpired:
-                fh.write(f"REFUSED: the preview took longer than {PREVIEW_SECONDS} s and was stopped\n")
+                why = f"REFUSED: the preview took longer than {PREVIEW_SECONDS} s and was stopped"
+                fh.write(f"{why}\n")
+                outcomes.write(log, outcomes.Outcome(outcomes.REFUSED, why))
                 return None
-
-    @staticmethod
-    def settings_of(build: Mapping) -> dict | None:
-        """The settings a build is made by; a build asked for before they were held has its preset's."""
-        from .sorting import PRESETS
-
-        held = build.get("settings")
-        return held if held is not None or build["kind"] not in PRESETS else PRESETS[build["kind"]].recipe.settings()
-
-    def unsorted(self, book: str, kind: str, settings: Mapping | None = None) -> str:
-        """Why a version of the book cannot be built yet, or ''."""
-        if kind == "wiki":
-            return "" if (paths.source_dir(self.root, book) / f"{book}.md").exists() else "its source document is not made yet"
-        if kind == "snips":
-            return "" if (paths.tagstore_dir(self.root, book) / "tags.jsonl").exists() else "its tag store is not made yet: it is made with the source document"
-        home = paths.book_dir(self.root, book)
-        from .sorting import READERS, Recipe, recipe_of
-
-        recipe = Recipe.of(settings) if settings is not None else recipe_of(kind)  # stored readings alone make a build that withholds no reader's passages
-        if recipe.redact and not any(paths.srd_redactions_dir(self.root, book).glob("*.json")):
-            return "it has no stored redaction: the build takes the setting's names out with the redactions stored by the srd-redact command"
-        for feature, what in (("compact", "its terse lines"), ("reread", "the second reading of its terse lines")):
-            if recipe.compact and (why := self.unusable(book, feature)):
-                return f"{what} cannot be used: {why}"
-        if recipe.compact and not any((home / "compact").glob("*/*/raw.jsonl")):
-            if any((home / "compact").glob("*/*/batch.json")):
-                return "its terse lines are being written at the API"
-            return "it has no stored terse lines: they are asked with the compact command and read again with the reread command"
-        if recipe.compact and not any((home / "reread").glob("*/*/raw.jsonl")):
-            if any((home / "reread").glob("*/*/batch.json")):
-                return "its terse lines are being read again at the API"
-            return "its terse lines are not read again yet: a section is printed in them only once a second reading finds nothing lost"
-        if self.has_answer(book, "sort") or (recipe.labels and recipe.readers == set(READERS) and any(paths.srd_readings_dir(self.root, book).glob("*.json"))):
-            return ""
-        if why := self.unusable(book, "sort"):
-            return f"its sorted passages cannot be used: {why}"
-        if any((home / "sort").glob("*/*/batch.json")):
-            return "its passages are being sorted at the API"
-        if not self.settings.sort_model:
-            return "no model is picked to sort its passages (Models and spending)"
-        said = next((n for b in self.books if b.alias == book for n in b.notes if n.startswith("no sort: ")), "")
-        return said.removeprefix("no sort: ") or "it is in the queue"
-
-    def _build(self) -> None:
-        """Make each version asked for whose books are ready."""
-        from .booklayout import PLAIN
-
-        for one in [b for b in self.builds if b["state"] == "waiting"]:
-            if self.control.paused:
-                return
-            try:
-                laid = self.layout_of(one)
-                one["why"] = self.halt() or "; ".join(f"{b}: {why}" for b in one["books"] if (why := self.unsorted(b, one["kind"], self.settings_of(one)) or self.unlaid(b, laid)))
-            except ValueError as error:  # settings this program no longer takes
-                one.update(state="stopped", why=f"its settings: {error}")
-                store.write_json(self.builds_path, self.builds)
-                continue
-            if one["why"]:
-                continue
-            first, *more = one["books"]
-            stage = one["kind"] if one["kind"] in ("wiki", "snips") else "export"
-            self.now = {"book": "_exports", "stage": stage, "build": one["id"], "books": list(one["books"]), "since": time.time()}
-            try:
-                with_more = ["--with", *more] if more else []
-                if stage != "export":
-                    code = self.run("_exports", stage, [stage, "--book", first, *with_more, "--name", one["id"]])
-                else:
-                    held = ["--settings", json.dumps(self.settings_of(one))] if one["kind"] == "custom" else []
-                    held += ["--layout", json.dumps(laid)] if laid and laid != PLAIN.settings() else []
-                    held += ["--pdfs", json.dumps({b.alias: str(b.pdf) for b in self.books if b.alias in one["books"]})] if laid and laid["design"] == "book" else []
-                    code = self.run("_exports", "export", ["export", "--book", first, *with_more, "--kind", one["kind"], *held, "--name", one["id"]])
-            except CutShort:
-                one["why"] = "stopped by you; build it again when you want it"
-                code = None
-            finally:
-                self.now = {}
-            made = paths.exports_dir(self.root) / f"{one['id']}.json"
-            if code in (EXIT_OK, EXIT_GATE) and made.exists():
-                found: dict = store.read_json(made)  # type: ignore[assignment]
-                one.update(state="done", files=found["files"], books_made=found["books"], why="" if found["checks_clean"] else "a check found something to look at; the log says what")
-                self.say(f"built {one['id']}")
-            else:
-                one.update(state="stopped", why=one["why"] or self._why("_exports", stage, EXIT_REFUSED if code is None else code))
-            store.write_json(self.builds_path, self.builds)
-
-    def drop_build(self, ident: str) -> int:
-        """Delete one build: its entry and its own files in the data directory
-        (a file another build also lists stays). Not while it is being made.
-        A copy already sent to the 'out' folder stays: the service deletes
-        nothing there. Returns the files deleted (D154)."""
-        one = next((b for b in self.builds if b["id"] == ident), None)
-        if one is None:
-            raise ValueError("no such build")
-        if self.now.get("build") == ident:
-            raise ValueError("it is being built; stop it first")
-        keep = {f for b in self.builds if b is not one for f in b.get("files", ())}
-        home = paths.exports_dir(self.root)
-        gone = 0
-        for name in {*one.get("files", ()), f"{ident}.json"} - keep:
-            if not name or "/" in name or "\\" in name or name in (".", "..") or Path(name).name != name:
-                continue  # only a bare name directly in the folder of builds
-            made = home / name
-            if made.is_file():
-                made.unlink()
-                gone += 1
-        self.builds = [b for b in self.builds if b is not one]
-        store.write_json(self.builds_path, self.builds)
-        self.say(f"build {ident} deleted, {gone} file(s)")
-        return gone
-
-    def clear_builds(self) -> int:
-        """Delete every build that is done or stopped, and its files; one
-        waiting or being made stays. Returns the builds deleted."""
-        cleared = [b["id"] for b in self.builds if b["state"] in ("done", "stopped") and self.now.get("build") != b["id"]]
-        for ident in cleared:
-            self.drop_build(ident)
-        return len(cleared)
 
     def where(self, found: Path) -> dict:
         """Where a file of the data directory is, for a person to find it: in
@@ -1508,18 +1229,14 @@ class Service:
         there = [b.alias for b in self.books if b.alias and b.alias not in skip]
         return [*(a for a in first if a in there), *(a for a in there if a not in first)]
 
-    def _why(self, book: str, stage: str, code: int) -> str:
+    def why(self, book: str, stage: str, code: int) -> str:
         """The line a stage ended on: its refusal, or the last it printed."""
-        log = self._log(book, stage)
-        lines = [x.strip() for x in log.read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()] if log.exists() else []
-        refused = [x for x in lines if x.startswith("REFUSED")]
-        why = (refused or lines or [f"exit {code}"])[-1]
-        return why if len(why) <= 300 else f"{why[:119]}\u2026{why[-180:]}"  # a program's error says what failed first and why last
+        return outcomes.read(self._log(book, stage), code).why
 
     def _failures(self, book: str) -> Path:
         return self.root / HOME / "failed" / f"{book}.json"
 
-    def _failed(self, book: str) -> dict:
+    def failed(self, book: str) -> dict:
         path = self._failures(book)
         return store.read_json(path) if path.exists() else {}  # type: ignore[return-value]
 
@@ -1539,11 +1256,25 @@ class Service:
 
     def stopped(self, book: Book, stage: str, reads: int) -> bool:
         """Whether the stage failed before on the same inputs and is not to be tried again."""
-        before = self._failed(book.alias).get(stage)
+        before = self.failed(book.alias).get(stage)
         if not before or self._again(book.alias) or before["reads"] != reads or not (before["refused"] or before["tries"] >= TRIES):
             return False
         book.waits, book.state, book.needs_you = True, f"{stage} stopped", before["why"]
         return True
+
+    def perform(self, book: str, stage: str, arguments: Sequence[str], fine: tuple[int, ...], **shown: object) -> int:
+        """Run one command as the step that runs, shown on the page with what
+        else is `shown`. `CutShort` when a person stopped it."""
+        self.now = {"book": book, "stage": stage, "since": time.time(), **shown}
+        try:
+            code = self.run(book, stage, arguments)
+        finally:
+            self.now = {}
+            cut, self.cutting = self.cutting, False
+        if cut and code not in fine:
+            self.say(f"{shown.get('build') or f'{book}: {stage}'} stopped by you")
+            raise CutShort
+        return code
 
     def do(self, book: Book, stage: str, arguments: Sequence[str], reads: int, fine: tuple[int, ...] = (EXIT_OK,), halts: bool = True) -> bool:
         """Run one stage, unless it failed before on the same inputs. `reads`
@@ -1554,23 +1285,15 @@ class Service:
             book.waits, book.state = True, why
             return False
         path = self._failures(book.alias)
-        failed = self._failed(book.alias)
+        failed = self.failed(book.alias)
         before = failed.get(stage)
         self.say(f"{book.alias}: {stage}")
-        self.now = {"book": book.alias, "stage": stage, "since": time.time()}
-        try:
-            code = self.run(book.alias, stage, arguments)
-        finally:
-            self.now = {}
-            cut, self.cutting = self.cutting, False
-        if cut and code not in fine:
-            self.say(f"{book.alias}: {stage} stopped by you")
-            raise CutShort
+        code = self.perform(book.alias, stage, arguments, fine)
         if code in fine:
             if failed.pop(stage, None) is not None:
                 store.write_json(path, failed)
             return True
-        why, refused = self._why(book.alias, stage, code), code == EXIT_REFUSED
+        why, refused = self.why(book.alias, stage, code), code == EXIT_REFUSED
         tries = 1 + (before["tries"] if before and before["reads"] == reads and not self._again(book.alias) else 0)
         path.parent.mkdir(parents=True, exist_ok=True)
         store.write_json(path, {**failed, stage: {"reads": reads, "refused": refused, "tries": tries, "why": why}})
@@ -1582,53 +1305,30 @@ class Service:
 
     def advance(self, book: Book) -> None:
         """Take one book as far as it goes on this pass."""
-        root, alias, s = self.root, book.alias, self.settings
-        blocks, profile = paths.blocks_path(root, alias), paths.profile_path(root, alias)
-        pdf = ["--pdf", str(book.pdf)]
-        if not blocks.exists():
-            if not self.do(book, "extract", ["extract", "--book", alias, str(book.pdf), "--device", s.device], _mtime(book.pdf)):
+        at = steps.At(self.root, book.alias, book.pdf)
+        for step in steps.HERE:
+            if step.early and not self._make(book, step, at):
                 return
-        if not profile.exists():
-            if not self.do(book, "profile", ["profile", "--book", alias], _mtime(blocks)):
-                return
-        if not stream.finished(paths.stream_dir(root, alias), blocks):
-            # Without it a book's tables and pictures are read as the page stands, so the rest goes on without it.
-            if not self.do(book, "stream", ["stream", "--book", alias, *pdf], _mtime(book.pdf, blocks)):
-                book.waits = False
-        read = paths.ocr_dir(root, alias)
-        if s.ocr and not ocr.finished(read, store.load_blocks(root, alias).page_sizes):
-            threads = ["--threads", str(s.ocr_threads)] if s.ocr_threads else []
-            # Without its OCR a book still has a source document, so the rest goes on.
-            if not self.do(book, "ocr", ["ocr", "--book", alias, *pdf, "--device", s.ocr_device, *threads], _mtime(book.pdf, blocks)):
-                book.waits = False
-        answered = self._outline(book, _mtime(blocks, profile))
+        self._outline(book, _mtime(at.blocks, at.profile))
         if book.waits:
             return
         self._asks(book)
-        manifest = paths.source_dir(root, alias) / f"{alias}.manifest.json"
-        # The stream says which tables and pictures the page prints turned (D131).
-        made_from = _mtime(blocks, profile, *answered, *self._stored_tags(alias), paths.stream_dir(root, alias) / "style.json")
-        # A source drawn before its pictures kept a record of what they were drawn from is drawn again, once: a free step (D150).
-        # So is one drawn before its crops' record named a profile, which the picture step waits for (D153).
-        drawn = paths.source_audit_record(root, alias)
-        record = store.read_json(drawn) if drawn.exists() else None
-        if _mtime(manifest) < made_from or not (isinstance(record, dict) and record.get("crops")):
-            if not self.do(book, "source", ["source", "--book", alias, *pdf], made_from, fine=(EXIT_OK, EXIT_GATE)):
+        for step in steps.HERE:
+            if not step.early and not self._make(book, step, at):
                 return
-        if _mtime(paths.abbreviations_path(root, alias)) < (newest := _mtime(blocks, profile)):
-            self.do(book, "abbreviations", ["abbreviations", "--book", alias], newest)
-        if _mtime(paths.navigation_path(root, alias)) < (newest := _mtime(blocks, profile, *answered, paths.stream_dir(root, alias) / "document.json")):
-            self.do(book, "navigation", ["navigation", "--book", alias], newest)
-        compared = paths.readings_path(root, alias)
-        if ocr.finished(read, {}) and _mtime(compared) < (newest := _mtime(blocks, profile, read / ocr.META)):
-            self.do(book, "readings", ["readings", "--book", alias], newest)
         if not book.state:
             book.state = "done"
 
-    def _stored_tags(self, alias: str) -> list[Path]:
-        """Collected answers of runs made by hand or by a later stage: `source` reads them all."""
-        home = paths.book_dir(self.root, alias)
-        return [p for folder in ("tags", "audience", "parts", "ties", "sort", "srd") for p in (home / folder).rglob("*.json*") if p.name not in ("requests.jsonl", "batch.json", "answers.jsonl")] if home.is_dir() else []
+    def _make(self, book: Book, step: steps.Step, at: steps.At) -> bool:
+        """Run what a step made here has out of date; False when the book goes no further."""
+        for stage in step.stages if step.on(self.settings) else ():
+            if not stage.ready(at) or stage.current(at):
+                continue
+            if not self.do(book, stage.name, [stage.name, "--book", book.alias, *stage.words(at, self.settings)], stage.reads(at), fine=stage.fine):
+                if stage.vital:
+                    return False
+                book.waits = False
+        return True
 
     # -- what a model is asked beyond the outline ------------------------
 
@@ -1647,7 +1347,7 @@ class Service:
         read = {"outline": (), "reread": ("outline", "compact")}.get(feature, ("outline",))  # the runs its requests are made from
         key = (alias, feature, reads, _mtime(*(r / "raw.jsonl" for f in read for r in self.live(alias, f))))
         if earlier or key not in self.sizes:
-            cal = Calibration(store.load_blocks(self.root, alias), store.load_profile(self.root, alias))
+            cal = composed.calibration(self.root, alias)
             made = modeltasks.plan(self.root, cal, feature)
             asked = modeltasks.ask(self.root, cal, made, name, "" if at == connections.ANTHROPIC else at)
             size = asked.size, TAG_TOKENS if feature == "tag" else made.max_tokens
@@ -1679,19 +1379,15 @@ class Service:
             model = self.model(alias, feature)
             if not model or self.halt():
                 continue
-            if feature not in ("tag", *LACKS) and not self.has_answer(alias, "outline"):
-                why = self.unusable(alias, "outline")
-                self._note(book, f"no {feature}", "it goes by the book's outline, and " + (f"the one stored cannot be used: {why}" if why else "there is none"))
+            if missing := next((step for step in steps.answers_needed(feature) if not self.has_answer(alias, step.key)), None):
+                why, (goes_by, stored, none) = self.unusable(alias, missing.key), missing.without
+                self._note(book, f"no {feature}", f"{goes_by}, and " + (f"{stored} cannot be used: {why}" if why else none))
                 continue
             if feature == "depicts" and self.no_pictures(alias):
                 self._note(book, "no depicts", "")  # nothing to ask: the step stands done
                 continue
             if feature in LACKS and (lacks := getattr(self, LACKS[feature])(alias)):
                 self._note(book, f"no {feature}", f"it waits for {lacks}")
-                continue
-            if feature == "reread" and not self.has_answer(alias, "compact"):
-                why = self.unusable(alias, "compact")
-                self._note(book, "no reread", "it reads the terse lines again, and " + (f"those stored cannot be used: {why}" if why else "none are collected"))
                 continue
             if self.stopped(book, feature, reads):
                 book.waits = False
@@ -1719,7 +1415,7 @@ class Service:
                     out.append(feature)
                 continue
             # As for the outline: a refusal sends nothing, and after a crash the money stays counted.
-            if sent is None and self._failed(alias).get(feature, {}).get("refused"):
+            if sent is None and self.failed(alias).get(feature, {}).get("refused"):
                 self.purse.release(ident)
             book.waits = False
         self._note(book, "sent to a model, no answer yet", ", ".join(out))
@@ -1795,18 +1491,19 @@ class Service:
             self._answered(book.alias, feature, sent)
             self.say(f"{book.alias}: {feature} answered")
             return True
-        why = self._why(book.alias, stage, EXIT_REFUSED)
-        if why.startswith("REFUSED") and [book.alias, feature] in self.control.cancelled:
+        end = outcomes.read(self._log(book.alias, stage), code)
+        why, refused = end.why, end.ended == outcomes.REFUSED
+        if refused and [book.alias, feature] in self.control.cancelled:
             self._give_up(book.alias, feature, sent, why)
-        elif why.startswith("REFUSED"):
+        elif refused:
             book.needs_you = why
-        elif turns and "; it waits: " in why:
-            self._note(book, "waiting for the model", why.split("; it waits: ", 1)[1])
+        elif turns and end.waits:
+            self._note(book, "waiting for the model", end.waits)
             self.turn_until = 0.0  # the place that answers is away or has had enough: the other books would hear the same
         elif cut:
             self.say(f"{book.alias}: {stage} stopped by you; it goes on with the next round")
             self.turn_until = 0.0
-        elif turns and ": in_progress" in why:
+        elif turns and end.ended == outcomes.OUT:
             self.more = True
         elif turns:  # it broke down: not again before the next round
             self._note(book, f"{feature} broke down", why)
@@ -1883,7 +1580,7 @@ class Service:
             self.purse.reserve(ident, book.alias, "outline", model, usd)
             if not self.do(book, "outline", [*command, "--max-tokens", str(cap), "--yes-spend"], reads, halts=False):
                 # A refusal sends nothing. A crash may have come after the batch went out, so its money stays counted.
-                if not batch.exists() and self._failed(book.alias).get("outline", {}).get("refused"):
+                if not batch.exists() and self.failed(book.alias).get("outline", {}).get("refused"):
                     self.purse.release(ident)
                 book.waits = False  # the source document does not need it
                 return []
@@ -1895,13 +1592,13 @@ class Service:
         if code == EXIT_OK:
             self._answered(book.alias, "outline", batch)
             return sorted(home.glob("*/raw.jsonl"))
-        why = self._why(book.alias, "outline-collect", code)
+        end = outcomes.read(self._log(book.alias, "outline-collect"), code)
         if _turns(batch):  # its server is away or gives nothing of use: the source document does not wait for it
-            book.notes.append(f"no outline: {why.split('; it waits: ', 1)[-1]}")
+            book.notes.append(f"no outline: {end.waits or end.why}")
             return []
         book.waits, book.state = True, "a batch is out: outline"
-        if why.startswith("REFUSED"):
-            book.needs_you = why
+        if end.ended == outcomes.REFUSED:
+            book.needs_you = end.why
         return []
 
     # -- passes ----------------------------------------------------------
@@ -1958,7 +1655,7 @@ class Service:
                     book.waits, book.state, book.needs_you = True, "stopped", f"{type(error).__name__}: {str(error)[:200]}"
                 self.before[book.alias], self.needs[book.alias] = book.state, book.needs_you
                 self.control.finished(book.alias, book.state == "done" and not any(n.startswith("no ") and "name no model" not in n for n in book.notes))
-                self._build()
+                self.builds.make()
                 self.write_status(list(books.values()))
             self._send(book.alias)
             if time.time() - self.swept > SWEEP:
@@ -1967,7 +1664,7 @@ class Service:
                 self.control.wake.set()  # a new PDF, or a book asked for again: do not make it wait for all the others
                 break
         self.retry = False
-        self._build()
+        self.builds.make()
         self._count()
         self.write_status(list(books.values()))
         self._send(None)

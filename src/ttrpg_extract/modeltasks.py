@@ -219,6 +219,8 @@ class Collected:
     requests: tuple[PageRequest, ...]
     raws: tuple[RawTagResult, ...] | None = None  # None while it is out
     usage: Mapping[str, int] | None = None
+    progress: str = ""  # `status` without the batch's name
+    waits: str = ""  # why a model that answers at once gives no more now
 
 
 def out(home: Path, task: Task, extraction: str | None = None) -> tuple[dict, tuple[PageRequest, ...]]:
@@ -254,7 +256,7 @@ def collect(home: Path, batch: Mapping[str, Any], requests: tuple[PageRequest, .
             status = worker.status(ident)
         said = f"batch {ident}: {status}" + (f"; it waits: {away}" if away and not status.ended else "")
         if not status.ended:
-            return Collected(said, requests)
+            return Collected(said, requests, progress=str(status), waits=away)
         # Passing the requests gives request order and an error row for any page the batch never answered.
         raws = carry.merged(requests, held, worker.collect(ident, left))
         usage = getattr(worker, "last_usage", None)

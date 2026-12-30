@@ -6,7 +6,7 @@ import pytest
 from synth import BookBuilder, profile_for
 from test_service import MODEL, PRICED, make, put
 
-from ttrpg_extract import carry, cli, paths, prompt, runs, sorting, store, tagger
+from ttrpg_extract import carry, cli, composed, paths, prompt, runs, sorting, store, tagger
 from ttrpg_extract import profile as profiles
 from ttrpg_extract.calibration import Calibration
 from ttrpg_extract.models import BBox, BlockOverride, BookProfile, Ledger, PageRequest, RawTagResult, SrdReading, SrdRedaction, SrdRewording, Waiver
@@ -329,9 +329,9 @@ def test_the_ledger_readings_and_redactions_go_too(tmp_path):
     assert ledger.extraction == new.extraction_id and ledger.known == {"residue": (n[kept],), "tables": (f"no_text|{n[kept]}",)}
     assert [w.key for w in ledger.waivers] == [f"synth:{n[kept]}"]
     cal = Calibration(new, store.load_profile(tmp_path, "synth"))
-    (reading,), _ = cli._srd_readings(tmp_path, "synth", cal)
+    (reading,), _ = composed.srd_readings(tmp_path, cal)
     assert reading.asked == {n[kept]: 1} and reading.blocks == {} and reading.sentences == {n[kept]: {1: "note"}}
-    (redaction,), _ = cli._srd_redactions(tmp_path, "synth", cal)
+    (redaction,), _ = composed.srd_redactions(tmp_path, cal)
     assert [r.id for r in redaction.rewordings] == [n[kept]] and redaction.names == ("Quorl",)
     record = store.read_json(paths.carried_path(tmp_path, "synth"))
     assert {x["what"] for x in record["left"]} == {"known findings", "waivers", "blocks read for an SRD", "redactions"}

@@ -29,3 +29,7 @@ _Avoid_: Stored, shelved, put by, cleared
 **Usable**:
 Said of a collected run whose answers were made from the book's present extraction and were collected for the requests kept with them. A step goes by the newest usable run in use.
 _Avoid_: Valid, trusted
+
+**Outcome**:
+How a stage that the service ran ended: ok, a check found something, refused with why, its batch still out, or broken down.
+_Avoid_: Exit code, status

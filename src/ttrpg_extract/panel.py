@@ -18,7 +18,6 @@ import ipaddress
 import json
 import mimetypes
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -30,7 +29,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote, unquote
 
-from . import connections, folders, ocr, paths, runs, service, store, stream, views
+from . import connections, folders, ocr, outcomes, paths, runs, service, store, views
+from . import steps as steps_table
 from .views import page_of
 
 if TYPE_CHECKING:
@@ -42,32 +42,12 @@ LOCAL = (".local", ".lan", ".home", ".home.arpa", ".internal")
 OPEN = ("source", "srd", "ocr", "stream")
 """The folders of a book whose files the page opens, beside the files named in `folders.OF_A_BOOK`."""
 
-NAMES = {"outline": "outline", "fixes": "corrections", "depicts": "pictures", "tag": "mechanics", "parts": "rule parts", "ties": "amounts", "sort": "passages", "compact": "terse lines", "reread": "read again"}
+NAMES = {step.key: step.name for step in steps_table.ASKED}
 
-
-COLUMNS: tuple[dict, ...] = (
-    {"key": "extracted", "label": "PDF extracted", "llm": False, "needs": (), "uses": (), "redo": "all", "says": "Docling's blocks and the book's profile: every later step reads them"},
-    {"key": "stream", "label": "PDF stream", "llm": False, "needs": ("extracted",), "uses": (), "redo": "stream", "says": "What the PDF itself holds: fonts, pictures, links, bookmarks"},
-    {"key": "images", "label": "Page images", "llm": False, "needs": ("extracted",), "uses": ("stream", "outline", "tag", "parts", "ties", "sort"), "redo": "images", "says": "The source document and each page drawn with its tags; made again when an answer comes"},
-    {"key": "ocr", "label": "OCR", "llm": False, "needs": ("extracted",), "uses": (), "redo": "ocr", "says": "A second reading of every page, from its picture"},
-    {"key": "readings", "label": "OCR compared", "llm": False, "needs": ("extracted", "ocr"), "uses": (), "redo": "", "says": "Where the OCR and the extraction disagree"},
-    {"key": "abbreviations", "label": "Abbreviations", "llm": False, "needs": ("extracted",), "uses": (), "redo": "", "says": "Each short form, and the page that says what it stands for"},
-    {"key": "navigation", "label": "Contents and index", "llm": False, "needs": ("extracted",), "uses": ("stream", "outline"), "redo": "", "says": "The book's contents, bookmarks and index matched to its headings and blocks, with no model (D132)"},
-    {"key": "outline", "label": "Outline", "llm": True, "needs": ("extracted",), "uses": (), "redo": "outline", "says": "Where each of the book's parts begins"},
-    {"key": "fixes", "label": "Corrections", "llm": True, "needs": ("extracted", "images", "ocr"), "uses": ("stream", "abbreviations", "navigation"), "redo": "fixes", "says": "Where the extraction, the OCR and the page image disagree, what the page prints; stored beside the extraction, not applied (R1)"},
-    {"key": "depicts", "label": "Pictures", "llm": True, "needs": ("extracted", "images", "ocr"), "uses": (), "redo": "depicts", "says": "What each picture shows, a creature, a map, a character, a diagram or an ornament, and short subject words; sent as its crop, only where OCR found no purchaser's line in it"},
-    {"key": "tag", "label": "Mechanics", "llm": True, "needs": ("extracted",), "uses": (), "redo": "tag", "says": "Where each game mechanic is defined and used"},
-    {"key": "parts", "label": "Rule parts", "llm": True, "needs": ("outline",), "uses": (), "redo": "parts", "says": "The parts of each rule"},
-    {"key": "ties", "label": "Amounts", "llm": True, "needs": ("outline",), "uses": (), "redo": "ties", "says": "What each amount is of, and when it holds"},
-    {"key": "sort", "label": "Passages", "llm": True, "needs": ("outline",), "uses": (), "redo": "sort", "says": "What each passage is, and who may read it; the Builds tab needs it"},
-    {"key": "compact", "label": "Terse lines", "llm": True, "needs": ("outline",), "uses": (), "redo": "compact", "says": "Each section's sentences said again in fewer words, each line citing them; the ultra-lite needs it (D148)"},
-    {"key": "reread", "label": "Read again", "llm": True, "needs": ("compact",), "uses": (), "redo": "reread", "says": "A second reading of the terse lines; a section prints in them only when it finds nothing lost (D148)"},
-)
-"""The page's columns, in order. `needs`: a step that does not start without
-these (as `Service.advance` and `_asks` hold it). `uses`: read when there,
-and the step runs without. A model step (`llm`) is off until a model is
-picked for it, and stands in the LLM queue; the others stand in the
-extraction queue (D168)."""
+COLUMNS: tuple[dict, ...] = tuple({"key": s.key, "label": s.label, "llm": s.llm, "needs": s.needs, "uses": s.uses, "redo": s.redo, "says": s.says} for s in steps_table.TABLE)
+"""The page's columns, in order, of the one table of steps (`steps.py`, D176).
+A model step (`llm`) is off until a model is picked for it, and stands in the
+LLM queue; the others stand in the extraction queue (D168)."""
 
 EXTRACT, MODEL = "extract", "model"
 """The two queues a book stands in, each done by itself (D168). The builds are the third."""
@@ -79,7 +59,7 @@ _steps: list = [0.0, None, {}]  # when the books' files were last looked at, for
 
 def queue_of(stage: str) -> str:
     """The queue a stage of the service belongs to. `requests` writes what the mechanics step sends."""
-    return MODEL if stage.removesuffix("-collect") in (*service.FEATURES, "requests") else EXTRACT
+    return MODEL if any(stage in step.commands for step in steps_table.ASKED) else EXTRACT
 
 
 def _stands(table: dict, document: bool) -> dict[str, str]:
@@ -103,7 +83,7 @@ def steps(worker: Service, alias: str, now: dict) -> tuple[dict, list[list[str]]
     root, at = worker.root, f"/files/{alias}/"
     home, source, read = paths.book_dir(root, alias), paths.source_dir(root, alias), paths.ocr_dir(root, alias)
     stage = now.get("stage", "") if now and now.get("book") == alias else ""
-    failed, again = worker._failed(alias), worker.control.redo.get(alias, ())
+    failed, again = worker.failed(alias), worker.control.redo.get(alias, ())
 
     def step(done: bool, stages: tuple[str, ...], detail: str = "", on: bool = True) -> list[str]:
         if "all" in again or any(stages[0] in service.REDO[s][1] for s in again):
@@ -133,16 +113,12 @@ def steps(worker: Service, alias: str, now: dict) -> tuple[dict, list[list[str]]
         table[feature] = one
         table["models"][feature] = {"models": used, "stored": sum(1 for _ in shelf.iterdir()) if shelf.is_dir() else 0}
     drawn = paths.source_audit_dir(root, alias) / "index.html"
-    blocks = paths.blocks_path(root, alias).exists()
-    table.update({
-        "extracted": step(blocks, ("extract", "profile")),
-        "stream": step(stream.finished(paths.stream_dir(root, alias), paths.blocks_path(root, alias)), ("stream",)),
-        "images": step(drawn.exists(), ("source",)),
-        "ocr": step(pages, ("ocr",), f"{got} pages" if got else "", on=worker.settings.ocr),
-        "readings": step(paths.readings_path(root, alias).exists(), ("readings",), on=worker.settings.ocr),
-        "abbreviations": step(paths.abbreviations_path(root, alias).exists(), ("abbreviations",)),
-        "navigation": step(paths.navigation_path(root, alias).exists(), ("navigation",)),
-    })
+    place = steps_table.At(root, alias, Path())
+    for made_here in steps_table.HERE:
+        one = step(made_here.made(place), made_here.commands, f"{got} pages" if got and made_here.key == "ocr" else "", on=made_here.on(worker.settings))
+        if one == ["done", ""] and made_here.on(worker.settings) and steps_table.later(made_here, place):
+            one = ["done", "to be made again"]  # the step stays done, as the pages do that are drawn again for an answer (D168)
+        table[made_here.key] = one
     table["queues"] = _stands(table, drawn.exists() and (source / f"{alias}.md").exists())
     spoilt = [f"{NAMES[f]}: {table[f][1]}" for f in service.FEATURES if table[f][0] == "stopped" and not {f, f"{f}-collect"} & set(failed)]
     table["stuck"] = {q: (spoilt if q == MODEL else []) + [f"{NAMES.get(stage, stage)}: {f['why']}" for stage, f in failed.items() if queue_of(stage) == q and (f["refused"] or f["tries"] >= service.TRIES)] for q in (EXTRACT, MODEL)}
@@ -177,7 +153,7 @@ def opened(worker: Service, path: str) -> Path | None:
     book, *rest = [x for x in unquote(path.split("?")[0]).split("/")[2:] if x] or [""]
     if book == "_exports" and len(rest) == 1:
         made = paths.exports_dir(worker.root) / rest[0]
-        return made if rest[0] in {f for b in list(worker.builds) for f in b["files"]} and made.is_file() else None
+        return made if rest[0] in {f for b in list(worker.builds.entries) for f in b["files"]} and made.is_file() else None
     if rest == ["pdf"]:
         return next((b.pdf for b in list(worker.books) if b.alias == book and b.pdf.exists()), None)
     if not rest or book not in {b.alias for b in list(worker.books)}:
@@ -268,9 +244,8 @@ def batches(worker: Service) -> dict:
             continue
         home = paths.book_dir(worker.root, book) / {"tag": "tags"}.get(feature, feature)
         sent = next((p for p in home.glob("*/batch.json" if feature == "tag" else "*/*/batch.json") if store.read_json(p).get("spend_id") == ident), None)
-        log, said = worker._log(book, f"{feature}-collect"), ""
-        if log.exists():
-            said = next((x.split(": ", 1)[1] for x in log.read_text(encoding="utf-8", errors="replace").splitlines() if x.startswith("batch ") and ": " in x), "")[:120]
+        end = outcomes.read(worker._log(book, f"{feature}-collect"))
+        said = "; it waits: ".join(x for x in (end.progress, end.waits) if x)[:120]
         out.append({**one, "at_most_usd": row["at_most_usd"], "requests": store.read_json(sent).get("requests") if sent else None,
                     "seconds": round(time.time() - sent.stat().st_mtime) if sent else None, "said": said})
     return {"out": out, "back": back[-8:][::-1]}
@@ -309,12 +284,10 @@ def take_in(worker: Service, name: str, size: int, read: Callable[[int], bytes])
 
 
 def _built(worker: Service, now: dict) -> tuple[int, int] | None:
-    """(books begun, books in the build) while a build runs: each book's first line in its log ("-- book: ...")."""
+    """(books begun, books in the build) while a build runs, from the record its command keeps."""
     if now.get("book") != "_exports" or not now.get("books"):
         return None
-    log = worker._log("_exports", now["stage"])
-    begun = sum(1 for line in log.read_text(encoding="utf-8", errors="replace").splitlines() if line.startswith("-- ")) if log.exists() else 0
-    return min(begun, len(now["books"])), len(now["books"])
+    return min(outcomes.read(worker._log("_exports", now["stage"])).begun, len(now["books"])), len(now["books"])
 
 
 def _titled(build: dict, worker: Service) -> str:
@@ -322,7 +295,7 @@ def _titled(build: dict, worker: Service) -> str:
     from .booklayout import Settings
     from .sorting import BUILDS, Recipe, describe
 
-    held = worker.settings_of(build)
+    held = worker.builds.settings_of(build)
     try:
         what = describe(Recipe.of(held)) if held is not None else BUILDS.get(build["kind"], build["kind"])
         laid = Settings.of(build.get("layout")).describe() if build["kind"] != "wiki" else ""
@@ -377,7 +350,7 @@ def state(worker: Service) -> dict:
     from .booklayout import ART_WORDS, DESIGNS, MOST_COLUMNS
     from .sorting import BUILDS, HEADING_RULES, KINDS, PRESETS, READERS
 
-    waiting = [b["id"] for b in worker.builds if b["state"] == "waiting" and b["id"] != now.get("build")]
+    waiting = [b["id"] for b in worker.builds.entries if b["state"] == "waiting" and b["id"] != now.get("build")]
 
     chosen, looked = worker.settings, _all_steps(worker)
     for b in books:
@@ -395,8 +368,8 @@ def state(worker: Service) -> dict:
         "kinds": connections.OPTIONS, "key_shapes": [[start, next(i for i, p in enumerate(connections.PRESETS) if p["name"] == n)] for start, n in connections.KEY_SHAPES],
         "columns": COLUMNS, "names": NAMES,
         "features": [{"name": f, "label": label, "model": chosen.model(f), "answered": worker.answers[f][0], "out": worker.answers[f][1]} for f, label in service.FEATURES.items()],
-        "versions": BUILDS, "builds": [{**{k: b[k] for k in ("id", "kind", "books", "state", "why", "files")}, "settings": worker.settings_of(b), "layout": worker._laid(b), "title": _titled(b, worker), "place": waiting.index(b["id"]) + 1 if b["id"] in waiting else None} for b in reversed(worker.builds)],
-        "recipes": {n: p.recipe.settings() for n, p in PRESETS.items()}, "saved": getattr(worker, "saved", {}), "choices": {"kinds": dict(KINDS), "readers": dict(READERS), "headings": dict(HEADING_RULES)},
+        "versions": BUILDS, "builds": [{**{k: b[k] for k in ("id", "kind", "books", "state", "why", "files")}, "settings": worker.builds.settings_of(b), "layout": worker.builds.laid_out(b), "title": _titled(b, worker), "place": waiting.index(b["id"]) + 1 if b["id"] in waiting else None} for b in reversed(worker.builds.entries)],
+        "recipes": {n: p.recipe.settings() for n, p in PRESETS.items()}, "saved": worker.builds.saved, "choices": {"kinds": dict(KINDS), "readers": dict(READERS), "headings": dict(HEADING_RULES)},
         "layouts": {"design": dict(DESIGNS), "art": dict(ART_WORDS), "most_columns": MOST_COLUMNS},
         "api": batches(worker), "hold": control.hold, "twins": [{"pdf": n, "book": a, "first": f, "how": h, "kept": n in control.kept_copies} for n, a, f, h in worker.twins],
         "paused": control.paused, "halt": worker.halt(), "away": [w for w in worker.away.values() if w],
@@ -590,22 +563,22 @@ def start(worker: Service, port: int, host: str = "0.0.0.0") -> ThreadingHTTPSer
                     worker.again(str(asked.get("step", "")), books)
                     _steps[1] = None  # looked at again at once
                 elif asked["action"] == "save_settings":
-                    worker.save_settings(str(asked.get("name", "")), asked.get("settings"), asked.get("layout"))
+                    worker.builds.save(str(asked.get("name", "")), asked.get("settings"), asked.get("layout"))
                 elif asked["action"] == "forget_settings":
-                    worker.forget_settings(str(asked.get("name", "")))
+                    worker.builds.forget(str(asked.get("name", "")))
                 elif asked["action"] in ("drop_build", "clear_builds"):
                     if not worker.settings.panel_password:
                         raise ValueError("builds are deleted here only when the settings give the page a password")
-                    worker.drop_build(str(asked.get("id", ""))) if asked["action"] == "drop_build" else worker.clear_builds()
+                    worker.builds.drop(str(asked.get("id", ""))) if asked["action"] == "drop_build" else worker.builds.clear()
                 elif asked["action"] == "build":
                     held, laid = asked.get("settings"), asked.get("layout")
-                    worker.build(str(asked.get("kind", "")), books, str(asked.get("name", "")), held if isinstance(held, dict) else None, laid if isinstance(laid, dict) else None)
+                    worker.builds.ask(str(asked.get("kind", "")), books, str(asked.get("name", "")), held if isinstance(held, dict) else None, laid if isinstance(laid, dict) else None)
                 elif asked["action"] == "preview":  # the book's own pages are shown beside it, so only with the password, as its files are (D147)
                     if not worker.settings.panel_password:
                         raise ValueError("a preview is drawn here only when the settings give the page a password")
                     held, laid = asked.get("settings"), asked.get("layout")
                     picked = books[0] if isinstance(books, list) and books else ""
-                    self._json(200, worker.preview(str(picked), str(asked.get("kind", "")), held if isinstance(held, dict) else None, laid if isinstance(laid, dict) else None))
+                    self._json(200, worker.builds.preview(str(picked), str(asked.get("kind", "")), held if isinstance(held, dict) else None, laid if isinstance(laid, dict) else None))
                     return
                 else:
                     worker.control.ask(str(asked["action"]), books if isinstance(books, list) else [None], {b.alias for b in list(worker.books) if b.alias})
