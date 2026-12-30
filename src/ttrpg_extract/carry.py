@@ -111,7 +111,7 @@ def any_answered(root: Path, book: str, feature: str, folder: str) -> bool:
 def _of(cal: Calibration, run: _Run, requests: Sequence[PageRequest]) -> bool:
     """Whether a run was made from this extraction. A run of the entry tagger names none and shows its blocks as they are."""
     named = run.batch.get("extraction")
-    return named == cal.book.extraction_id if named else all(cal.by_id.get(b.id) == b for r in requests for b in r.blocks)
+    return named == cal.book.extraction_id if named else not runs.blocks_differ(cal.by_id, requests)
 
 
 def answers(
@@ -130,12 +130,13 @@ def answers(
     whole = max((r.shelved for r in mine if r.whole), default=None)
     taken: dict[str, tuple[RawTagResult, tuple[str, ...]]] = {}
     for run in mine:
-        old = store.read_jsonl(run.folder / "requests.jsonl", PageRequest)
-        if run.batch.get("collected_sha") != store.jsonl_digest(old):
+        held_there = runs.look(run.folder)  # of any extraction: `_of` tells which
+        if held_there.why:
             continue
+        old = held_there.requests
         if not run.whole and (run.live or whole is None or run.shelved > whole) and _of(cal, run, old):
             return ()
-        raws = {r.request_id: r for r in store.read_jsonl(run.folder / "raw.jsonl", RawTagResult) if r.error is None and r.payload is not None}
+        raws = {r.request_id: r for r in held_there.raws if r.error is None and r.payload is not None}
         for request in old:
             raw = raws.get(request.request_id)
             if raw is None or raw.prompt_version.split("+")[0] != spec.version:

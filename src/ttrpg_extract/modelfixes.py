@@ -66,7 +66,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import audit, gates, ocr, paths, prompt, readings, store, textnorm
+from . import audit, gates, ocr, paths, prompt, readings, runs, store, textnorm
 from .calibration import Calibration
 from .models import (
     BBox,
@@ -787,16 +787,10 @@ def stored(root: Path, cal: Calibration) -> tuple[tuple[FixesPage, ...] | None, 
     """(the verified proposals of the book's newest collected corrections run
     made from this extraction, the run's name), or (None, why). Verified again
     from the stored requests and responses."""
-    home = paths.book_dir(root, cal.book.book) / "fixes"
-    for raw in sorted(home.glob("*/*/raw.jsonl"), key=lambda p: -p.stat().st_mtime):
-        batch = store.read_json(raw.with_name("batch.json")) if raw.with_name("batch.json").exists() else None
-        if not isinstance(batch, dict) or batch.get("extraction") != cal.book.extraction_id:
-            continue
-        requests = store.read_jsonl(raw.with_name("requests.jsonl"), PageRequest)
-        if batch.get("collected_sha") != store.jsonl_digest(requests):
-            continue
-        return verify_all(requests, store.read_jsonl(raw, RawTagResult)), f"{raw.parent.parent.name}/{raw.parent.name}"
-    return None, "no corrections run (`fixes`) is collected for this extraction"
+    run, why = runs.in_use(root, cal, "fixes")
+    if run is None:
+        return None, "no corrections run (`fixes`) is collected for this extraction" + (f": {why}" if why else "")
+    return verify_all(run.requests, run.raws), run.name
 
 
 def bound(root: Path):

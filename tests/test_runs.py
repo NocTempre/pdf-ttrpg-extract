@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-import pytest
+import os
 
-from ttrpg_extract import outline, panel, paths, runs, service, store
+import pytest
+from synth import BookBuilder, profile_for
+
+from ttrpg_extract import compact, modeldepicts, modelfixes, outline, panel, paths, prompt, reread, runs, service, sorting, store
+from ttrpg_extract.calibration import Calibration
 
 from test_service import MODEL, asking, place, put, stages  # noqa: F401
 
@@ -225,3 +229,77 @@ def test_a_batch_that_has_ended_is_collected_and_not_cancelled(monkeypatch):
     service.Service.stop_batch("over", MODEL, "")
     service.Service.stop_batch("going", MODEL, "")
     assert stopped == ["going"]
+
+
+def held(root):
+    """A book of one rule, and the request that asks of it."""
+    b = BookBuilder("vorls")
+    b.heading("VAULTING")
+    b.text("A vorl vaults a wall no taller than itself, and lands prone.")
+    built = b.build()
+    store.save_extraction(root, "vorls", {"origin": {}}, built)
+    store.save_profile(root, profile_for(built))
+    cal = Calibration(store.load_blocks(root, "vorls"), store.load_profile(root, "vorls"))
+    return cal, prompt.build_requests(cal)
+
+
+def stored(root, cal, requests, name="one", folder="sort", at=1, **batch):
+    """A run of the book that can be used, but for what `batch` says otherwise (None leaves a word out)."""
+    home = paths.book_dir(root, "vorls") / folder / "v" / name
+    store.write_jsonl(home / "requests.jsonl", requests)
+    store.write_jsonl(home / "raw.jsonl", [])
+    said = {"model": "m", "extraction": cal.book.extraction_id, "collected_sha": store.jsonl_digest(requests), **batch}
+    store.write_json(home / "batch.json", {k: v for k, v in said.items() if v is not None})
+    os.utime(home / "raw.jsonl", (at, at))
+    return home
+
+
+@pytest.mark.parametrize(
+    ("batch", "gone", "why"),
+    [
+        ({}, (), ""),
+        ({}, ("raw.jsonl",), runs.NOT_COLLECTED),
+        ({}, ("batch.json",), runs.NO_RECORD),
+        ({}, ("requests.jsonl",), runs.NO_RECORD),
+        ({"collected_sha": None}, (), runs.NO_RECORD),
+        ({"collected_sha": "0" * 64}, (), runs.OTHER_REQUESTS),
+        ({"extraction": "another"}, (), runs.OTHER_EXTRACTION),
+        ({"extraction": None}, (), ""),  # it names none, and its blocks are the extraction's
+    ],
+)
+def test_a_run_says_why_its_answers_cannot_be_used(tmp_path, batch, gone, why):
+    cal, requests = held(tmp_path)
+    home = stored(tmp_path, cal, requests, **batch)
+    for name in gone:
+        (home / name).unlink()
+    (run,) = runs.every(tmp_path, cal, "sort")
+    assert (run.name, run.why) == ("v/one", why)
+    assert runs.in_use(tmp_path, cal, "sort") == ((run, "") if not why else (None, "" if why == runs.NOT_COLLECTED else why))
+
+
+def test_a_run_that_names_no_extraction_is_told_by_its_blocks(tmp_path):
+    cal, (first, *rest) = held(tmp_path)
+    changed = first.model_copy(update={"blocks": (first.blocks[0].model_copy(update={"text": "VAULTING, as it was"}), *first.blocks[1:])})
+    home = stored(tmp_path, cal, [changed, *rest], extraction=None)
+    assert runs.held_to(cal, home).why == runs.OTHER_EXTRACTION
+    assert runs.look(home).why == "", "held to no extraction"
+
+
+def test_the_newest_run_that_can_be_used_is_and_one_set_aside_is_not(tmp_path):
+    cal, requests = held(tmp_path)
+    assert runs.in_use(tmp_path, cal, "sort") == (None, "")
+    stored(tmp_path, cal, requests, "a", at=3)
+    b = stored(tmp_path, cal, requests, "b", at=5)
+    stored(tmp_path, cal, requests, "c", at=9, extraction="another")
+    assert runs.in_use(tmp_path, cal, "sort")[0].name == "v/b"
+    runs.shelve(tmp_path, "vorls", "sort", b, paths.book_dir(tmp_path, "vorls"))
+    assert runs.in_use(tmp_path, cal, "sort")[0].name == "v/a"
+
+
+@pytest.mark.parametrize(("folder", "read"), [("sort", sorting.stored), ("compact", compact.stored), ("fixes", modelfixes.stored), ("depicts", modeldepicts.stored), ("reread", lambda root, cal: reread.stored_for(root, cal, "c"))])
+def test_no_reader_takes_answers_to_other_requests(tmp_path, folder, read):
+    cal, requests = held(tmp_path)
+    stored(tmp_path, cal, requests, folder=folder, compaction="c")
+    assert read(tmp_path, cal)[0] is not None
+    stored(tmp_path, cal, requests, folder=folder, compaction="c", collected_sha="0" * 64)
+    assert read(tmp_path, cal)[0] is None

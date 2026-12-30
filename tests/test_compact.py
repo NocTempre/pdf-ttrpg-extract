@@ -261,7 +261,7 @@ def test_the_newest_run_of_this_extraction_is_read_with_the_newest_second_readin
     home = paths.compact_dir(root, "synth", compact.PROMPT_VERSION, "m")
     store.write_jsonl(home / "requests.jsonl", [request])
     store.write_jsonl(home / "raw.jsonl", [answer(request, b)])
-    store.write_json(home / "batch.json", {"extraction": cal.book.extraction_id})
+    store.write_json(home / "batch.json", {"extraction": cal.book.extraction_id, "collected_sha": store.jsonl_digest([request])})
     got, why = compact.stored(root, cal)
     assert why == "" and got.run == f"{compact.PROMPT_VERSION}/m" and got.read is None
     assert {h: got.prints(h) for h in got.sections} == dict.fromkeys(got.sections, "not read again")
@@ -270,9 +270,15 @@ def test_the_newest_run_of_this_extraction_is_read_with_the_newest_second_readin
     store.write_jsonl(read / "requests.jsonl", [asked])
     listed = [{"block_id": h, "losses": []} for h in got.sections]
     store.write_jsonl(read / "raw.jsonl", [RawTagResult(request_id=asked.request_id, prompt_version=reread.PROMPT_VERSION, model="m", payload={"sections": listed})])
-    store.write_json(read / "batch.json", {"extraction": cal.book.extraction_id, "compaction": got.run})
+    store.write_json(read / "batch.json", {"extraction": cal.book.extraction_id, "collected_sha": store.jsonl_digest([asked]), "compaction": got.run})
     again, _ = compact.stored(root, cal)
     assert again.reread_run == f"{reread.PROMPT_VERSION}/m" and {h: again.prints(h) for h in again.sections} == dict.fromkeys(again.sections, "")
-    store.write_json(home / "batch.json", {"extraction": "another"})
+    batch = store.read_json(read / "batch.json")
+    store.write_json(read / "batch.json", {**batch, "collected_sha": "of other requests"})
+    assert compact.stored(root, cal)[0].read is None
+    batch = store.read_json(home / "batch.json")
+    store.write_json(home / "batch.json", {**batch, "collected_sha": "of other requests"})
+    assert compact.stored(root, cal)[0] is None
+    store.write_json(home / "batch.json", {**batch, "extraction": "another"})
     assert compact.stored(root, cal)[0] is None
     assert isinstance(PageRequest, type)

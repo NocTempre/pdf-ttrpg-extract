@@ -7,9 +7,25 @@ import pytest
 from synth import PAGE_H, PAGE_W, BookBuilder, profile_for
 
 from ttrpg_extract import extract, naming, ocr, outline, paths, service, store, stream
+from ttrpg_extract.models import PageRequest
 
 MODEL = "some-model"
 PRICED = dict(outline_model=MODEL, prices={MODEL: (1.0, 5.0)})
+
+
+def sent(root, home, book, ident="b0", **more):
+    """Requests on disk, and the record of a batch sent for them."""
+    if not (home / "requests.jsonl").exists():
+        store.write_jsonl(home / "requests.jsonl", [])
+    return {"batch_id": ident, "extraction": store.load_blocks(root, book).extraction_id, **more}
+
+
+def answered(root, home, book, raw="", **more):
+    """A run collected for the requests beside it."""
+    home.mkdir(parents=True, exist_ok=True)
+    batch = store.read_json(home / "batch.json") if (home / "batch.json").exists() else sent(root, home, book)
+    (home / "raw.jsonl").write_text(raw)
+    store.write_json(home / "batch.json", {**batch, "collected_sha": store.jsonl_digest(store.read_jsonl(home / "requests.jsonl", PageRequest)), **more})
 
 
 class Commands:
@@ -78,13 +94,11 @@ class Commands:
         return paths.outline_dir(self.root, book, outline.spec().version, MODEL)
 
     def _outline(self, book):
-        store.write_json(self._folder(book) / "batch.json", {"batch_id": "b1"})
+        store.write_json(self._folder(book) / "batch.json", sent(self.root, self._folder(book), book, "b1"))
 
     def _outline_collect(self, book):
         if self.ended:
-            (self._folder(book) / "raw.jsonl").write_text("")
-            batch = self._folder(book) / "batch.json"
-            store.write_json(batch, {**store.read_json(batch), "usage": self.usage})
+            answered(self.root, self._folder(book), book, usage=self.usage)
 
 
 @pytest.fixture
@@ -429,12 +443,10 @@ class Asks(Commands):
 
         def send(book):
             self.sent = {**getattr(self, "sent", {}), kind: list(self.given)}
-            store.write_json(self._home(book, kind) / "batch.json", {"batch_id": "b2", "model": MODEL})
+            store.write_json(self._home(book, kind) / "batch.json", sent(self.root, self._home(book, kind), book, "b2", model=MODEL))
 
         def collect(book):
-            home = self._home(book, kind)
-            (home / "raw.jsonl").write_text("{}")
-            store.write_json(home / "batch.json", {**store.read_json(home / "batch.json"), "usage": self.usage})
+            answered(self.root, self._home(book, kind), book, usage=self.usage)
 
         return collect if name.endswith("_collect") else send
 
@@ -476,8 +488,7 @@ def test_rule_parts_wait_for_the_outline(place):
     s, c = asking(place, parts_model=MODEL)
     s.once()
     assert "parts" not in stages(c) and "goes by the book's outline" in " ".join(s.books[0].notes)
-    (c._folder(s.books[0].alias) / "raw.jsonl").parent.mkdir(parents=True)
-    (c._folder(s.books[0].alias) / "raw.jsonl").write_text("{}")
+    answered(s.root, c._folder(s.books[0].alias), s.books[0].alias)
     s.once()
     s.once()
     assert stages(c).count("parts") == 1 and s.answers["parts"] == [1, 0]
@@ -487,8 +498,7 @@ def outlined(place, **models):
     put(place)
     s, c = asking(place, **models)
     s.once()
-    (c._folder(s.books[0].alias) / "raw.jsonl").parent.mkdir(parents=True, exist_ok=True)
-    (c._folder(s.books[0].alias) / "raw.jsonl").write_text("{}")
+    answered(s.root, c._folder(s.books[0].alias), s.books[0].alias)
     c.calls.clear()
     return s, c
 
@@ -737,8 +747,7 @@ def test_a_build_by_its_own_settings_is_held_with_them_and_built_again_by_them(p
         with pytest.raises(ValueError):
             s.build("custom", ["aaa"], "X", bad)
     run = paths.book_dir(s.root, "aaa") / "sort" / "v" / "r"
-    run.mkdir(parents=True)
-    (run / "raw.jsonl").write_text("", encoding="utf-8")
+    answered(s.root, run, "aaa")
     sent = {}
 
     def export(book):
@@ -798,9 +807,9 @@ def test_a_build_whose_checks_find_something_is_done_with_its_files_and_says_so(
     put(place, "Aaa.pdf", b"%PDF a")
     s, c = make(place)
     s.once()
-    for there in (paths.book_dir(s.root, "aaa") / "sort" / "v" / "m" / "raw.jsonl", paths.srd_redactions_dir(s.root, "aaa") / "names.json"):
-        there.parent.mkdir(parents=True, exist_ok=True)
-        there.write_text("{}", encoding="utf-8")
+    answered(s.root, paths.book_dir(s.root, "aaa") / "sort" / "v" / "m", "aaa")
+    paths.srd_redactions_dir(s.root, "aaa").mkdir(parents=True, exist_ok=True)
+    (paths.srd_redactions_dir(s.root, "aaa") / "names.json").write_text("{}", encoding="utf-8")
     s.build("custom", ["aaa"], "Named out", {**sorting.PRESETS["srd"].recipe.settings(), "redact": True})
     asked = []
 
@@ -847,8 +856,7 @@ def test_a_build_holds_its_layout_and_two_layouts_of_one_name_are_two_builds_wit
     style.write_bytes(held)
     assert s.unlaid("aaa", styled["layout"]) == ""
     run = paths.book_dir(s.root, "aaa") / "sort" / "v" / "r"
-    run.mkdir(parents=True)
-    (run / "raw.jsonl").write_text("", encoding="utf-8")
+    answered(s.root, run, "aaa")
     sent = {}
 
     def export(book):
@@ -880,8 +888,7 @@ def test_a_preview_runs_a_command_of_its_own_and_queues_nothing_for_a_book_not_r
     with pytest.raises(ValueError, match="TiddlyWiki"):
         s.preview("aaa", "wiki")
     run = paths.book_dir(s.root, "aaa") / "sort" / "v" / "r"
-    run.mkdir(parents=True)
-    (run / "raw.jsonl").write_text("", encoding="utf-8")
+    answered(s.root, run, "aaa")
     shown = []
 
     def show(book, arguments):
@@ -1093,3 +1100,23 @@ def test_a_file_whose_title_cannot_be_read_is_named_by_its_file(place):
     s.once()
     book = next(b for b in s.books if b.alias)
     assert s.title(book) == "Vorl Hold" and s.register.entry(book.alias)["title"] == ""
+
+
+def test_answers_that_cannot_be_used_stop_their_step_with_the_reason_and_are_not_asked_again_by_themselves(place):
+    from ttrpg_extract import panel
+
+    s, c = outlined(place, parts_model=MODEL)
+    alias = s.books[0].alias
+    run = c._folder(alias)
+    assert s.has_answer(alias, "outline") and s.unusable(alias, "outline") == ""
+    store.write_json(run / "batch.json", {**store.read_json(run / "batch.json"), "extraction": "another"})
+    assert s.unusable(alias, "outline") == "made from another extraction" and not s.has_answer(alias, "outline")
+    table = panel.steps(s, alias, {})[0]
+    assert table["outline"][0] == "stopped" and "made from another extraction" in table["outline"][1]
+    assert any("made from another extraction" in why for why in table["stuck"][panel.MODEL])
+    s.once()
+    assert "outline" not in stages(c) and "parts" not in stages(c), "nothing is asked, and nothing goes by it"
+    assert "the one stored cannot be used: made from another extraction" in " ".join(s.books[0].notes)
+    # Another run that can be used, beside it, is enough.
+    answered(s.root, run.parent / "second", alias)
+    assert s.has_answer(alias, "outline") and panel.steps(s, alias, {})[0]["outline"][0] == "done"

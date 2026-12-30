@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from synth import BookBuilder, profile_for
 
 from ttrpg_extract import cli, paths, sorting, srd, store
@@ -99,7 +100,7 @@ def test_two_books_are_built_into_one_file(tmp_path, capsys):
         home = paths.sort_dir(tmp_path, alias, sorting.version(), "m")
         store.write_jsonl(home / "requests.jsonl", requests)
         store.write_jsonl(home / "raw.jsonl", [answered(requests[0], ids)])
-        store.write_json(home / "batch.json", {"extraction": cal.book.extraction_id})
+        store.write_json(home / "batch.json", {"extraction": cal.book.extraction_id, "collected_sha": store.jsonl_digest(requests)})
     code = cli.main(["--data-dir", str(tmp_path), "export", "--book", "vorls", "--with", long, "--kind", "primer", "--name", "both-primer"])
     made = store.read_json(paths.exports_dir(tmp_path) / "both-primer.json")
     text = (paths.exports_dir(tmp_path) / "both-primer.md").read_text(encoding="utf-8")
@@ -287,7 +288,7 @@ def test_a_redacted_build_prints_each_book_s_rewordings_with_their_footnotes_num
         home = paths.sort_dir(tmp_path, alias, sorting.version(), "m")
         store.write_jsonl(home / "requests.jsonl", requests)
         store.write_jsonl(home / "raw.jsonl", [answered(requests[0], ids)])
-        store.write_json(home / "batch.json", {"extraction": cal.book.extraction_id})
+        store.write_json(home / "batch.json", {"extraction": cal.book.extraction_id, "collected_sha": store.jsonl_digest(requests)})
         if alias != "bare":
             found = sorting.verify_all(requests, [answered(requests[0], ids)])
             comp = srd.compose(cal, None, sorting.cut(cal, found, "srd").cut)
@@ -324,7 +325,7 @@ def test_an_ultra_lite_prints_the_read_again_terse_lines_of_what_a_player_build_
     home = paths.sort_dir(tmp_path, "vorls", sorting.version(), "m")
     store.write_jsonl(home / "requests.jsonl", requests)
     store.write_jsonl(home / "raw.jsonl", [answered(requests[0], ids)])
-    store.write_json(home / "batch.json", {"extraction": cal.book.extraction_id})
+    store.write_json(home / "batch.json", {"extraction": cal.book.extraction_id, "collected_sha": store.jsonl_digest(requests)})
     export = ["--data-dir", str(tmp_path), "export", "--book", "vorls", "--kind", "ultra", "--name", "ultra"]
     assert cli.main(export) == cli.EXIT_REFUSED
     assert "no compaction of its sections is stored" in capsys.readouterr().out and not paths.exports_dir(tmp_path).joinpath("ultra.md").exists()
@@ -341,7 +342,7 @@ def test_an_ultra_lite_prints_the_read_again_terse_lines_of_what_a_player_build_
     kept = paths.compact_dir(tmp_path, "vorls", compact.PROMPT_VERSION, "m")
     store.write_jsonl(kept / "requests.jsonl", [asked])
     store.write_jsonl(kept / "raw.jsonl", [terse])
-    store.write_json(kept / "batch.json", {"extraction": cal.book.extraction_id})
+    store.write_json(kept / "batch.json", {"extraction": cal.book.extraction_id, "collected_sha": store.jsonl_digest([asked])})
     made, _ = compact.stored(tmp_path, cal)
     assert cli.main(export) == cli.EXIT_REFUSED
     assert "are not read again yet" in capsys.readouterr().out
@@ -349,7 +350,7 @@ def test_an_ultra_lite_prints_the_read_again_terse_lines_of_what_a_player_build_
     read = paths.reread_dir(tmp_path, "vorls", reread.PROMPT_VERSION, "m")
     store.write_jsonl(read / "requests.jsonl", [again])
     store.write_jsonl(read / "raw.jsonl", [RawTagResult(request_id=again.request_id, prompt_version=reread.PROMPT_VERSION, model="m", payload={"sections": [{"block_id": heading, "losses": []}]})])
-    store.write_json(read / "batch.json", {"extraction": cal.book.extraction_id, "compaction": made.run})
+    store.write_json(read / "batch.json", {"extraction": cal.book.extraction_id, "collected_sha": store.jsonl_digest([again]), "compaction": made.run})
 
     code = cli.main(export)
     out = capsys.readouterr().out
@@ -360,3 +361,60 @@ def test_an_ultra_lite_prints_the_read_again_terse_lines_of_what_a_player_build_
     assert "Vault a gribble wall: 2d6, land on 7." in text and "A vaulter adds 1 to every roll made on a wall." in text
     assert "lands on a 7" not in text and "ashes" not in text and "bones" not in text and "Zorbil" not in text and "Quorl" not in text
     assert "1 section(s) printed as terse lines" in out and sorting.PRESETS["ultra"].title in text
+
+
+def ruled_book(root):
+    """A book of two pages, sorted as rules anyone may read, whose second page the profile rules to be names. (its calibration, that page, the sort run's folder)"""
+    b = BookBuilder("vorls")
+    b.heading("VAULTING")
+    b.text(RULE)
+    b.page_turn()
+    b.heading("BACKERS")
+    page = b.text("Zed Quibble, Mo Tarrow and Fen Osk gave coin for this book.").page
+    built = b.build()
+    store.save_extraction(root, "vorls", {"origin": {}}, built)
+    store.save_profile(root, profile_for(built).model_copy(update={"unread_pages": {page: "names"}}))
+    cal = Calibration(store.load_blocks(root, "vorls"), store.load_profile(root, "vorls"))
+    requests = sorting.build_requests(cal)
+    home = paths.sort_dir(root, "vorls", sorting.version(), "m")
+    store.write_jsonl(home / "requests.jsonl", requests)
+    rules = lambda r: {"groups": [{"passages": list(sorting.numbered(r)), "sentences": [], "kind": "rule", "reader": "anyone"}]}  # noqa: E731
+    store.write_jsonl(home / "raw.jsonl", [RawTagResult(request_id=r.request_id, model="m", prompt_version=sorting.version(), payload=rules(r)) for r in requests])
+    store.write_json(home / "batch.json", {"extraction": cal.book.extraction_id, "collected_sha": store.jsonl_digest(requests)})
+    return cal, page, home
+
+
+def test_a_build_with_no_outline_leaves_out_the_pages_the_profile_rules_unread_and_says_so(tmp_path, capsys):
+    _cal, _page, _home = ruled_book(tmp_path)
+    assert cli.main(["--data-dir", str(tmp_path), "export", "--book", "vorls", "--kind", "srd", "--name", "ruled"]) == cli.EXIT_OK
+    text = (paths.exports_dir(tmp_path) / "ruled.md").read_text(encoding="utf-8")
+    assert RULE in text and "Quibble" not in text and "BACKERS" not in text
+    assert "2 block(s) on pages the profile rules unread" in capsys.readouterr().out
+
+
+def test_a_build_goes_by_the_newest_outline_that_can_be_used_and_names_it(tmp_path, capsys):
+    from ttrpg_extract import outline
+
+    cal, _page, _home = ruled_book(tmp_path)
+    request = outline.build_request(cal)
+    head = request.blocks[0]
+    for at, name in enumerate(("one", "two", "failed"), 1):
+        home = paths.outline_dir(tmp_path, "vorls", outline.spec().version, name)
+        payload = {"sections": [{"block_id": head.id, "kind": "body", "quote": head.text}]}
+        raws = [] if name == "failed" else [RawTagResult(request_id=request.request_id, model=name, prompt_version=outline.spec().version, payload=payload)]
+        store.write_jsonl(home / "requests.jsonl", [request])
+        store.write_jsonl(home / "raw.jsonl", raws)
+        store.write_json(home / "batch.json", {"extraction": cal.book.extraction_id, "collected_sha": store.jsonl_digest([request])})
+        os.utime(home / "raw.jsonl", (at, at))
+    assert cli.main(["--data-dir", str(tmp_path), "export", "--book", "vorls", "--kind", "srd", "--name", "two"]) == cli.EXIT_OK
+    assert "by outline run two: 2 block(s)" in capsys.readouterr().out
+    assert "Quibble" not in (paths.exports_dir(tmp_path) / "two.md").read_text(encoding="utf-8")
+
+
+def test_answers_collected_for_other_requests_make_no_build(tmp_path, capsys):
+    cal, _page, home = ruled_book(tmp_path)
+    assert sorting.stored(tmp_path, cal)[0] is not None
+    store.write_jsonl(home / "requests.jsonl", sorting.build_requests(cal, pages=[1]))  # asked again of fewer pages, and not collected yet
+    assert sorting.stored(tmp_path, cal)[0] is None
+    assert cli.main(["--data-dir", str(tmp_path), "export", "--book", "vorls", "--kind", "srd", "--name", "other"]) == cli.EXIT_REFUSED
+    assert "its sorted passages cannot be used: the responses were not collected for the requests on disk" in capsys.readouterr().out

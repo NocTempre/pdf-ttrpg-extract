@@ -1,30 +1,140 @@
 """Every answer a model was paid for, kept until a person deletes it (D129).
 
-A run is one folder: what was asked (`batch.json`) and what came back
-(`raw.jsonl`, or `answers.jsonl` while a model that answers at once is not
-through). The runs in a book's own folder are in use: the document and the
-tags are made from them. A run that gives way to another is moved to
+A run is one folder: its record (`batch.json`), what was asked
+(`requests.jsonl`) and what came back (`raw.jsonl`, or `answers.jsonl` while a
+model that answers at once is not through). The runs in a book's own folder
+are in use: the document and the tags are made from them. A run that gives way
+to another is set aside, moved to
 
     _service/runs/<book>/<task>/<stamp>/
 
 and can be put back in use from there. Nothing here deletes a run but `drop`.
+
+This module alone says whether a run's answers can be used, and why not
+(`Run.why`, D171): they are there, they were made from the book's present
+extraction, and they were collected for the requests beside them. Where
+several can be used the newest is (`in_use`).
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from . import store
+from . import paths, store
+from .models import Block, PageRequest, RawTagResult
+
+if TYPE_CHECKING:
+    from .calibration import Calibration
 
 NOTE = "place.json"
 """Beside a stored run: where it lay in its book's folder, and when it was answered."""
 
 Kept = Sequence[tuple[str, str]]
 """(task, the folder of a book its runs lie in)."""
+
+
+NOT_COLLECTED = "not collected"
+NO_RECORD = "nothing stored says which requests its answers were collected for"
+OTHER_EXTRACTION = "made from another extraction"
+OTHER_REQUESTS = "the responses were not collected for the requests on disk"
+
+
+# --------------------------------------------------------------------------
+# Whether a run can be used
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Run:
+    """A run as it is stored. `why` is '' when its answers can be used; only then are they to be read."""
+
+    name: str  # "<prompt version>/<run>"; of the entry tagger's batch, the version alone
+    home: Path
+    why: str
+    batch: Mapping
+
+    @property
+    def model(self) -> str:
+        return str(self.batch.get("model", ""))
+
+    @cached_property
+    def requests(self) -> tuple[PageRequest, ...]:
+        return store.read_jsonl(self.home / "requests.jsonl", PageRequest)
+
+    @cached_property
+    def raws(self) -> tuple[RawTagResult, ...]:
+        return store.read_jsonl(self.home / "raw.jsonl", RawTagResult)
+
+
+def blocks_differ(blocks: Mapping[str, Block], requests: Sequence[PageRequest]) -> int:
+    """Blocks of `requests` that are not the extraction's block of the same
+    id: what says a run was made from another extraction when it names none."""
+    return sum(blocks.get(b.id) != b for r in requests for b in (*r.blocks, *r.context_before, *r.context_after))
+
+
+def _collected_for(sha: str, home: Path) -> bool:
+    """Whether answers collected for the requests of digest `sha` are to those on disk. Answers
+    are matched to requests by id alone, so any others would pair with
+    questions the model was never asked."""
+    asked = home / "requests.jsonl"
+    # The digest is of the file as it was written; one written before a request gained a field reads otherwise.
+    return sha == hashlib.sha256(asked.read_bytes()).hexdigest() or sha == store.jsonl_digest(store.read_jsonl(asked, PageRequest))
+
+
+def look(home: Path, name: str = "", extraction: str | None = None, blocks: Callable[[], Mapping[str, Block]] | None = None) -> Run:
+    """The run in a folder, held to this extraction, or to none when it is
+    None. `blocks` gives the extraction's, for a run that names no
+    extraction, as the entry tagger's first ones do not."""
+    held = home / "batch.json"
+    batch: Mapping = store.read_json(held) if held.exists() else {}  # type: ignore[assignment]
+    if not (home / "raw.jsonl").exists():
+        return Run(name or home.name, home, NOT_COLLECTED, batch)
+    if not batch or not (home / "requests.jsonl").exists():
+        return Run(name or home.name, home, NO_RECORD, batch)
+    run, named = Run(name or home.name, home, "", batch), batch.get("extraction")
+    if extraction is not None and (named != extraction if named else blocks is None or blocks_differ(blocks(), run.requests)):
+        return Run(run.name, home, OTHER_EXTRACTION, batch)
+    if not (sha := batch.get("collected_sha")):
+        return Run(run.name, home, NO_RECORD, batch)
+    return run if _collected_for(sha, home) else Run(run.name, home, OTHER_REQUESTS, batch)
+
+
+def held_to(cal: Calibration, home: Path, name: str = "") -> Run:
+    """The run in a folder, held to the book's present extraction."""
+    return look(home, name, cal.book.extraction_id, lambda: cal.by_id)
+
+
+def every(root: Path, cal: Calibration, folder: str) -> tuple[Run, ...]:
+    """Every run in a folder of the book (`sort`, `outline`, `tags`), by name, those that cannot be used among them."""
+    top = paths.book_dir(root, cal.book.book) / folder
+    versions = sorted(p for p in top.iterdir() if p.is_dir()) if top.is_dir() else []
+    homes = versions if folder == "tags" else [p for v in versions for p in sorted(v.iterdir()) if p.is_dir()]
+    return tuple(held_to(cal, p, p.relative_to(top).as_posix()) for p in homes)
+
+
+def newest(found: Sequence[Run]) -> list[Run]:
+    """Those that can be used, the newest answers first."""
+    return sorted((r for r in found if not r.why), key=lambda r: -(r.home / "raw.jsonl").stat().st_mtime)
+
+
+def in_use(root: Path, cal: Calibration, folder: str) -> tuple[Run | None, str]:
+    """(the newest run that can be used, ''), or (None, why none can; '' when none is collected)."""
+    found = every(root, cal, folder)
+    usable = newest(found)
+    return (usable[0], "") if usable else (None, "; ".join(dict.fromkeys(r.why for r in found if r.why != NOT_COLLECTED)))
+
+
+# --------------------------------------------------------------------------
+# Runs as a person sees them: in use, on their way, set aside
+# --------------------------------------------------------------------------
 
 
 def turns(batch: Path) -> bool:

@@ -149,7 +149,7 @@ def stored_answers(root, cal) -> None:
     store.write_jsonl(home / "requests.jsonl", requests)
     groups = lambda r: [{"passages": list(sorting.numbered(r)), "sentences": [], "kind": "rule", "reader": "anyone"}]  # noqa: E731
     store.write_jsonl(home / "raw.jsonl", [RawTagResult(request_id=r.request_id, model="m", prompt_version=sorting.version(), payload={"groups": groups(r)}) for r in requests])
-    store.write_json(home / "batch.json", {"extraction": cal.book.extraction_id})
+    store.write_json(home / "batch.json", {"extraction": cal.book.extraction_id, "collected_sha": store.jsonl_digest(requests)})
 
 
 def test_export_lays_out_plain_by_default_and_in_the_book_design_when_asked(tmp_path, monkeypatch):

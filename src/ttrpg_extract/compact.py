@@ -46,7 +46,7 @@ from typing import get_args
 
 from pydantic import ValidationError
 
-from . import audience, gates, paths, prompt, srd, store, textnorm
+from . import audience, gates, prompt, runs, srd, textnorm
 from .calibration import Calibration
 from .models import Block, CompactWhy, PageRequest, RawTagResult, RunTerse, TerseCut, TerseCutClaim, TerseLine, TerseLineClaim, TersePage, TerseSection
 
@@ -554,26 +554,17 @@ class Compaction:
         return "" if not seen[1] else "a loss found on reading again"
 
 
-def _runs(root: Path, book: str, folder: str) -> list[Path]:
-    home = paths.book_dir(root, book) / folder
-    return sorted(home.glob("*/*/raw.jsonl"), key=lambda p: -p.stat().st_mtime)
-
-
 def stored(root: Path, cal: Calibration) -> tuple[Compaction | None, str]:
     """(the book's newest collected compaction made from this extraction, with
     the newest second reading of it), or (None, why)."""
     from . import reread
 
-    for raw in _runs(root, cal.book.book, "compact"):
-        batch = store.read_json(raw.with_name("batch.json"))
-        if not isinstance(batch, dict) or batch.get("extraction") != cal.book.extraction_id:
-            continue
-        pages = verify_all(store.read_jsonl(raw.with_name("requests.jsonl"), PageRequest), store.read_jsonl(raw, RawTagResult))
-        run = f"{raw.parent.parent.name}/{raw.parent.name}"
-        sections = {s.heading_id: s for p in pages for s in p.sections}
-        read, reread_run = reread.stored_for(root, cal, run)
-        return Compaction(run, sections, read, reread_run), ""
-    return None, "no compaction of its sections is stored for this extraction (`compact`)"
+    run, why = runs.in_use(root, cal, "compact")
+    if run is None:
+        return None, "no compaction of its sections is stored for this extraction (`compact`)" + (f": {why}" if why else "")
+    sections = {s.heading_id: s for p in verify_all(run.requests, run.raws) for s in p.sections}
+    read, reread_run = reread.stored_for(root, cal, run.name)
+    return Compaction(run.name, sections, read, reread_run), ""
 
 
 # --------------------------------------------------------------------------

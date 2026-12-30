@@ -648,6 +648,8 @@ class Service:
         self.needs: dict[str, str] = {}
         self.sizes: dict[tuple[str, str, int], tuple[dict[str, int], int]] = {}
         self.polled: dict[Path, float] = {}
+        self.looked: dict[tuple, str] = {}  # a run and the times of its files -> why it cannot be used
+        self.extractions: dict[str, tuple[int, str]] = {}  # book -> the time of its blocks, and the extraction they are
         self.poll_every, self.swept = POLL, 0.0
         self.answers = {feature: [0, 0] for feature in FEATURES}  # books answered, books whose batch is out
         self.from_file = {key: getattr(settings, key) for key in CHOICES}
@@ -932,9 +934,28 @@ class Service:
                     self._again_task(asked, feature)
 
     def has_answer(self, book: str, feature: str) -> bool:
-        """Whether a collected answer of the task is in use for the book."""
-        folder = dict(KEPT)[feature]
-        return any((paths.book_dir(self.root, book) / folder).glob("*/raw.jsonl" if feature == "tag" else "*/*/raw.jsonl"))
+        """Whether a collected answer of the task that can be used is in use for the book."""
+        return any((r / "raw.jsonl").exists() for r in self.live(book, feature)) and not self.unusable(book, feature)
+
+    def unusable(self, book: str, feature: str) -> str:
+        """Why the answers collected for a task cannot be used, none of them
+        (`runs.look`), or ''. Such a task is not asked again by itself: that
+        costs, and a person may put another run in use (D171)."""
+        found = [r for r in self.live(book, feature) if (r / "raw.jsonl").exists()]
+        if not found or not (blocks := paths.blocks_path(self.root, book)).exists():
+            return ""
+        whys = []
+        for run in found:
+            key = (run, *(_mtime(run / name) for name in ("batch.json", "requests.jsonl", "raw.jsonl")), _mtime(blocks))
+            if key not in self.looked:
+                if _mtime(blocks) != self.extractions.get(book, (0, ""))[0]:
+                    self.extractions[book] = _mtime(blocks), store.load_blocks(self.root, book).extraction_id
+                by_id = lambda: {b.id: b for b in store.load_blocks(self.root, book).blocks}  # noqa: E731
+                self.looked = {k: v for k, v in self.looked.items() if k[0] != run} | {key: runs.look(run, extraction=self.extractions[book][1], blocks=by_id).why}
+            whys.append(self.looked[key])
+        if feature == "tag":  # the index is still built from answers of before the record was kept (`cli._answers_other_requests`)
+            whys = ["" if why == runs.NO_RECORD else why for why in whys]
+        return "" if "" in whys else whys[0]
 
     def estimate(self, books: Sequence[str], features: Sequence[str], model: str, again: bool = True) -> dict:
         """The most asking `model` for these tasks of these books could cost,
@@ -1368,6 +1389,9 @@ class Service:
         recipe = Recipe.of(settings) if settings is not None else recipe_of(kind)  # stored readings alone make a build that withholds no reader's passages
         if recipe.redact and not any(paths.srd_redactions_dir(self.root, book).glob("*.json")):
             return "it has no stored redaction: the build takes the setting's names out with the redactions stored by the srd-redact command"
+        for feature, what in (("compact", "its terse lines"), ("reread", "the second reading of its terse lines")):
+            if recipe.compact and (why := self.unusable(book, feature)):
+                return f"{what} cannot be used: {why}"
         if recipe.compact and not any((home / "compact").glob("*/*/raw.jsonl")):
             if any((home / "compact").glob("*/*/batch.json")):
                 return "its terse lines are being written at the API"
@@ -1376,8 +1400,10 @@ class Service:
             if any((home / "reread").glob("*/*/batch.json")):
                 return "its terse lines are being read again at the API"
             return "its terse lines are not read again yet: a section is printed in them only once a second reading finds nothing lost"
-        if any((home / "sort").glob("*/*/raw.jsonl")) or (recipe.labels and recipe.readers == set(READERS) and any(paths.srd_readings_dir(self.root, book).glob("*.json"))):
+        if self.has_answer(book, "sort") or (recipe.labels and recipe.readers == set(READERS) and any(paths.srd_readings_dir(self.root, book).glob("*.json"))):
             return ""
+        if why := self.unusable(book, "sort"):
+            return f"its sorted passages cannot be used: {why}"
         if any((home / "sort").glob("*/*/batch.json")):
             return "its passages are being sorted at the API"
         if not self.settings.sort_model:
@@ -1677,8 +1703,9 @@ class Service:
             model = self.model(alias, feature)
             if not model or self.halt():
                 continue
-            if feature not in ("tag", *LACKS) and not any((home / "outline").glob("*/*/raw.jsonl")):
-                self._note(book, f"no {feature}", "it goes by the book's outline, and there is none")
+            if feature not in ("tag", *LACKS) and not self.has_answer(alias, "outline"):
+                why = self.unusable(alias, "outline")
+                self._note(book, f"no {feature}", "it goes by the book's outline, and " + (f"the one stored cannot be used: {why}" if why else "there is none"))
                 continue
             if feature == "depicts" and self.no_pictures(alias):
                 self._note(book, "no depicts", "")  # nothing to ask: the step stands done
@@ -1686,8 +1713,9 @@ class Service:
             if feature in LACKS and (lacks := getattr(self, LACKS[feature])(alias)):
                 self._note(book, f"no {feature}", f"it waits for {lacks}")
                 continue
-            if feature == "reread" and not any((home / "compact").glob("*/*/raw.jsonl")):
-                self._note(book, "no reread", "it reads the terse lines again, and none are collected")
+            if feature == "reread" and not self.has_answer(alias, "compact"):
+                why = self.unusable(alias, "compact")
+                self._note(book, "no reread", "it reads the terse lines again, and " + (f"those stored cannot be used: {why}" if why else "none are collected"))
                 continue
             if self.stopped(book, feature, reads):
                 book.waits = False

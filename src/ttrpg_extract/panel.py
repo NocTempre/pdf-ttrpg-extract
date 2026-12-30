@@ -120,7 +120,9 @@ def steps(worker: Service, alias: str, now: dict) -> tuple[dict, list[list[str]]
     for feature, folder in service.KEPT:
         deep = "*/" if feature == "tag" else "*/*/"
         one = step(any((home / folder).glob(f"{deep}raw.jsonl")), (feature, f"{feature}-collect"), on=bool(worker.model(alias, feature)))
-        if one[0] in ("waiting", "off") and any((home / folder).glob(f"{deep}batch.json")):
+        if one[0] == "done" and (why := worker.unusable(alias, feature)):
+            one = ["stopped", f"its answers cannot be used: {why}. Ask again, or put another run in use"]
+        elif one[0] in ("waiting", "off") and any((home / folder).glob(f"{deep}batch.json")):
             one = ["sent", ""]
         elif one[0] == "waiting" and feature == "depicts" and worker.no_pictures(alias):
             one = ["done", "no picture to ask"]
@@ -142,7 +144,8 @@ def steps(worker: Service, alias: str, now: dict) -> tuple[dict, list[list[str]]
         "navigation": step(paths.navigation_path(root, alias).exists(), ("navigation",)),
     })
     table["queues"] = _stands(table, drawn.exists() and (source / f"{alias}.md").exists())
-    table["stuck"] = {q: [f"{NAMES.get(stage, stage)}: {f['why']}" for stage, f in failed.items() if queue_of(stage) == q and (f["refused"] or f["tries"] >= service.TRIES)] for q in (EXTRACT, MODEL)}
+    spoilt = [f"{NAMES[f]}: {table[f][1]}" for f in service.FEATURES if table[f][0] == "stopped" and not {f, f"{f}-collect"} & set(failed)]
+    table["stuck"] = {q: (spoilt if q == MODEL else []) + [f"{NAMES.get(stage, stage)}: {f['why']}" for stage, f in failed.items() if queue_of(stage) == q and (f["refused"] or f["tries"] >= service.TRIES)] for q in (EXTRACT, MODEL)}
     links = [[name, at + path] for name, path, there in (
         ("Markdown", f"source/{quote(alias)}.md", source / f"{alias}.md"),
         ("Page images", "source/audit/index.html", drawn),

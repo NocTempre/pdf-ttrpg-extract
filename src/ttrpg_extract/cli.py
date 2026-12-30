@@ -107,7 +107,9 @@ def _answers_other_requests(
     never asked. The batch file records a digest of the requests it was
     submitted from and, once collected, of the requests its responses answer.
     With `collected`, the stored responses must be that batch's. A batch file
-    from before the record, or responses stored with no batch file, say nothing."""
+    from before the record, or responses stored with no batch file, say
+    nothing: the entry tagger's own commands still take those, which
+    `runs.look` does not."""
     batch_file = _batch_path(root, book, version)
     if not batch_file.exists():
         return None
@@ -134,27 +136,19 @@ def _parts_runs(root: Path, book: str, cal: Calibration) -> tuple[list, list[str
     never read it. Blocks the run's own outline leaves unread are not
     counted. The count cannot tell a block ruled since from one the operator
     did not ask for or one that was held back."""
-    from . import modelparts
+    from . import modelparts, runs
 
-    home = paths.book_dir(root, book) / "parts" / modelparts.PROMPT_VERSION
-    runs, notes = [], []
-    for folder in sorted(p for p in home.iterdir() if p.is_dir()) if home.is_dir() else ():
-        batch_file, requests_file, raw_file = folder / "batch.json", folder / "requests.jsonl", folder / "raw.jsonl"
-        if not (batch_file.exists() and requests_file.exists() and raw_file.exists()):
-            notes.append(f"rule-parts run {folder.name}: not collected, left out")
+    found, notes = [], []
+    for run in runs.every(root, cal, "parts"):
+        version, name = run.name.split("/", 1)
+        if version != modelparts.PROMPT_VERSION:
             continue
-        batch = store.read_json(batch_file)
-        requests = store.read_jsonl(requests_file, PageRequest)
-        if batch.get("collected_sha") != store.jsonl_digest(requests):
-            notes.append(f"rule-parts run {folder.name}: its responses do not answer the requests on disk, left out")
+        if run.why:
+            notes.append(f"rule-parts run {name}: {run.why}, left out")
             continue
-        if batch.get("extraction") != cal.book.extraction_id:
-            notes.append(f"rule-parts run {folder.name}: made from another extraction, left out")
-            continue
-        raws = store.read_jsonl(raw_file, RawTagResult)
-        model = str(batch.get("model", folder.name))
-        name = model if folder.name == model else f"{folder.name} ({model})"
-        runs.append(modelparts.Run(name, requests, modelparts.verify_all(requests, raws)))
+        batch, requests, raws = run.batch, run.requests, run.raws
+        model = str(batch.get("model", name))
+        found.append(modelparts.Run(model if name == model else f"{name} ({model})", requests, modelparts.verify_all(requests, raws)))
         shown = {b.id for r in requests for b in r.blocks}
         read_pages = {r.page for r in requests}
         unread = (_outline_unread(root, book, cal, batch["outline"])[0] if batch.get("outline") else None) or {}
@@ -165,49 +159,56 @@ def _parts_runs(root: Path, book: str, cal: Calibration) -> tuple[list, list[str
         ]
         if missed:
             notes.append(
-                f"rule-parts run {folder.name}: {len(missed)} block(s) on {len({b.page for b in missed})} of the page(s) it read "
+                f"rule-parts run {name}: {len(missed)} block(s) on {len({b.page for b in missed})} of the page(s) it read "
                 "are running text now and were not in its requests (ruled since, not asked for, or held back)"
             )
-    return runs, notes
+    return found, notes
 
 
 def _outline_unread(root: Path, book: str, cal: Calibration, name: str | None) -> tuple[dict[str, str] | None, str]:
     """What the book's collected outline leaves unread (block id -> why), and
-    the name of the run it was read from. None with the reason when no run
-    can be used: none is collected, or several are and none was named."""
-    from . import outline
+    the name of the run it was read from: the one named, or the newest that
+    can be used (D171). None with the reason when there is none."""
+    from . import outline, runs
 
-    home = paths.book_dir(root, book) / "outline" / outline.PROMPT_VERSION
-    usable = {}
-    for folder in sorted(p for p in home.iterdir() if p.is_dir()) if home.is_dir() else ():
-        batch_file, requests_file, raw_file = folder / "batch.json", folder / "requests.jsonl", folder / "raw.jsonl"
-        if not (batch_file.exists() and requests_file.exists() and raw_file.exists()):
-            continue
-        batch = store.read_json(batch_file)
-        requests = store.read_jsonl(requests_file, PageRequest)
-        if batch.get("collected_sha") != store.jsonl_digest(requests) or batch.get("extraction") != cal.book.extraction_id:
-            continue
-        usable[folder.name] = (batch, requests, raw_file)
-    if name is not None and name not in usable:
-        return None, f"no collected outline run named {name} for this extraction"
+    found = {r.name.split("/", 1)[1]: r for r in runs.every(root, cal, "outline") if r.name.split("/")[0] == outline.PROMPT_VERSION}
+    if name is not None:
+        if name not in found or found[name].why:
+            return None, f"no collected outline run named {name} for this extraction"
+        found = {name: found[name]}
+    usable = runs.newest(tuple(found.values()))
     if not usable:
         return None, "no outline is collected for this extraction: nothing is left unread by kind"
-    if name is None and len(usable) > 1:
-        return None, f"{len(usable)} outline runs are collected ({', '.join(usable)}); name one with --outline-run"
-    name = name or next(iter(usable))
-    batch, requests, raw_file = usable[name]
-    raw = next((r for r in store.read_jsonl(raw_file, RawTagResult) if r.request_id == requests[0].request_id), None)
-    if raw is None:
-        return None, f"outline run {name} holds no response: nothing is left unread by kind"
-    result = outline.verify(requests[0], raw)
-    if result.error:
-        return None, f"outline run {name} came back with an error ({result.error}): nothing is left unread by kind"
-    found = outline.unread(outline.parts(cal, result), batch.get("skipped_pages", ()))
-    # Pages the profile rules unread where the outline did not find the part: an outline's own kind stands.
-    for block in cal.flow:
-        if block.page in cal.unread_pages:
-            found.setdefault(block.id, cal.unread_pages[block.page])
-    return found, name
+    failed = ""
+    for run in usable:
+        at = run.home.name
+        raw = next((r for r in run.raws if run.requests and r.request_id == run.requests[0].request_id), None)
+        result = outline.verify(run.requests[0], raw) if raw is not None else None
+        if result is None or result.error:
+            why = "holds no response" if result is None else f"came back with an error ({result.error})"
+            failed = failed or f"outline run {at} {why}: nothing is left unread by kind"
+            continue
+        left = outline.unread(outline.parts(cal, result), run.batch.get("skipped_pages", ()))
+        # Pages the profile rules unread where the outline did not find the part: an outline's own kind stands.
+        for block in cal.flow:
+            if block.page in cal.unread_pages:
+                left.setdefault(block.id, cal.unread_pages[block.page])
+        return left, at
+    return None, failed
+
+
+def _left_unread(root: Path, book: str, cal: Calibration, name: str | None = None) -> tuple[dict[str, str] | None, str, str]:
+    """(what is left unread, the outline run it goes by or 'none', the line
+    that says so): by the book's outline, and where none can be used by the
+    pages the profile rules unread alone (D170). None, with why, when a run
+    was named and cannot be used."""
+    unread, note = _outline_unread(root, book, cal, name)
+    if unread is not None:
+        return unread, note, f"unread      by outline run {note}: {len(unread)} block(s)"
+    if name is not None:
+        return None, "none", note
+    unread = {b.id: cal.unread_pages[b.page] for b in cal.flow if b.page in cal.unread_pages}
+    return unread, "none", f"unread      {note}; {len(unread)} block(s) on pages the profile rules unread"
 
 
 def _held_back(cal: Calibration, requests) -> bool:
@@ -476,13 +477,13 @@ def _put_by_stale(root: Path, cal: Calibration, feature: str, home: Path) -> Non
     """Move a run answered on another extraction to the stored runs, before
     this extraction's is written in its place: its answers were paid for, and
     those to the same questions are used again (D165)."""
-    from . import runs, tagstore
+    from . import runs
 
     files = [home / name for name in ("batch.json", "requests.jsonl", "raw.jsonl")]
     if not all(f.exists() for f in files):
         return
     named = store.read_json(files[0]).get("extraction")  # type: ignore[union-attr]
-    if named == cal.book.extraction_id or not named and not tagstore.blocks_differ(cal, store.read_jsonl(files[1], PageRequest)):
+    if named == cal.book.extraction_id or not named and not runs.blocks_differ(cal.by_id, store.read_jsonl(files[1], PageRequest)):
         return
     runs.put_by(root, cal.book.book, feature, home, paths.book_dir(root, cal.book.book))
     _say("stored    the run that was here answered another extraction; it is with the stored runs now")
@@ -603,15 +604,16 @@ def cmd_tag(args: argparse.Namespace, root: Path) -> int:
 
 def _local_run_refusal(home: Path, extraction: str) -> str | None:
     """Why a local run's stored responses cannot be built from, or None."""
-    batch_file, requests_file, raw_file = home / "batch.json", home / "requests.jsonl", home / "raw.jsonl"
-    if not (batch_file.exists() and requests_file.exists() and raw_file.exists()):
-        return f"no complete local run in {home.name}"
-    batch = store.read_json(batch_file)
-    if batch.get("extraction") != extraction:
-        return "the local run was made from another extraction"
-    if batch.get("collected_sha") != store.jsonl_digest(store.read_jsonl(requests_file, PageRequest)):
-        return "the local run did not finish on the requests it holds; run tag-local again"
-    return None
+    from . import runs
+
+    why = runs.look(home, extraction=extraction).why
+    return {
+        "": None,
+        runs.NOT_COLLECTED: f"no complete local run in {home.name}",
+        runs.NO_RECORD: "the local run did not finish on the requests it holds; run tag-local again",
+        runs.OTHER_EXTRACTION: "the local run was made from another extraction",
+        runs.OTHER_REQUESTS: "the local run did not finish on the requests it holds; run tag-local again",
+    }[why]
 
 
 def cmd_tag_local(args: argparse.Namespace, root: Path) -> int:
@@ -884,7 +886,7 @@ def _asked_recipe(args: argparse.Namespace):
 
 def _ready_to_cut(root: Path, book: str, recipe, layout) -> tuple[tuple | None, str]:
     """((book, calibration, sort run found, its name, readings, inks,
-    redactions), '') when the book can be cut by these settings and laid out
+    redactions, terse lines, what is left unread), '') when the book can be cut by these settings and laid out
     by `layout`, or (None, why not). Writes nothing. A build with the stored
     redactions is Markdown only, so its layout is not looked at (D144)."""
     from . import booklayout, sorting
@@ -892,6 +894,7 @@ def _ready_to_cut(root: Path, book: str, recipe, layout) -> tuple[tuple | None, 
     if book not in paths.stored_books(root):
         return None, f"{book} has no extraction and profile"
     cal = _calibration(root, book)
+    unread, _run, said = _left_unread(root, book, cal)
     found, run = sorting.stored(root, cal)
     readings, why = _srd_readings(root, book, cal) if recipe.labels else ([], "")
     inks, no_inks = _symbol_inks(root, book, cal)
@@ -915,18 +918,19 @@ def _ready_to_cut(root: Path, book: str, recipe, layout) -> tuple[tuple | None, 
             return None, f"{book}: {said}"
         if compaction.read is None:  # every section would print the book's words under a title that says terse lines
             return None, f"{book}: its terse lines (run {compaction.run}) are not read again yet (`reread`)"
-    return (book, cal, found, run, readings, inks, redactions, compaction), ""
+    return (book, cal, found, run, readings, inks, redactions, compaction, (unread, said)), ""
 
 
-def _cut_composed(root: Path, cal: Calibration, found, readings, inks, recipe, compaction=None):
+def _cut_composed(root: Path, cal: Calibration, found, readings, inks, recipe, compaction, left):
     """(the cut, its composition, nodes printed, the composition mended, the
     terse lines put in or None): what an export and its preview both lay
     out, the same way. Terse lines go in before mending (D148)."""
     from . import sorting, srd
 
-    unread, _note = _outline_unread(root, cal.book.book, cal, None)
+    unread, said = left
+    _say(said)
     made = sorting.cut(cal, found, recipe, readings, _sections(root, cal.book.book, cal) if recipe.subjects else None)
-    comp = srd.compose(cal, unread or {}, made.cut, inks)
+    comp = srd.compose(cal, unread, made.cut, inks)
     _say(srd.render_composition(comp))
     terse = None
     if compaction is not None:
@@ -959,9 +963,9 @@ def cmd_preview(args: argparse.Namespace, root: Path) -> int:
     if ready is None:
         _say(f"REFUSED: {why}; nothing was drawn")
         return EXIT_REFUSED
-    book, cal, found, run, readings, inks, _redactions, compaction = ready
+    book, cal, found, run, readings, inks, _redactions, compaction, left = ready
     began = time.monotonic()
-    _made, _comp, _printed, mended, _terse = _cut_composed(root, cal, found, readings, inks, recipe, compaction)
+    _made, _comp, _printed, mended, _terse = _cut_composed(root, cal, found, readings, inks, recipe, compaction, left)
     if not mended.comp.nodes:
         _say(f"REFUSED: {book}: nothing is left to print in this version; nothing was drawn")
         return EXIT_REFUSED
@@ -1022,9 +1026,9 @@ def cmd_export(args: argparse.Namespace, root: Path) -> int:
         return EXIT_REFUSED
     out.mkdir(parents=True, exist_ok=True)
     counted, worst, texts, sheets, notes = {}, EXIT_OK, [], [], 0
-    for book, cal, found, run, readings, inks, redactions, compaction in ready:
+    for book, cal, found, run, readings, inks, redactions, compaction, left in ready:
         _say(f"-- {book}: {args.kind}{', ' + layout.describe() if layout.describe() else ''}, by {run if found is not None else 'stored readings only'}")
-        made, comp, printed, mended, terse = _cut_composed(root, cal, found, readings, inks, recipe, compaction)
+        made, comp, printed, mended, terse = _cut_composed(root, cal, found, readings, inks, recipe, compaction, left)
         comp, one = mended.comp, argparse.Namespace(**{**vars(args), "book": book, "columns": None, "examples_stay": "example" in recipe.kinds})
         counted[book] = {"run": run if found is not None else None, "flow": comp.flow, "printed": printed, "left_out": dict(Counter(comp.left_out.values()).most_common()), "stale": made.stale}
         if terse is not None:
@@ -1204,6 +1208,7 @@ def _audience_list(name: str):
 def cmd_audience_compare(args: argparse.Namespace, root: Path) -> int:
     """Two collected audience runs of one book side by side, each made with its own list of audiences. Reads what is stored; sends nothing."""
     from . import audience
+    from . import runs as stored_runs
 
     runs, lists = [], []
     for name, listed in ((args.run, args.list), (args.against, args.against_list or args.list)):
@@ -1215,14 +1220,13 @@ def cmd_audience_compare(args: argparse.Namespace, root: Path) -> int:
         if not (home / "raw.jsonl").exists():
             _say(f"REFUSED: no collected audience run named {name!r} at prompt {at} (list {chosen.name})")
             return EXIT_REFUSED
-        batch = store.read_json(home / "batch.json")
-        requests = store.read_jsonl(home / "requests.jsonl", PageRequest)
-        if batch.get("collected_sha") != store.jsonl_digest(requests):
-            _say(f"REFUSED: the requests of run {name!r} are not the ones its responses were collected for")
+        run = stored_runs.look(home)  # the two are held to one extraction below, not to the book's present one
+        if run.why:
+            _say(f"REFUSED: run {name!r} cannot be used: {run.why}")
             return EXIT_REFUSED
         lists.append(chosen)
         runs.append(
-            (batch.get("extraction"), requests, audience.verify_all(requests, store.read_jsonl(home / "raw.jsonl", RawTagResult), chosen))
+            (run.batch.get("extraction"), run.requests, audience.verify_all(run.requests, run.raws, chosen))
         )
     if runs[0][0] != runs[1][0]:
         _say("REFUSED: the two runs were made from different extractions of the book; their block ids do not compare")
@@ -1295,7 +1299,7 @@ def _locate(args: argparse.Namespace, root: Path, kind, home_dir, command: str, 
         why, note = _outline_unread(root, args.book, cal, args.outline_run)
         if why is None:
             _say(f"unread    {note}")
-            if args.outline_run or "--outline-run" in note:
+            if args.outline_run:
                 return EXIT_REFUSED
             if args.all:
                 # The ruling on what a book leaves unread must not lapse because its outline is missing or out of date.
@@ -1868,19 +1872,11 @@ def cmd_source(args: argparse.Namespace, root: Path) -> int:
     from . import sourcedoc, tagstore
 
     cal = _calibration(root, args.book)
-    unread, note = _outline_unread(root, args.book, cal, args.outline_run)
+    unread, outline_run, said = _left_unread(root, args.book, cal, args.outline_run)
     if unread is None:
-        if args.outline_run is not None or note.endswith("name one with --outline-run"):
-            _say(f"REFUSED: {note}; nothing was written")
-            return EXIT_REFUSED
-        unread, outline_run = {}, "none"
-        for block in cal.flow:
-            if block.page in cal.unread_pages:
-                unread[block.id] = cal.unread_pages[block.page]
-        _say(f"unread      {note}; {len(unread)} block(s) on pages the profile rules unread")
-    else:
-        outline_run = note
-        _say(f"unread      by outline run {note}: {len(unread)} block(s)")
+        _say(f"REFUSED: {said}; nothing was written")
+        return EXIT_REFUSED
+    _say(said)
     inks, why = _symbol_inks(root, args.book, cal)
     if inks is None:
         _say(f"REFUSED: {why}; nothing was written")
@@ -2516,7 +2512,7 @@ def cmd_tags(args: argparse.Namespace, root: Path) -> int:
     sections. Asks no model; the console gets counts."""
     cal = _calibration(root, args.book)
     unread, note = _outline_unread(root, args.book, cal, args.outline_run)
-    if unread is None and (args.outline_run is not None or note.endswith("name one with --outline-run")):
+    if unread is None and args.outline_run is not None:
         _say(f"REFUSED: {note}; nothing was written")
         return EXIT_REFUSED
     from . import tagstore
@@ -3096,7 +3092,7 @@ def _parser() -> argparse.ArgumentParser:
         sp.add_argument("--blocks", help="only these block ids, comma-separated (for a pilot on chosen blocks); for audience, the ids of headings")
         sp.add_argument("--blocks-file", help="a file of block ids, one a line (for a sample of blocks)")
         sp.add_argument("--read-all", action="store_true", help="read every block, also those the book's outline leaves unread")
-        sp.add_argument("--outline-run", help="the collected outline run to go by, when the book holds more than one")
+        sp.add_argument("--outline-run", help="the collected outline run to go by, instead of the newest")
         sp.add_argument("--run", help="a name for this run's directory; the default is the model's name")
         sp.add_argument(
             "--max-tokens",
@@ -3157,7 +3153,7 @@ def _parser() -> argparse.ArgumentParser:
 
     sp = add("srd", cmd_srd, "lay the book's text out fresh as a PDF under its data directory, everything kept, and check what was written")
     sp.add_argument("--leave-unread", action="store_true", help="leave out the parts a collected outline names as names, licence, index, or contents, and the pages kept from that outline; written beside the whole one")
-    sp.add_argument("--outline-run", help="which collected outline run --leave-unread goes by, when there are several")
+    sp.add_argument("--outline-run", help="which collected outline run --leave-unread goes by, instead of the newest")
     sp.add_argument("--mechanics", action="store_true", help="also leave out examples a label names, tables of templates, and what the book's stored readings name; the written file is searched for them")
     sp.add_argument("--pages", help="lay out only these pdf pages of the book, e.g. 9-60")
     sp.add_argument("--markdown", action="store_true", help="write one Markdown file and no PDF: needs no layout and no PDF library, and the written file is read back block by block")
@@ -3167,7 +3163,7 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--pdf-dir", help=f"with --layout book: a folder holding the book's PDF under the name Docling recorded (or set {paths.PDF_DIR_ENV})")
 
     sp = add("source", cmd_source, "write the book's source document: its flow as one Markdown file with a metadata line before each entry, a manifest of what is not printed, and a read-back")
-    sp.add_argument("--outline-run", help="which collected outline run says what is left unread, when there are several")
+    sp.add_argument("--outline-run", help="which collected outline run says what is left unread, instead of the newest")
     sp.add_argument("--pdf", help="the book's source PDF, the one the extraction was made from: each picture is cropped from it")
     sp.add_argument("--pdf-dir", help="a folder holding the book's source PDF under the file name Docling recorded, found when one file has it or every file that has it holds the same bytes")
 
@@ -3190,7 +3186,7 @@ def _parser() -> argparse.ArgumentParser:
     sp.add_argument("--only", help="only these scene ids, comma-separated")
 
     sp = add("tags", cmd_tags, "read every stored classification of the book into its tag store, each tag with its run and its check, and count what was refused")
-    sp.add_argument("--outline-run", help="which collected outline run says what is unread today, for the projection, when there are several")
+    sp.add_argument("--outline-run", help="which collected outline run says what is unread today, for the projection, instead of the newest")
 
     sp = add("srd-redact", cmd_srd_redact, "read a redaction against the composition srd prints with the same options, and store what stands")
     sp.add_argument("--name", required=True, help="the name the redaction is stored under; redactions apply in the order of their names")
@@ -3334,7 +3330,7 @@ def _parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("navigation", help="match the book's contents, bookmarks and index to its headings and blocks, from the PDF's own links; no model")
     sp.set_defaults(func=cmd_navigation)
     sp.add_argument("--book", required=True)
-    sp.add_argument("--outline-run", help="the collected outline run that says which pages are the contents and the index, when there are several")
+    sp.add_argument("--outline-run", help="the collected outline run that says which pages are the contents and the index, instead of the newest")
 
     sp = sub.add_parser("serve", help="watch a folder and move every PDF in it through the pipeline, sending model batches only within the limit the settings give")
     sp.set_defaults(func=cmd_serve)

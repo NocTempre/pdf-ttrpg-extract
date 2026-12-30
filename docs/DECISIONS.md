@@ -2569,3 +2569,25 @@ Entries are appended, never edited. A ruling that is overturned gets a new entry
 - Tested with a stand-in for the card, not on one.
 - Rejected: reading fewer lines at once on the card, which changes the padding of lines and so the readings.
 - Cost: no model call.
+
+## 2026-12-30 — D170: A build leaves out what is ruled unread with no outline to go by, and uses only answers to the requests stored
+
+- Problem: found in a review of the code, each shown with an invented book. `export` and `preview` threw away the reason no outline could be used, so a book with no outline, a failed one, or several printed every page, the pages its profile rules unread among them. And `sorting.stored`, `compact.stored` and `reread.stored_for` did not ask whether a run's answers were collected for the requests beside them, as every other reader of stored runs does.
+- Ruling: a build goes by the rule `source` has (`cli._left_unread`): the outline, or without one the pages the profile rules unread, and its log says which. Where several outlines are stored the book is refused, since a build has no way to name one.
+- Ruling: a run whose record does not name the requests beside it is passed over, and an older one that does is used. `store.answers_these` is the test.
+- `srd` is not changed: without `--leave-unread` it prints everything, by D73.
+- The other readers of stored runs still make the test in their own words. Bringing them to one place is a later change.
+- Not checked: whether a build made before this printed such a page. A book with one good outline is not affected.
+- Cost: no model call.
+
+## 2026-12-30 — D171: One module says whether a run's answers can be used, and every task goes by the newest that can
+
+- Problem: whether a run's answers can be used was asked in five modules in their own words, and D170 found three places that did not ask at all. The answers differed in what they said, and the web page asked nobody: it showed a step as done because a file was there.
+- Ruling (owner, 2026-12-30): `runs.py` finds, checks and reads runs, and every reader asks it (`runs.look`, `held_to`, `every`, `newest`, `in_use`). A run is usable when its answers are there, it was made from the book's present extraction, and its record names the requests beside it. A run that is not says why, in the same words everywhere. `store.answers_these` is gone.
+- Ruling (owner): every task goes by the newest usable run, and the log names it. This takes back D170's refusal of a book with several outlines, and the same refusal by the commands that go by an outline. `--outline-run` still names another. An outline that came back with an error gives way to the next.
+- Ruling (owner): the web page shows a step whose answers cannot be used as stopped, with the reason. The model is not asked again by itself, since that costs; a person asks again or puts another run in use. A step that goes by such a run waits and says so.
+- Ruling (owner): the words are run, in use, set aside; `CONTEXT.md` holds them. The page and the older entries here still say "stored" for a run set aside.
+- One reader keeps a rule of its own: the entry tagger's own commands take answers of before the record was kept (`cli._answers_other_requests`), so the page does not show those as stopped. The tag store refuses them, as it did.
+- Rejected: moving the sending and collecting of runs here too. It is the next change, if any, and this one is easier to read without it.
+- Not checked: no real book was built, and the page was not looked at in a browser. A book with two outlines, refused before, now builds by the newer one, so its next build can differ from one made by a named run.
+- Cost: no model call.

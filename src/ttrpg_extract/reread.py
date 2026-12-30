@@ -27,7 +27,7 @@ from typing import get_args
 
 from pydantic import ValidationError
 
-from . import audience, compact, paths, prompt, srd, store
+from . import audience, compact, prompt, runs, srd
 from .calibration import Calibration
 from .models import Block, Loss, LossClaim, PageRequest, RawTagResult, ReadSection, RereadKind, RereadPage, RunReread
 
@@ -298,13 +298,9 @@ def stored_for(root: Path, cal: Calibration, compaction_run: str) -> tuple[dict[
     """(heading -> (the digest of the lines read, whether a loss was found),
     the run's name) of the newest collected second reading of
     `compaction_run` made from this extraction, or (None, '')."""
-    home = paths.book_dir(root, cal.book.book) / "reread"
-    for raw in sorted(home.glob("*/*/raw.jsonl"), key=lambda p: -p.stat().st_mtime):
-        batch = store.read_json(raw.with_name("batch.json"))
-        if not isinstance(batch, dict) or batch.get("extraction") != cal.book.extraction_id or batch.get("compaction") != compaction_run:
-            continue
-        pages = verify_all(store.read_jsonl(raw.with_name("requests.jsonl"), PageRequest), store.read_jsonl(raw, RawTagResult))
-        return {s.heading_id: (s.shown, bool(s.losses)) for p in pages for s in p.sections}, f"{raw.parent.parent.name}/{raw.parent.name}"
+    for run in runs.newest(runs.every(root, cal, "reread")):
+        if run.batch.get("compaction") == compaction_run:
+            return {s.heading_id: (s.shown, bool(s.losses)) for p in verify_all(run.requests, run.raws) for s in p.sections}, run.name
     return None, ""
 
 

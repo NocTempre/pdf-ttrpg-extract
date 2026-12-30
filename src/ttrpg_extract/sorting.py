@@ -36,7 +36,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
-from . import containers, gates, paths, srd, srdcut, store, textnorm
+from . import containers, gates, runs, srd, srdcut, textnorm
 from .audience import _JUDGE, _example_block
 from .calibration import Calibration
 from .models import Block, PageRequest, RawTagResult, SrdReading
@@ -369,12 +369,10 @@ def render_summary(found: Sorted) -> str:
 
 def stored(root: Path, cal: Calibration) -> tuple[Sorted | None, str]:
     """(the book's newest collected answers, the run's name), or (None, why)."""
-    home = paths.book_dir(root, cal.book.book) / "sort"
-    for raw in sorted(home.glob("*/*/raw.jsonl"), key=lambda p: -p.stat().st_mtime):
-        if store.read_json(raw.with_name("batch.json")).get("extraction") == cal.book.extraction_id:  # type: ignore[union-attr]
-            found = verify_all(store.read_jsonl(raw.with_name("requests.jsonl"), PageRequest), store.read_jsonl(raw, RawTagResult))
-            return found, f"{raw.parent.parent.name}/{raw.parent.name}"
-    return None, "its passages have not been sorted (`sort`), or were in another extraction"
+    run, why = runs.in_use(root, cal, "sort")
+    if run is None:
+        return None, f"its sorted passages cannot be used: {why}" if why else "its passages have not been sorted (`sort`)"
+    return verify_all(run.requests, run.raws), run.name
 
 
 # --------------------------------------------------------------------------

@@ -1,5 +1,7 @@
 """The command line, driven end to end on a synthetic book with stored responses."""
 
+import os
+
 import pytest
 from synth import BookBuilder, profile_for
 
@@ -515,7 +517,7 @@ def test_outline_sizes_the_request_and_asks_a_model_only_when_told_to(data, caps
 
 
 def test_parts_leaves_unread_what_the_collected_outline_says_and_counts_it(data, capsys, monkeypatch):
-    from ttrpg_extract import modelparts, tagger
+    from ttrpg_extract import modelparts, outline, tagger
 
     root, h, body, stray = data
     sized = ("parts", "--book", "synth", "--model", "some-model", "--all")
@@ -552,9 +554,13 @@ def test_parts_leaves_unread_what_the_collected_outline_says_and_counts_it(data,
     kept = ("outline", "--book", "synth", "--model", "outliner", "--run", "second", "--skip-pages", "2")
     assert run(root, *kept, "--yes-spend") == cli.EXIT_OK and run(root, *kept, "--collect") == cli.EXIT_OK
     capsys.readouterr()
-    # Two collected outlines: the command will not pick one.
-    assert run(root, *sized) == cli.EXIT_REFUSED
-    assert "--outline-run" in capsys.readouterr().out
+    # Two collected outlines: the newest is gone by and named (D171).
+    first, second = (paths.outline_dir(root, "synth", outline.spec().version, n) / "raw.jsonl" for n in ("outliner", "second"))
+    for older, newer, named in ((first, second, "second: page left out"), (second, first, "outliner: ")):
+        os.utime(older, (1, 1))
+        os.utime(newer, (2, 2))
+        assert run(root, *sized) == cli.EXIT_REFUSED
+        assert f"unread    by outline run {named}" in capsys.readouterr().out
     assert run(root, *sized, "--outline-run", "missing") == cli.EXIT_REFUSED
     assert "no collected outline run named missing" in capsys.readouterr().out
     monkeypatch.setattr(tagger, "AnthropicBatchTagger", _FakePartsTagger)
@@ -598,7 +604,7 @@ def test_the_audit_draws_a_collected_run_and_leaves_out_one_it_cannot_trust(data
     assert run(root, "parts", "--book", "synth", "--model", "model-a", "--collect") == cli.EXIT_REFUSED
     assert "requests file changed" in capsys.readouterr().out
     assert run(root, "audit", "--book", "synth") == cli.EXIT_OK
-    assert "rule-parts run model-a: its responses do not answer the requests on disk, left out" in capsys.readouterr().out
+    assert "rule-parts run model-a: the responses were not collected for the requests on disk, left out" in capsys.readouterr().out
 
 
 def test_nothing_is_written_or_sent_while_a_block_holds_text_that_repeats_on_half_the_pages(tmp_path, capsys, monkeypatch):

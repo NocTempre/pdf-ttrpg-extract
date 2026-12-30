@@ -79,7 +79,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from . import audience, marking, modelparts, modelties, outline, paths, ruleparts, sorting, store, textnorm, verify
+from . import audience, marking, modelparts, modelties, outline, paths, ruleparts, runs, sorting, store, textnorm, verify
 from .calibration import Calibration
 from .models import Model, PageRequest, RawTagResult, SrdReading
 
@@ -181,17 +181,6 @@ def admit(tags: Iterable[Tag], words: Mapping[str, frozenset[str]], lists: Mappi
 # --------------------------------------------------------------------------
 # Adapters: what is stored, as tags
 # --------------------------------------------------------------------------
-
-
-def blocks_differ(cal: Calibration, requests: Sequence[PageRequest]) -> int:
-    """Blocks of `requests` that are not the extraction's block of the same
-    id: what says a run was made from another extraction when it names none."""
-    return sum(
-        1
-        for request in requests
-        for block in (*request.blocks, *request.context_before, *request.context_after)
-        if cal.by_id.get(block.id) != block
-    )
 
 
 def from_tag_run(cal: Calibration, run: str, model: str, requests: Sequence[PageRequest], raws: Sequence[RawTagResult]) -> tuple[Run, tuple[Tag, ...]]:
@@ -430,13 +419,6 @@ class Gathered:
     registry: Registry | None = None  # what the book registers, when it has running text
 
 
-def _run_files(home: Path) -> tuple[dict, tuple[PageRequest, ...], tuple[RawTagResult, ...]] | None:
-    files = home / "batch.json", home / "requests.jsonl", home / "raw.jsonl"
-    if not all(f.exists() for f in files):
-        return None
-    return store.read_json(files[0]), store.read_jsonl(files[1], PageRequest), store.read_jsonl(files[2], RawTagResult)
-
-
 def gather(root: Path, cal: Calibration) -> Gathered:
     """Every stored classification of the book, run by run. A run made from
     another extraction, one whose responses were not collected for the
@@ -454,43 +436,23 @@ def gather(root: Path, cal: Calibration) -> Gathered:
 
     home = paths.book_dir(root, book)
     # The entry tagger: the batch run of each prompt version, and its local runs.
-    for vdir in sorted(p for p in (home / "tags").iterdir() if p.is_dir()) if (home / "tags").is_dir() else ():
-        homes = [(vdir, f"tag/{vdir.name}")]
-        if (vdir / "local").is_dir():
-            homes += [(p, f"tag/{vdir.name}/local/{p.name}") for p in sorted((vdir / "local").iterdir()) if p.is_dir()]
-        for run_home, run in homes:
-            files = _run_files(run_home)
-            if files is None:
-                if run_home != vdir or (vdir / "requests.jsonl").exists():
-                    refuse("tag", "not collected")
-                continue
-            batch, requests, raws = files
-            if batch.get("collected_sha") != store.jsonl_digest(requests):
-                refuse("tag", "the responses were not collected for the requests on disk")
-            elif batch.get("extraction") not in (None, at) or blocks_differ(cal, requests):
-                refuse("tag", "made from another extraction")
+    for batch_run in runs.every(root, cal, "tags"):
+        there = [batch_run] if batch_run.why != runs.NOT_COLLECTED or (batch_run.home / "requests.jsonl").exists() else []
+        local = batch_run.home / "local"
+        there += [runs.held_to(cal, p, f"{batch_run.name}/local/{p.name}") for p in sorted(local.iterdir()) if p.is_dir()] if local.is_dir() else []
+        for one in there:
+            if one.why:
+                refuse("tag", one.why)
             else:
-                keep(*from_tag_run(cal, run, str(batch.get("model", "")), requests, raws))
+                keep(*from_tag_run(cal, f"tag/{one.name}", one.model, one.requests, one.raws))
     # The outline.
-    for vdir in sorted(p for p in (home / "outline").iterdir() if p.is_dir()) if (home / "outline").is_dir() else ():
-        for run_home in sorted(p for p in vdir.iterdir() if p.is_dir()):
-            files = _run_files(run_home)
-            if files is None:
-                refuse("outline", "no complete run")
-                continue
-            batch, requests, raws = files
-            if batch.get("extraction") != at:
-                refuse("outline", "made from another extraction")
-                continue
-            if batch.get("collected_sha") != store.jsonl_digest(requests) or not requests:
-                refuse("outline", "the responses were not collected for the requests on disk")
-                continue
-            raw = next((r for r in raws if r.request_id == requests[0].request_id), None)
-            result = outline.verify(requests[0], raw) if raw is not None else None
-            if result is None or result.error:
-                refuse("outline", "no usable response")
-                continue
-            keep(*from_outline(cal, f"outline/{vdir.name}/{run_home.name}", str(batch.get("model", "")), requests[0], result))
+    for one in runs.every(root, cal, "outline"):
+        raw = next((r for r in one.raws if r.request_id == one.requests[0].request_id), None) if not one.why and one.requests else None
+        result = outline.verify(one.requests[0], raw) if raw is not None else None
+        if one.why or result is None or result.error:
+            refuse("outline", one.why or "no usable response")
+        else:
+            keep(*from_outline(cal, f"outline/{one.name}", one.model, one.requests[0], result))
     # SRD readings, a first reader's and a second's.
     for second in (False, True):
         rdir = paths.srd_readings_dir(root, book, second)
@@ -504,50 +466,30 @@ def gather(root: Path, cal: Calibration) -> Gathered:
                 keep(*from_reading(f"reading/{rdir.name}/{file.stem}", reading))
     # Audience runs, each under its list's prompt version.
     lists = {audience.version(chosen): chosen for chosen in audience.LISTS.values()}
-    adir = home / "audience"
-    for vdir in sorted(p for p in adir.iterdir() if p.is_dir()) if adir.is_dir() else ():
-        chosen = lists.get(vdir.name)
-        for run_home in sorted(p for p in vdir.iterdir() if p.is_dir()):
-            if chosen is None:
-                refuse("audience", "made with a list of audiences no longer in the code")
-                continue
-            files = _run_files(run_home)
-            if files is None:
-                refuse("audience", "not collected")
-                continue
-            batch, requests, raws = files
-            if batch.get("extraction") != at:
-                refuse("audience", "made from another extraction")
-            elif batch.get("collected_sha") != store.jsonl_digest(requests):
-                refuse("audience", "the responses were not collected for the requests on disk")
-            else:
-                keep(*from_audience(cal, f"audience/{vdir.name}/{run_home.name}", chosen, str(batch.get("model", "")), requests, raws))
+    for one in runs.every(root, cal, "audience"):
+        chosen = lists.get(one.name.split("/")[0])
+        if chosen is None:
+            refuse("audience", "made with a list of audiences no longer in the code")
+        elif one.why:
+            refuse("audience", one.why)
+        else:
+            keep(*from_audience(cal, f"audience/{one.name}", chosen, one.model, one.requests, one.raws))
     # Rule-part and tie runs, each at its request's prompt version.
     for store_name, current, adapter in (("parts", modelparts.PROMPT_VERSION, from_parts_run), ("ties", modelties.PROMPT_VERSION, from_ties_run)):
-        sdir = home / store_name
-        for vdir in sorted(p for p in sdir.iterdir() if p.is_dir()) if sdir.is_dir() else ():
-            for run_home in sorted(p for p in vdir.iterdir() if p.is_dir()):
-                if vdir.name != current:
-                    refuse(store_name, "made with a prompt no longer in the code")
-                    continue
-                files = _run_files(run_home)
-                if files is None:
-                    refuse(store_name, "not collected")
-                    continue
-                batch, requests, raws = files
-                if batch.get("extraction") != at:
-                    refuse(store_name, "made from another extraction")
-                elif batch.get("collected_sha") != store.jsonl_digest(requests):
-                    refuse(store_name, "the responses were not collected for the requests on disk")
-                else:
-                    keep(*adapter(cal, f"{store_name}/{vdir.name}/{run_home.name}", str(batch.get("model", "")), requests, raws))
+        for one in runs.every(root, cal, store_name):
+            if one.name.split("/")[0] != current:
+                refuse(store_name, "made with a prompt no longer in the code")
+            elif one.why:
+                refuse(store_name, one.why)
+            else:
+                keep(*adapter(cal, f"{store_name}/{one.name}", one.model, one.requests, one.raws))
     # The sorting run the shorter versions are cut from.
     if (home / "sort").is_dir():
-        answers, name = sorting.stored(root, cal)
-        if answers is None:
-            refuse("sort", "not collected, or made from another extraction")
+        sorted_run, why = runs.in_use(root, cal, "sort")
+        if sorted_run is None:
+            refuse("sort", why or runs.NOT_COLLECTED)
         else:
-            keep(*from_sort_run(cal, f"sort/{name}", str(store.read_json(home / "sort" / name / "batch.json").get("model", "")), answers))  # type: ignore[union-attr]
+            keep(*from_sort_run(cal, f"sort/{sorted_run.name}", sorted_run.model, sorting.verify_all(sorted_run.requests, sorted_run.raws)))
     # The local reader, with the terms the rule-part runs located.
     parts_runs = [r.run for r in found.runs if r.source == "parts"]
     run, tags, found.registry = local_reading(cal, (t for t in found.tags if t.family == RULE_MODEL), parts_runs)
